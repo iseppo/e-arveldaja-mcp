@@ -66,18 +66,33 @@ function evidence(f: Finding) {
 
 /** Page findings, never the counts. Only the first page issues questions.
  * Each secondary symptom and deferred item stays available by finding ID. */
-export function projectYearCheck(result: YearCheckResult, detail: "compact" | "full", offset: number) {
-  const { findings, ...summary } = result;
+function order(findings: Finding[]) {
   const errors = findings.filter(f => f.level === "error").sort(byImpact);
   const info = findings.filter(f => f.level === "info").sort(byImpact);
   const groups = groupFindings(findings.filter(f => f.level === "question").sort(byImpact));
+  return { errors, info, groups, ordered: [...errors, ...groups.flat(), ...info] };
+}
+
+// Keep references typed: the same number can identify both a bill and a journal.
+export function yearEvidence(result: YearCheckResult, findingId: number, offset: number) {
+  const finding = order(result.findings).ordered[findingId - 1];
+  if (!finding) return;
+  const all = references.flatMap(type => [...new Set(finding[type])].map(id => ({ type, id })));
+  if (offset > 0 && offset >= all.length) return;
+  const refs = all.slice(offset, offset + 25);
+  return { finding_id: findingId, offset, total: all.length, refs,
+    ...(offset + refs.length < all.length && { next_offset: offset + refs.length }) };
+}
+
+export function projectYearCheck(result: YearCheckResult, detail: "compact" | "full", offset: number) {
+  const { findings, ...summary } = result;
+  const { errors, info, groups, ordered } = order(findings);
   const pending = new Map<string, number>();
   const groupOf = new Map<Finding, number>();
   groups.forEach((group, i) => {
     group.forEach(f => groupOf.set(f, i + 1));
     if (i >= questionBudget) pending.set(group[0].code, (pending.get(group[0].code) ?? 0) + 1);
   });
-  const ordered = [...errors, ...groups.flat(), ...info];
   const limit = detail === "compact" ? 25 : 100;
   const rows = ordered.slice(offset, offset + limit).map((f, i) => {
     const row = evidence(f);

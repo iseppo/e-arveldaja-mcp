@@ -74,6 +74,93 @@ describe("document attachment tools", () => {
     expect(results.filter(result => result.isError)).toHaveLength(1);
   });
 
+  /** A resource whose one document slot takes a few ticks to read and to write. */
+  function slowSlot(resource: ReturnType<typeof makeResource>, initial?: string) {
+    const tick = () => new Promise(resolve => setTimeout(resolve, 5));
+    let name = initial;
+    resource.getDocument.mockImplementation(async () => {
+      const seen = name;
+      await tick();
+      if (seen === undefined) throw notFound();
+      return { name: seen, contents: "YQ==" };
+    });
+    resource.uploadDocument.mockImplementation(async (_id: number, uploaded: string) => {
+      await tick();
+      name = uploaded;
+      return { code: 200 };
+    });
+    resource.deleteDocument.mockImplementation(async () => {
+      name = undefined;
+      return { code: 200 };
+    });
+    return { name: () => name };
+  }
+
+  const attachTo = (handlers: ReturnType<typeof register>, entity_type: string, id = 7) =>
+    handlers.attach_document!({ entity_type, id, file_path: "/x/scan.pdf" });
+
+  for (const [entity, prop] of CASES) {
+    it(`lets only one of two overlapping attach_document calls fill the ${entity} slot`, async () => {
+      const api = makeApi();
+      slowSlot(api[prop]);
+      const handlers = register(api);
+
+      const results = await Promise.all([attachTo(handlers, entity), attachTo(handlers, entity)]);
+
+      expect(api[prop].uploadDocument).toHaveBeenCalledOnce();
+      expect(results.filter(result => result.isError)).toHaveLength(1);
+      expect(results[1].content[0].text).toContain("document_exists");
+      expect(logAudit).toHaveBeenCalledOnce();
+    });
+    it(`runs delete_document after an overlapping replacement on the same ${entity}`, async () => {
+      const api = makeApi();
+      const slot = slowSlot(api[prop], "old.pdf");
+      const handlers = register(api);
+      await Promise.all([
+        handlers.attach_document!({ entity_type: entity, id: 7, file_path: "/x/scan.pdf", replace_existing: true }),
+        handlers.delete_document!({ entity_type: entity, id: 7 }),
+      ]);
+      expect(api[prop].uploadDocument).toHaveBeenCalledOnce();
+      expect(slot.name()).toBeUndefined();
+      expect(logAudit).toHaveBeenLastCalledWith(expect.objectContaining({ action: "DOCUMENT_DELETED", entity_type: entity, entity_id: 7 }));
+    });
+  }
+
+  it("runs the queued attach_document after the one ahead of it fails", async () => {
+    const api = makeApi();
+    slowSlot(api.journals);
+    api.journals.uploadDocument.mockRejectedValueOnce(new Error("upload boom"));
+    const handlers = register(api);
+
+    const [first, second] = await Promise.allSettled([attachTo(handlers, "journal"), attachTo(handlers, "journal")]);
+
+    expect(first.status).toBe("rejected");
+    expect(second).toMatchObject({ status: "fulfilled" });
+    expect(api.journals.uploadDocument).toHaveBeenCalledTimes(2);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not queue different records, record types or connections behind each other", async () => {
+    const api = makeApi();
+    for (const [, prop] of CASES) api[prop].getDocument.mockRejectedValue(notFound());
+    let release!: () => void;
+    api.journals.uploadDocument.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ code: 200 }); }));
+    api.journals.connectionFingerprint = "first";
+    const handlers = register(api);
+
+    const held = attachTo(handlers, "journal");
+    await vi.waitFor(() => expect(api.journals.uploadDocument).toHaveBeenCalledOnce());
+    await attachTo(handlers, "journal", 8);
+    await attachTo(handlers, "transaction");
+    api.journals.connectionFingerprint = "second";
+    await attachTo(handlers, "journal");
+
+    expect(api.journals.uploadDocument).toHaveBeenCalledTimes(3);
+    expect(api.transactions.uploadDocument).toHaveBeenCalledOnce();
+    release();
+    await held;
+  });
+
   for (const [entity, prop] of CASES) {
     it(`attach_document routes ${entity} -> ${prop}.uploadDocument with the prepared file, and cleans up`, async () => {
       const api = makeApi();

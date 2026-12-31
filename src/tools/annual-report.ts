@@ -1,4 +1,9 @@
 import { stopBeforeNextItem } from "../invocation-stop.js";
+import { todayInTallinn } from "../local-date.js";
+import { annualWorksheet, type WorksheetLine, type AnnualWorksheet } from "../reporting/annual-worksheet.js";
+import { WorksheetError, worksheetSchema, type WorksheetInput } from "../reporting/annual-worksheet-input.js";
+import { revenueReview } from "../reporting/annual-worksheet-emtak.js";
+import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { eurosWithinTolerance } from "../money-cents.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -18,11 +23,12 @@ import { toolError } from "../tool-error.js";
 import { isMutationIndeterminate } from "../mutation-outcome.js";
 import { companyLedgerLockScope, withBookingKeyLock } from "../booking-guard.js";
 import {
-  ANNUAL_REPORT_ACCOUNT_RULE_VALUES, getCashFlowCategoryRule, getCurrentYearProfitAccountRule, getLiabilityClassificationRule, readCurrentYearProfitAccountRule,
+  ANNUAL_REPORT_ACCOUNT_RULE_VALUES, getCashFlowCategoryRule, getCurrentYearProfitAccountRule, readCurrentYearProfitAccountRule,
   saveAnnualReportAccountRule, describeAccountingRuleScope,
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
 import { resolveRestrictedReserveAccounts } from "../account-resolution.js";
+import { classifyLiabilitySection, isCurrentAssetAccount, isNonCurrentAssetAccount, type LiabilityClass } from "../reporting/balance-sheet-sections.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
@@ -45,10 +51,9 @@ import {
   yearEndResultDocumentNumber,
   yearEndTransferDocumentNumber,
 } from "../year-end-closing-journal.js";
-import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, shiftMonths, unreadableCloses, type FinancialPeriod } from "../financial-period.js";
+import { dayAfter, dayBefore, FinancialPeriodError, isPostedLegacyClose, movesPostedResult, nativeClosePeriods, resolveFinancialPeriod, resolveReportFinancialPeriod, shiftMonths, unreadableCloses, type FinancialPeriod } from "../financial-period.js";
 
 type PostingType = "D" | "C";
-type LiabilityClass = "current" | "non_current" | "manual_review";
 
 interface PostingPreview {
   accounts_id: number;
@@ -116,6 +121,8 @@ interface BlockedCloseEntry {
 
 export interface YearEndCloseAnalysis {
   year: number;
+  as_of: string;
+  preliminary: boolean;
   period: FinancialPeriod;
   dry_run: boolean;
   method: string;
@@ -320,64 +327,6 @@ function buildSignedProfitAndLossLine(
 
 function sumPostingAmounts(postings: PostingPreview[], type: PostingType): number {
   return roundMoney(postings.filter((posting) => posting.type === type).reduce((sum, posting) => sum + posting.amount, 0));
-}
-
-function hasExplicitCurrentLiabilityMarker(name: string): boolean {
-  const hasCurrentPortionMarker = /\bcurrent\b.*\bportion\b/.test(name) && !/\bnon[-\s]+current\b.*\bportion\b/.test(name);
-  return (
-    name.includes("lühiajal") ||
-    name.includes("järgmisel perioodil") ||
-    /\bshort\b/.test(name) ||
-    hasCurrentPortionMarker
-  );
-}
-
-function hasExplicitNonCurrentLiabilityMarker(name: string): boolean {
-  return (
-    name.includes("pikaajal") ||
-    /\bnon(?:-|\s)?current\b/.test(name) ||
-    /\blong\b/.test(name)
-  );
-}
-
-// Standard chart: 21xx-27xx Kohustused are current (short-term loans, current
-// portions of long-term debt, customer prepayments, payables, taxes, payroll,
-// accruals, short-term provisions/grants) and 28xx are non-current. An
-// explicit current-portion marker wins first (2120 "Pikaajalise võlakohustuse
-// tagasimaksed järgmisel perioodil" is current despite "pikaajal"); a
-// long-term name marker still diverts a custom 21xx-27xx account; configured
-// overrides in accounting-rules.md take precedence over everything.
-function classifyLiabilitySection(balance: AccountBalance): LiabilityClass {
-  const name = `${balance.name_est} ${balance.name_eng}`.toLowerCase();
-  const configured = getLiabilityClassificationRule(balance.account_id);
-  if (configured) return configured;
-  if (hasExplicitCurrentLiabilityMarker(name)) return "current";
-  if (hasExplicitNonCurrentLiabilityMarker(name)) return "non_current";
-  if (inRange(balance.account_id, 2100, 2799)) return "current";
-  if (inRange(balance.account_id, 2800, 2899)) return "non_current";
-  return "manual_review";
-}
-
-// Balance-sheet asset classification by account-number prefix. Current assets
-// (Käibevara) span 10–16 — cash (10), short-term financial investments / broker
-// cash (11), trade receivables (12), other receivables (13–14), tax prepayments /
-// prepaid expenses (15), inventories (16); non-current assets (Põhivara) span 17–19.
-// Extracted so the same predicates drive both the displayed lines and the
-// unclassified-asset safety net (an asset outside both ranges would otherwise
-// vanish from the asset lines while still counting toward total assets — the
-// liabilities side already has this via the "Klassifitseerimata kohustused" line).
-function isCurrentAssetAccount(balance: AccountBalance): boolean {
-  return balance.account_type_est === "Varad" &&
-    (hasPrefix(balance.account_id, "10") || hasPrefix(balance.account_id, "11") ||
-      hasPrefix(balance.account_id, "12") || hasPrefix(balance.account_id, "13") ||
-      hasPrefix(balance.account_id, "14") || hasPrefix(balance.account_id, "15") ||
-      hasPrefix(balance.account_id, "16"));
-}
-
-function isNonCurrentAssetAccount(balance: AccountBalance): boolean {
-  return balance.account_type_est === "Varad" &&
-    (hasPrefix(balance.account_id, "17") || hasPrefix(balance.account_id, "18") ||
-      hasPrefix(balance.account_id, "19"));
 }
 
 function buildUnresolvedItems(
@@ -1083,7 +1032,11 @@ async function analyzeYearEndClose(
   // execute_year_end_close books only with the fallback flag and never beside
   // a native close: the status must not advertise what execute refuses.
   const hasExecutableProposal = proposedJournalEntries.some((proposal) => proposal.auto_executable && Math.abs(proposal.totals.difference) < 0.01);
-  const executeRefusal = !hasExecutableProposal ? null
+  const asOf = todayInTallinn();
+  const preliminary = to >= asOf;
+  const dateHold = "Financial period has not ended. Preview only until " + transferDate + " (Europe/Tallinn).";
+  if (preliminary) warnings.push(dateHold);
+  const executeRefusal = preliminary ? dateHold : !hasExecutableProposal ? null
     : blockingEmtaFindings(emtaCitFindings).length ? emtaCloseHold(emtaCitFindings)
     : nativeBooked
       ? "e-arveldaja's own year-end close is booked for this financial year; execute_year_end_close books nothing beside it (native_year_end_close_exists). Check the closing journals in e-arveldaja."
@@ -1134,6 +1087,8 @@ async function analyzeYearEndClose(
   return {
     year,
     period,
+    as_of: asOf,
+    preliminary,
     dry_run: true,
     method: "RIK e-arveldaja year-end close (Äriühingu majandusaasta lõpetamiskanded): " +
       `entry 1 on ${to} ${ids.calculatedResult} ↔ ${ids.currentYearProfit}, entry 2 on ${transferDate} ` +
@@ -1291,20 +1246,24 @@ function buildCashFlowAccountReviews(
   return reviews;
 }
 
-export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string): Promise<Record<string, unknown>> {
-  const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases] = await Promise.all([
+export type AnnualReportWorksheet = AnnualWorksheet & { emtak: Awaited<ReturnType<typeof revenueReview>> | null };
+export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string,
+  worksheet?: WorksheetInput, fresh = false): Promise<Record<string, unknown>> {
+  const cache = fresh || worksheet?.rik || worksheet?.allocation ? clearRuntimeCaches() : undefined;
+  const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases, allTransactions] = await Promise.all([
     api.readonly.getAccounts(),
-    loadJournalsWithOpeningBalance(api, { reportOnly: true }),
+    loadJournalsWithOpeningBalance(api, { reportOnly: true, ...(cache && { fresh: true }) }),
     api.readonly.getInvoiceInfo(),
     api.readonly.getVatInfo(),
     api.clients.listAll(),
     api.saleInvoices.listAll(),
     api.purchaseInvoices.listAll(),
+    api.transactions.listAll(),
   ]);
 
   const preloaded = { preloadedAccounts: accounts, preloadedJournals: allJournals };
   const closeAccounts = resolveCloseAccounts(accounts);
-  const period = resolveFinancialPeriod({ year, periodStart, periodEnd, journals: allJournals, accounts: closeAccounts });
+  const period = resolveReportFinancialPeriod({ year, periodStart, periodEnd, journals: allJournals, accounts: closeAccounts });
   const { from, to } = period;
   const priorTo = dayBefore(from);
   // Start-of-period position for the cash flow's working-capital deltas and
@@ -1332,6 +1291,18 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   const currentYearProfitAccountId = closeAccounts.currentYearProfit;
   const calculatedResultAccountId = closeAccounts.calculatedResult;
   const warnings: string[] = [];
+  const unresolved = buildUnresolvedItems(from, to, allJournals, allTransactions, allSales, allPurchases);
+  const earlierUnresolved = buildUnresolvedItems("0001-01-01", priorTo, allJournals, allTransactions, allSales, allPurchases);
+  const emtaFindings = detectEmtaCitDoubleExpense({
+    journals: allJournals, accounts: resolveEmtaCitAccounts(accounts), dateFrom: from, dateTo: to, checkCorrectionPeriod: true,
+  });
+  if (unresolved.total_issues) {
+    warnings.push(`Unconfirmed items in ${from}–${to}: ${unresolved.total_issues}. Review before using profit or equity figures.`);
+  }
+  if (earlierUnresolved.total_issues) {
+    warnings.push(`Unconfirmed items before ${from}: ${earlierUnresolved.total_issues}. Review opening balances before allocating profit.`);
+  }
+  warnings.push(...emtaFindings.map(emtaCitDoubleExpenseWarning));
 
   const currentAssets = buildStatementLine("Käibevara", yearEndBalances, isCurrentAssetAccount);
   const nonCurrentAssets = buildStatementLine("Põhivara", yearEndBalances, isNonCurrentAssetAccount);
@@ -1395,25 +1366,33 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     balance.account_type_est === "Tulud" || balance.account_type_est === "Kulud";
   const isProfitAndLossAccount = (balance: AccountBalance) =>
     isLedgerProfitAndLossAccount(balance) && balance.account_id !== calculatedResultAccountId;
-  const revenueLine = buildStatementLine("Müügitulu", yearProfitAndLossBalances, (balance) =>
+  // Keep the predicates used for the current P&L so the worksheet can check
+  // detail mappings against the chart even if this period has zero postings.
+  const eligible = new Map<StatementLine, (balance: AccountBalance) => boolean>();
+  const classifiedLine = (label: string, predicate: (a: AccountBalance) => boolean, signed = false) => {
+    const line = (signed ? buildSignedProfitAndLossLine : buildStatementLine)(label, yearProfitAndLossBalances, predicate);
+    eligible.set(line, predicate);
+    return line;
+  };
+  const revenueLine = classifiedLine("Müügitulu", (balance) =>
     balance.account_type_est === "Tulud" && inRange(balance.account_id, 3100, 3799),
   );
-  const otherOperatingIncomeLine = buildStatementLine("Muud äritulud", yearProfitAndLossBalances, (balance) =>
+  const otherOperatingIncomeLine = classifiedLine("Muud äritulud", (balance) =>
     balance.account_type_est === "Tulud" && inRange(balance.account_id, 3800, 3999),
   );
-  const cogsLine = buildStatementLine("Kaubad, toore, materjal ja teenused", yearProfitAndLossBalances, (balance) =>
+  const cogsLine = classifiedLine("Kaubad, toore, materjal ja teenused", (balance) =>
     balance.account_type_est === "Kulud" && inRange(balance.account_id, 4000, 4999),
   );
-  const operatingExpensesLine = buildStatementLine("Mitmesugused tegevuskulud", yearProfitAndLossBalances, (balance) =>
+  const operatingExpensesLine = classifiedLine("Mitmesugused tegevuskulud", (balance) =>
     balance.account_type_est === "Kulud" && inRange(balance.account_id, 5000, 5999),
   );
-  const staffCostsLine = buildStatementLine("Tööjõukulud", yearProfitAndLossBalances, (balance) =>
+  const staffCostsLine = classifiedLine("Tööjõukulud", (balance) =>
     balance.account_type_est === "Kulud" && inRange(balance.account_id, 6000, 6999),
   );
-  const depreciationLine = buildStatementLine("Põhivara kulum ja väärtuse langus", yearProfitAndLossBalances, (balance) =>
+  const depreciationLine = classifiedLine("Põhivara kulum ja väärtuse langus", (balance) =>
     balance.account_type_est === "Kulud" && inRange(balance.account_id, 7000, 7099),
   );
-  const otherOperatingExpensesLine = buildStatementLine("Muud ärikulud", yearProfitAndLossBalances, (balance) =>
+  const otherOperatingExpensesLine = classifiedLine("Muud ärikulud", (balance) =>
     balance.account_type_est === "Kulud" && inRange(balance.account_id, 7100, 7999),
   );
   // "Finantstulud ja -kulud" is a NET line added to operating profit
@@ -1422,10 +1401,9 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   // (Tulud) and expense (Kulud) accounts, so build this line with signed
   // contributions — otherwise a booked interest or other financial expense
   // (8411/8413/8610) would *increase* reported profit.
-  const financialIncomeExpenseLine = buildSignedProfitAndLossLine("Finantstulud ja -kulud", yearProfitAndLossBalances, (balance) =>
-    isProfitAndLossAccount(balance) && inRange(balance.account_id, 8000, 8899),
-  );
-  const incomeTaxLine = buildStatementLine("Tulumaks", yearProfitAndLossBalances, (balance) =>
+  const financialIncomeExpenseLine = classifiedLine("Finantstulud ja -kulud", (balance) =>
+    isProfitAndLossAccount(balance) && inRange(balance.account_id, 8000, 8899), true);
+  const incomeTaxLine = classifiedLine("Tulumaks", (balance) =>
     balance.account_type_est === "Kulud" && inRange(balance.account_id, 8900, 8999),
   );
 
@@ -1446,10 +1424,10 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     financialIncomeExpenseLine,
     incomeTaxLine,
   ]);
-  const unmappedProfitAndLossLine = buildSignedProfitAndLossLine(
+  const namedPredicates = [...eligible.values()];
+  const unmappedProfitAndLossLine = classifiedLine(
     "Kaardistamata tulud ja kulud (vajab ülevaatust)",
-    yearProfitAndLossBalances,
-    (balance) => isProfitAndLossAccount(balance) && !namedProfitAndLossAccountIds.has(balance.account_id),
+    (balance) => isProfitAndLossAccount(balance) && !namedPredicates.some(matches => matches(balance)), true,
   );
 
   const operatingProfit = roundMoney(
@@ -1525,7 +1503,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       `transferred ${currentYearProfitAccountId} → ${closeAccounts.retainedEarnings}. Run prepare_year_end_close for the earlier year(s).`,
     );
   }
-  if (Math.abs(manualReviewLiabilities.amount) >= 0.01) {
+  const hasUnclassifiedLiabilities = manualReviewLiabilities.source_accounts.length > 0;
+  if (hasUnclassifiedLiabilities) {
     warnings.push("Some liabilities could not be classified as current or non-current from ledger data alone. Review klassifitseerimata_kohustused or define account overrides in accounting-rules.md.");
   }
 
@@ -1727,11 +1706,103 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   const closingEquity = totalEquity;
   const averageEquity = roundMoney((openingEquity + closingEquity) / 2);
   const openingBalanceApiIncomplete = opening !== null && (!opening.journal.registered || opening.journal.is_deleted || !opening.journal.postings?.some(p => !p.is_deleted) || opening.openingDate > to);
+  const asOf = todayInTallinn();
+  if (to >= asOf) warnings.push("Preliminary report: the financial period has not ended in Europe/Tallinn.");
   const finalWarnings = withOpeningBalanceJournalStatus(warnings, opening, undefined, to);
+  const assetDifference = roundMoney(totalAssets - currentAssets.amount - nonCurrentAssets.amount);
+  const liabilityDifference = roundMoney(totalLiabilities - currentLiabilities.amount - nonCurrentLiabilities.amount);
+  // Zero net is not evidence that every account has been classified exactly once.
+  const seen = new Set<number>();
+  const repeated = new Set<number>();
+  for (const line of [currentAssets, nonCurrentAssets, currentLiabilities, nonCurrentLiabilities]) {
+    for (const { account_id } of line.source_accounts) {
+      if (seen.has(account_id)) repeated.add(account_id);
+      seen.add(account_id);
+    }
+  }
+  const assetCoverage = !unclassifiedAssets.length && assetDifference === 0;
+  const liabilityCoverage = !hasUnclassifiedLiabilities && liabilityDifference === 0;
+  let work: AnnualReportWorksheet | undefined;
+  if (worksheet) {
+    const detailIds = new Set(worksheet.taxonomy?.details?.flatMap(d => d.accounts));
+    const chart = accounts.filter(a => detailIds.has(a.id)).map(a => ({
+      account_id: a.id, account_type_est: a.account_type_est, balance_type: a.balance_type,
+      name_est: a.name_est, name_eng: a.name_eng, debit_total: 0, credit_total: 0, balance: 0,
+    }));
+    const detailAccounts = (predicate: (a: AccountBalance) => boolean) => chart.filter(predicate).map(a => a.account_id);
+    const includeUnmapped = unmappedProfitAndLossAccounts.length > 0 || worksheet.previous?.rows.some(r => r.id === "unmapped") ||
+      worksheet.taxonomy?.details?.some(d => d.parent === "unmapped") || worksheet.taxonomy?.mappings.some(m => m.id === "unmapped");
+    // Reuse the published statement lines. Only here are expense rows signed
+    // as negative numbers to make form arithmetic and comparisons additive.
+    const components = (line: StatementLine, sign = 1) =>
+      line.source_accounts.map(a => ({ account_id: a.account_id, amount: sign * a.amount }));
+    const position = (id: string, line: StatementLine, predicate: (a: AccountBalance) => boolean, debitPositive = false): WorksheetLine => {
+      const start = buildStatementLine(id, priorYearEndBalances, predicate);
+      return { id, amount: line.amount, components: components(line), debitPositive, detailAccounts: detailAccounts(predicate),
+        opening: start.amount, openingComponents: components(start) };
+    };
+    const pl = (id: string, line: StatementLine, sign = 1): WorksheetLine =>
+      ({ id, amount: line.amount * sign, components: components(line, sign), detailAccounts: detailAccounts(eligible.get(line)!) });
+    const isLiability = (kind: LiabilityClass) => (a: AccountBalance) =>
+      a.account_type_est === "Kohustused" && classifyLiabilitySection(a) === kind;
+    const retained = (a: AccountBalance) => a.account_id === closeAccounts.retainedEarnings && a.account_type_est === "Omakapital";
+    const startRetained = sumStatementBalances(priorYearEndBalances, retained);
+    const endRetained = sumStatementBalances(yearEndBalances, retained);
+    const startResult = roundMoney(sumStatementBalances(priorYearEndBalances, a => a.account_id === currentYearProfitAccountId) +
+      buildSignedProfitAndLossLine("", priorYearEndBalances, isLedgerProfitAndLossAccount).amount);
+    const otherEquity = (a: AccountBalance) => a.account_type_est === "Omakapital" && !retained(a) && a.account_id !== currentYearProfitAccountId;
+    const journalRows = allJournals.filter(j => j.registered && !j.is_deleted && j.effective_date >= from && j.effective_date <= to &&
+      !isOpeningBalanceJournal(j) && !isYearEndClosingJournal(j, year, currentYearProfitAccountId, closeAccounts.profitAndLoss));
+    const rows: WorksheetLine[] = [
+      position("current_assets", currentAssets, isCurrentAssetAccount, true),
+      position("fixed_assets", nonCurrentAssets, isNonCurrentAssetAccount, true),
+      { id: "assets", amount: totalAssets, opening: sumStatementBalances(priorYearEndBalances, a => a.account_type_est === "Varad"),
+        sum: ["current_assets", "fixed_assets"] },
+      position("current_liabilities", currentLiabilities, isLiability("current")),
+      position("long_liabilities", nonCurrentLiabilities, isLiability("non_current")),
+      { id: "liabilities", amount: totalLiabilities, opening: sumStatementBalances(priorYearEndBalances, a => a.account_type_est === "Kohustused"),
+        sum: ["current_liabilities", "long_liabilities"] },
+      position("other_equity", buildStatementLine("", yearEndBalances, otherEquity), otherEquity),
+      position("retained", buildStatementLine("", yearEndBalances, retained), retained),
+      { id: "equity", amount: totalEquity, opening: openingEquity, sum: ["other_equity", "retained", "net_profit"] },
+      pl("revenue", revenueLine), pl("other_income", otherOperatingIncomeLine),
+      pl("goods_services", cogsLine, -1), pl("operating_expenses", operatingExpensesLine, -1),
+      pl("staff", staffCostsLine, -1), pl("depreciation", depreciationLine, -1), pl("other_expenses", otherOperatingExpensesLine, -1),
+      { id: "operating_profit", amount: operatingProfit,
+        sum: ["revenue", "other_income", "goods_services", "operating_expenses", "staff", "depreciation", "other_expenses"] },
+      pl("finance", financialIncomeExpenseLine),
+      ...(includeUnmapped ? [pl("unmapped", unmappedProfitAndLossLine)] : []),
+      { id: "before_tax", amount: profitBeforeTax,
+        sum: ["operating_profit", "finance", ...(includeUnmapped ? ["unmapped"] : [])] },
+      pl("income_tax", incomeTaxLine, -1),
+      { id: "net_profit", amount: netProfit, sum: ["before_tax", "income_tax"] },
+    ];
+    const basis = annualWorksheet(worksheet, {
+      name: invoiceInfo.invoice_company_name, from, to, preliminary: to >= asOf,
+      openingRetained: startRetained, priorResult: startResult,
+      retained: accounts.some(a => a.id === closeAccounts.retainedEarnings && a.account_type_est === "Omakapital") &&
+        !openingBalanceApiIncomplete && !resultReconciliationDifference && !balanceDifference ? endRetained : null,
+      transfers: journalRows.filter(j => j.id && j.postings.some(p => !p.is_deleted && p.accounts_id === currentYearProfitAccountId) &&
+        j.postings.some(p => !p.is_deleted && p.accounts_id === closeAccounts.retainedEarnings)).map(j => j.id!),
+      journals: journalRows, rows, ledgerIssues: finalWarnings,
+    });
+    const revenueAccounts = new Set(accounts.filter(a => a.account_type_est === "Tulud" && inRange(a.id, 3100, 3799)).map(a => a.id));
+    work = { ...basis, emtak: worksheet.emtak ? await revenueReview(api, worksheet.emtak,
+      allSales.filter(i => !i.is_deleted && i.status === "CONFIRMED" && i.journal_date >= from && i.journal_date <= to),
+      journalRows, revenueAccounts, revenueLine.amount) : null };
+  }
 
   return {
     year,
+    ...cacheClearMetadata(cache),
+    ...(work && { worksheet: work }),
+    unresolved_items: unresolved,
+    earlier_unresolved_items: earlierUnresolved,
+    emta_cit_double_expense: emtaFindings,
+    emta_cit_double_expense_count: emtaFindings.length,
     fiscal_period: { from, to },
+    as_of: asOf,
+    preliminary: to >= asOf,
     period,
     opening_balance_status: opening === null ? "not_present" : openingBalanceApiIncomplete ? "incomplete" : "complete",
     opening_balance_source: opening?.source ?? null,
@@ -1753,6 +1824,16 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       vat_number: vatInfo.vat_number ?? null,
     },
     balance_sheet: {
+      mapping: {
+        complete: assetCoverage && liabilityCoverage && !repeated.size,
+        classified_assets: roundMoney(currentAssets.amount + nonCurrentAssets.amount),
+        classified_liabilities: roundMoney(currentLiabilities.amount + nonCurrentLiabilities.amount),
+        assets_difference: assetDifference,
+        liabilities_difference: liabilityDifference,
+        unclassified_assets: unclassifiedAssets.map(a => ({ account_id: a.account_id, amount: statementAmount(a) })),
+        unclassified_liabilities: manualReviewLiabilities.source_accounts,
+        duplicate_account_ids: [...repeated],
+      },
       assets: {
         kaibevara: currentAssets,
         pohivara: nonCurrentAssets,
@@ -1892,7 +1973,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       },
     },
     key_ratios: {
-      current_ratio: Math.abs(manualReviewLiabilities.amount) >= 0.01
+      current_ratio: !assetCoverage || !liabilityCoverage || repeated.size > 0
         ? null
         : safeRatio(currentAssets.amount, currentLiabilities.amount),
       debt_ratio: safeRatio(totalLiabilities, totalAssets),
@@ -2061,10 +2142,11 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "unresolved items, balance check, existing-close detection, and " +
     "the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. " +
     "Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. " +
-    "Matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
-    { ...yearShape, ...closeOptionsShape },
+    "An unfinished period (through the last day in Tallinn) or matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
+    { ...yearShape, ...closeOptionsShape, fresh: z.boolean().optional().describe("Clear cached API and reference data first.") },
     { ...readOnly, title: "Prepare Year-End Close" },
-    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja }) => {
+    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja, fresh }) => {
+      const cache = fresh ? clearRuntimeCaches() : undefined;
       const options: YearEndCloseOptions = {
         annualReportOutsideEArveldaja: annual_report_outside_e_arveldaja === true,
         reserveCapitalAmount: reserve_capital_amount,
@@ -2075,7 +2157,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       };
       let analysis: Awaited<ReturnType<typeof analyzeYearEndClose>>;
       try {
-        analysis = await analyzeYearEndClose(api, year, options);
+        analysis = await analyzeYearEndClose(api, year, options, fresh);
       } catch (error) {
         if (error instanceof FinancialPeriodError) return toolError(error);
         throw error;
@@ -2086,7 +2168,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       const dimensionErrors = await validateCloseProposalDimensions(api, analysis);
       if (dimensionErrors.length > 0) return toolError({ error: "Account validation failed", details: dimensionErrors, note: "Nothing was written." });
       const emtaHeld = blockingEmtaFindings(analysis.emta_cit_double_expense).length > 0;
-      const planHandle = emtaHeld ? undefined : runtimeSafetyContext.planStore.issue(YEAR_END_CLOSE_PLAN_DOMAIN, {
+      const planHandle = emtaHeld || analysis.preliminary ? undefined : runtimeSafetyContext.planStore.issue(YEAR_END_CLOSE_PLAN_DOMAIN, {
         normalizedArgs: closeNormalizedArgs(year, options),
         sourceIdentities: [],
         liveSnapshot: { year, period: { ...analysis.period } },
@@ -2100,8 +2182,9 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
       });
       const preview: YearEndClosePreview = {
         ...analysis,
+        ...cacheClearMetadata(cache),
         ...(planHandle ? { plan_handle: planHandle } : {}),
-        next_step_summary: emtaHeld ? emtaCloseHold(analysis.emta_cit_double_expense) : analysis.native_year_end_close.status === "booked"
+        next_step_summary: analysis.preliminary ? analysis.execution_status.reason : emtaHeld ? emtaCloseHold(analysis.emta_cit_double_expense) : analysis.native_year_end_close.status === "booked"
           ? "e-arveldaja's own year-end close is booked for this financial year: do not book closing entries here. Show the readiness check (unresolved items, accrual review, the native close and any possible duplicates) to the owner."
           : options.annualReportOutsideEArveldaja
             ? "Fallback for an annual report prepared outside e-arveldaja: show the proposed closing entries and review items to the owner. After approval call execute_year_end_close with confirm=true, annual_report_outside_e_arveldaja=true, this single-use plan_handle and the same year and options. Changes require a fresh preview; journals remain drafts for separate registration."
@@ -2117,14 +2200,18 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
   );
 
   registerTool(server, "generate_annual_report_data",
-    "Generate Estonian RTJ micro/small-entity annual-report data: statements, cash-flow data, ratios, and notes.",
-    yearShape,
+    "Generate Estonian RTJ micro/small-entity annual-report data: statements, cash-flow data, ratios, and notes. Pass worksheet={} for signed rows, questions and drafts. RIK comparison always refreshes. Does not file or close.",
+    { ...yearShape,
+      period_start: yearShape.period_start.describe("First day (YYYY-MM-DD). For a confirmed short first year supply BOTH period_start and period_end. Reporting only."),
+      period_end: yearShape.period_end.describe("Confirmed last day (YYYY-MM-DD) in year, including a short first year."),
+      fresh: z.boolean().optional().describe("Refresh ledger and reference data first."), worksheet: worksheetSchema.optional() },
     { ...readOnly, title: "Generate Annual Report Data" },
-    async ({ year, period_start, period_end }) => {
+    async ({ year, period_start, period_end, worksheet, fresh }) => {
       let reportData: Record<string, unknown>;
       try {
-        reportData = await buildAnnualReportData(api, year, period_start, period_end);
+        reportData = await buildAnnualReportData(api, year, period_start, period_end, worksheet, fresh);
       } catch (error) {
+        if (error instanceof WorksheetError) return toolError({ error_code: "invalid_annual_worksheet", error: error.message });
         if (error instanceof FinancialPeriodError) return toolError(error);
         throw error;
       }
@@ -2211,6 +2298,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         if ("error" in analysis) {
           return toolError(analysis);
         }
+        if (analysis.preliminary) return refuseClosePlan("financial_period_not_ended", analysis.execution_status.reason);
         const dimensionErrors = await validateCloseProposalDimensions(api, analysis, true);
         if (dimensionErrors.length > 0) return toolError({ error: "Account validation failed", details: dimensionErrors, note: "Nothing was written." });
         if (blockingEmtaFindings(analysis.emta_cit_double_expense).length) {

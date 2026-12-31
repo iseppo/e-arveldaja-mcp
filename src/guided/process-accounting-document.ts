@@ -36,6 +36,7 @@ import type { BlankLeaderProof } from "../documents/lost-value-ocr.js";
 import type { ReadingCard } from "../document-reading-card.js";
 import { desandboxText } from "../external-text-renderer.js";
 import { einvoiceSupplierSignal, einvoiceSupplierWarning } from "../documents/einvoice-supplier.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 
 // GUIDED FAÇADE. `process_accounting_document` unifies the single-document
 // purchase-invoice booking flow (extract → validate → resolve supplier → check
@@ -457,7 +458,7 @@ export function registerProcessAccountingDocumentTool(
     {
       mode: (reading ? z.enum(["prepare", "create", "confirm", "read", "verify"]) : z.enum(["prepare", "create", "confirm"])).optional().describe("Workflow phase. Defaults to prepare (preview)."),
       file_ref: z.string().optional().describe("Accounting Inbox receipt_input reference instead of file_path."),
-      file_path: z.string().optional().describe("Absolute document path or base64 instead of file_ref."),
+      file_path: z.string().optional().describe(`Absolute document path or base64 instead of file_ref. ${INLINE_INPUT_LIMIT_NOTE}`),
       include_source_text: z.boolean().optional().describe("Extraction-only prepare without items. Return capped, untrusted document text for review."),
       plan_handle: z.string().optional().describe("Required single-use handle. Create uses prepare's booking plan (changed fields fail plan_drift). Confirm uses create's confirm_plan."),
       source_sha256: z.string().optional().describe("mode='create': the source_sha256 from the reviewed preview; binds the booking to the reviewed bytes."),

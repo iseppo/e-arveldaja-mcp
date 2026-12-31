@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Client } from "../types/api.js";
 import type { ApiContext } from "./crud-tools.js";
 import { fetchRegistryData, resolveSupplierInternal } from "./supplier-resolution.js";
+import { logAudit } from "../audit-log.js";
+import { HttpError } from "../http-client.js";
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 import { ARIREGISTER_AUTOCOMPLETE_DELETED, ARIREGISTER_AUTOCOMPLETE_TELIA } from "../__fixtures__/ariregister-autocomplete.js";
 
 // resolveSupplierInternal calls fetchRegistryData() when the resolution falls
@@ -779,8 +782,7 @@ describe("resolveSupplierInternal — conflicting country evidence (Codex slice 
 
 describe("fetchRegistryData — live ariregister autocomplete shape (finding 8)", () => {
   function stubBody(body: unknown) {
-    const text = JSON.stringify(body);
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, headers: { get: () => String(text.length) }, text: () => Promise.resolve(text) }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(body))));
   }
   afterEach(() => vi.unstubAllGlobals());
 
@@ -827,6 +829,55 @@ describe("fetchRegistryData — live ariregister autocomplete shape (finding 8)"
   });
 });
 
+describe("fetchRegistryData — body limits", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("aborts unused error responses instead of leaving their bodies open", async () => {
+    const onAbort = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      init.signal!.addEventListener("abort", onAbort);
+      return new Response(null, { status: 503 });
+    }));
+    await expect(fetchRegistryData("10234957")).resolves.toBeNull();
+    expect(onAbort).toHaveBeenCalledOnce();
+  });
+
+  it("ends a body that stalls after the headers at the 10 s deadline", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => new Response(new ReadableStream<Uint8Array>({
+      start(stream) {
+        init.signal!.addEventListener("abort", () => stream.error(new DOMException("aborted", "AbortError")));
+      },
+    }))));
+    let result: unknown = "pending";
+    void fetchRegistryData("10234957").then((data) => { result = data; });
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(result).toBe("pending");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(result).toBeNull();
+  });
+
+  it("stops reading an endless body without Content-Length just past 64 KiB", async () => {
+    let sent = 0;
+    const cancel = vi.fn();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+      pull(stream) {
+        // Closes at 1 MiB so that an uncapped reader fails the test instead of hanging.
+        if (sent >= 1024 * 1024) return stream.close();
+        sent += 8 * 1024;
+        stream.enqueue(new Uint8Array(8 * 1024).fill(32));
+      },
+      cancel,
+    }))));
+    await expect(fetchRegistryData("10234957")).resolves.toBeNull();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(sent).toBeLessThanOrEqual(80 * 1024);
+  });
+});
+
 describe("resolveSupplierInternal — tied supplier names (finding 9)", () => {
   it("routes a name tie to manual review and never creates a new client", async () => {
     const create = vi.fn();
@@ -841,10 +892,8 @@ describe("resolveSupplierInternal — tied supplier names (finding 9)", () => {
 });
 
 describe("resolveSupplierInternal — P2 E1 supplier-name proof at the client-create boundary", () => {
-  const REGISTRY_OK = (() => {
-    const text = JSON.stringify(ARIREGISTER_AUTOCOMPLETE_TELIA);
-    return { ok: true, headers: { get: () => String(text.length) }, text: () => Promise.resolve(text) };
-  })();
+  // A Response body is read once, so every lookup gets a new one.
+  const registryOk = async () => new Response(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_TELIA));
   const REGISTRY_DOWN = { ok: false, headers: { get: () => "0" }, text: () => Promise.resolve("") };
   const provenance = (source: string, rationale?: string, confidence?: number) => [{
     field: "supplier_name" as const, value: "PRINT", source: source as never,
@@ -909,8 +958,46 @@ describe("resolveSupplierInternal — P2 E1 supplier-name proof at the client-cr
     expect(create).not.toHaveBeenCalled();
   });
 
+  it.each(["network", 409] as const)("retains the batch guard only for uncertain create failures (%s)", async status => {
+    vi.stubGlobal("fetch", vi.fn(registryOk));
+    vi.mocked(logAudit).mockClear().mockReturnValueOnce(true);
+    const { api, create } = recordingApi();
+    const error = new HttpError("failed", status, "POST", "/clients");
+    create.mockRejectedValueOnce(error);
+    const clients: Client[] = [];
+    const run = () => resolveSupplierInternal(api, clients, fields(undefined), true, { _resolveSupplierOverrides: { country: "EST" } });
+    await expect(run()).rejects.toBe(error);
+    if (status === "network") {
+      await expect(run()).rejects.toThrow("Do not create it again");
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(logAudit).toHaveBeenCalledTimes(1);
+      expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "MUTATION_INDETERMINATE", entity_type: "client" }));
+    } else {
+      expect(logAudit).not.toHaveBeenCalled();
+      expect((await run()).created).toBe(true);
+      expect(create).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it("audits the created ID before read-back and blocks duplicate or unverified use", async () => {
+    vi.stubGlobal("fetch", vi.fn(registryOk));
+    vi.mocked(logAudit).mockClear();
+    const { api, create } = recordingApi();
+    vi.mocked(api.clients.get).mockRejectedValueOnce(new Error("503"));
+    const clients: Client[] = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(resolveSupplierInternal(api, clients, fields(undefined), true, { _resolveSupplierOverrides: { country: "EST" } }))
+        .rejects.toMatchObject({ created: true, created_object_id: 77, requires_manual_review: true });
+    }
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(logAudit).toHaveBeenCalledTimes(1);
+    expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_id: 77 }));
+    expect(logAudit).toHaveBeenCalledBefore(vi.mocked(api.clients.get));
+    expect(clients).toEqual([]);
+  });
+
   it("a top-line name with the registry's own name creates one client, named by the registry", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(REGISTRY_OK));
+    vi.stubGlobal("fetch", vi.fn(registryOk));
     const { api, create } = recordingApi();
     const result = await resolveSupplierInternal(api, [], fields(provenance("ocr", "top_line")), true, { _resolveSupplierOverrides: { country: "EST" } });
     expect(result.created).toBe(true);
@@ -919,7 +1006,7 @@ describe("resolveSupplierInternal — P2 E1 supplier-name proof at the client-cr
   });
 
   it("refuses to create a client when the register names the active company for the supplier code", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(REGISTRY_OK));
+    vi.stubGlobal("fetch", vi.fn(registryOk));
     const { api, create } = recordingApi();
     for (const execute of [false, true]) {
       const result = await resolveSupplierInternal(api, [], fields(provenance("ocr", "top_line")), execute,
@@ -932,7 +1019,7 @@ describe("resolveSupplierInternal — P2 E1 supplier-name proof at the client-cr
   });
 
   it.each([["absent", undefined], ["blank", "  "]])("refuses to preview or create a client when the required own-company name is %s", async (_label, ownCompanyName) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(REGISTRY_OK));
+    vi.stubGlobal("fetch", vi.fn(registryOk));
     const { api, create } = recordingApi();
     for (const execute of [false, true]) {
       const result = await resolveSupplierInternal(api, [], fields(provenance("ocr", "top_line")), execute, {
@@ -956,11 +1043,9 @@ describe("resolveSupplierInternal — P2 E1 supplier-name proof at the client-cr
   });
 
   it("a confirmed operator name is persisted when the registry entry's name is whitespace/NBSP", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "128" },
-      text: () => Promise.resolve(JSON.stringify({ status: "OK", data: [{ reg_code: 10234957, name: "\u00A0  ", legal_address: "Tallinn", status: "R" }] })),
-    }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(
+      JSON.stringify({ status: "OK", data: [{ reg_code: 10234957, name: "\u00A0  ", legal_address: "Tallinn", status: "R" }] }),
+    )));
     const { api, create } = recordingApi();
     const result = await resolveSupplierInternal(api, [], { supplier_name: "PRINT", supplier_reg_code: "10234957" }, true,
       { operatorSuppliedName: true, _resolveSupplierOverrides: { country: "EST" } });

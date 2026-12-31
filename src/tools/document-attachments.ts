@@ -14,6 +14,7 @@ import { toolError } from "../tool-error.js";
 import { log } from "../logger.js";
 import { recordReceiptAttachmentDigest, sha256OfBase64 } from "../receipts/attachment-digest-store.js";
 import { withPurchaseDocumentLock } from "../documents/purchase-invoice-lock.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 
 /**
  * The RIK e-Financials `document_user` endpoint (GET/PUT/DELETE
@@ -89,18 +90,40 @@ async function existingDocumentName(resource: BaseResource<unknown>, id: number)
   return file.name || "(unnamed)";
 }
 
+// attach_document and delete_document on one invoice, journal or transaction
+// run in call order, so the empty-slot check still holds at the PUT. This process
+// only. Purchase uploads additionally serialize on withPurchaseDocumentLock.
+const slotTails = new Map<string, Promise<void>>();
+
+function withDocumentSlotLock<A extends { entity_type: DocumentEntityType; id: number }, T>(
+  api: ApiContext,
+  handler: (args: A) => Promise<T>,
+): (args: A) => Promise<T> {
+  return async args => {
+    const connection = resolveDocumentResource(api, args.entity_type).connectionFingerprint;
+    const key = `${connection}:${args.entity_type}:${args.id}`;
+    const run = () => handler(args);
+    const previous = slotTails.get(key) ?? Promise.resolve();
+    const result = previous.then(run);
+    const tail = result.then(() => undefined, () => undefined);
+    slotTails.set(key, tail);
+    try { return await result; }
+    finally { if (slotTails.get(key) === tail) slotTails.delete(key); }
+  };
+}
+
 export function registerDocumentAttachmentTools(server: McpServer, api: ApiContext): void {
   registerTool(server, "attach_document",
     "Attach a source document (PDF/JPG/PNG) to a purchase invoice, sale invoice, journal, or bank transaction. A record holds one document: an existing one is refused (document_exists) unless replace_existing=true, which overwrites it. RPS requires a source document on every accounting entry; manual journals and directly-booked transactions need one too.",
     {
       entity_type: entityTypeParam,
       id: coerceId.describe("ID of the record to attach the document to."),
-      file_path: z.string().describe("Absolute path to the source document (PDF/JPG/PNG), or inline content as base64:<data> or base64:<ext>:<data>."),
+      file_path: z.string().describe(`Absolute path to the source document (PDF/JPG/PNG), or inline content as base64:<data> or base64:<ext>:<data>. ${INLINE_INPUT_LIMIT_NOTE}`),
       file_name: z.string().optional().describe("Name for the uploaded document; defaults to the source file's name. The file's extension is kept."),
       replace_existing: z.boolean().optional().describe("Overwrite a document already attached to the record (the old file is lost). Default false: refuse with document_exists."),
     },
     { ...destructive, openWorldHint: true, title: "Attach Source Document" },
-    async ({ entity_type, id, file_path, file_name, replace_existing }) => {
+    withDocumentSlotLock(api, async ({ entity_type, id, file_path, file_name, replace_existing }) => {
       if (!file_path.toLowerCase().startsWith("base64:") && !isAbsolute(file_path)) {
         return toolError({ category: "invalid_file_path", error: "file_path must be an absolute path or base64:[<ext>:]<data>." });
       }
@@ -153,7 +176,7 @@ export function registerDocumentAttachmentTools(server: McpServer, api: ApiConte
       } finally {
         if (upload.cleanup) await upload.cleanup();
       }
-    }
+    })
   );
 
   registerTool(server, "get_document",
@@ -204,16 +227,16 @@ export function registerDocumentAttachmentTools(server: McpServer, api: ApiConte
       id: coerceId.describe("ID of the record whose document to delete."),
     },
     { ...destructive, openWorldHint: true, title: "Delete Source Document" },
-    async ({ entity_type, id }) => {
+    withDocumentSlotLock(api, async ({ entity_type, id }) => {
       const resource = resolveDocumentResource(api, entity_type);
       const result = await resource.deleteDocument(id);
       logAudit({
-        tool: "delete_document", action: "DELETED", entity_type: DOCUMENT_ENTITIES[entity_type].audit,
+        tool: "delete_document", action: "DOCUMENT_DELETED", entity_type: DOCUMENT_ENTITIES[entity_type].audit,
         entity_id: id,
         summary: `Deleted source document from ${entity_type} ${id}`,
         details: {},
       });
       return { content: [{ type: "text", text: toMcpJson(result) }] };
-    }
+    })
   );
 }

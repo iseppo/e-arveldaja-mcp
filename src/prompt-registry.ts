@@ -84,7 +84,7 @@ export function promptToolAvailability(options: PromptToolSurfaceOptions = {}): 
     if (meta.granular_of && exposure?.exposeGranularTools !== true) return false;
     switch (meta.feature) {
       case "setup":
-        return tool === "get_setup_instructions" || options.setupMode === true || exposure?.exposeSetupTools === true;
+        return tool === "get_setup_instructions" || tool === "send_feedback" || options.setupMode === true || exposure?.exposeSetupTools === true;
       case "sales": return exposure?.enableSales !== false;
       case "products": return exposure?.enableProducts !== false;
       case "tax": return exposure?.enableTaxTools !== false;
@@ -184,6 +184,7 @@ const COMPANY_OVERVIEW_VARIANTS: readonly PromptVariant[] = [
   { name: "sales", advertisedTools: ["compute_receivables_aging"] },
 ];
 const LIMITED_VAT_VARIANT: PromptVariant = { name: "limited-vat", advertisedTools: ["limited_vat"] };
+const ANNUAL_WORKSHEET_VARIANT: PromptVariant = { name: "annual-worksheet", advertisedTools: ["generate_annual_report_data"] };
 const LIGHTYEAR_VARIANTS: readonly PromptVariant[] = [
   { name: "foreign-tax-credit", advertisedTools: ["check_foreign_tax_credit"] },
 ];
@@ -438,7 +439,7 @@ const PROMPT_DEFINITIONS = [
     },
     featurePredicate: enabled,
     requiredTools: ["run_accounting_report"],
-    variants: [LIMITED_VAT_VARIANT],
+    variants: [LIMITED_VAT_VARIANT, ANNUAL_WORKSHEET_VARIANT],
   },
   {
     name: "new-supplier",

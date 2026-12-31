@@ -1,5 +1,6 @@
 import { EurValuationError, verifiedPostingEurAmount } from "../../account-postings.js";
 import { invoiceLinksFromTransaction } from "../../banking/receipt-ledger-check.js";
+import { positiveEurAmount } from "../../banking/eur-amount-proof.js";
 import { isUnpaidPaymentStatus } from "../../banking/reconciliation/match-score.js";
 import { addUtcDays, daysPastDue } from "../../date-utils.js";
 import { eurGross, signedByInvoiceType } from "../../money.js";
@@ -11,6 +12,9 @@ import type { Account, Journal, PurchaseInvoice, SaleInvoice, Transaction } from
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
 type Invoice = SaleInvoice | PurchaseInvoice;
+export function isPaidZeroInvoice(inv: Invoice): boolean {
+  return inv.payment_status === "PAID" && inv.gross_price === 0 && (inv.base_gross_price ?? 0) === 0;
+}
 interface Position {
   invoice: Invoice;
   cutoff: number;
@@ -83,7 +87,7 @@ function cents(value: number | undefined): number | undefined {
   try { return exactCents(value); } catch { return undefined; }
 }
 
-function postingCents(p: Journal["postings"][number], j: Journal) {
+export function postingCents(p: Journal["postings"][number], j: Journal) {
   try { return cents(verifiedPostingEurAmount(p, j)); }
   catch (error) {
     if (error instanceof EurValuationError) return undefined;
@@ -91,7 +95,7 @@ function postingCents(p: Journal["postings"][number], j: Journal) {
   }
 }
 
-function indexBy<T>(rows: T[], key: (row: T) => number | undefined) {
+export function indexBy<T>(rows: T[], key: (row: T) => number | undefined) {
   const index = new Map<number, T[]>();
   for (const row of rows) {
     const id = key(row);
@@ -106,7 +110,7 @@ function allowanceRole(a: Account) {
   return a.account_type_est === "Varad" && /ebatõenäoli|nõuete allahind|allowance for doubtful/iu.test(a.name_est);
 }
 
-function controlRole(a: Account, sales: boolean) {
+export function controlRole(a: Account, sales: boolean) {
   return sales
     ? a.account_type_est === "Varad" && !allowanceRole(a) &&
       /ostjate(?:lt)? .*arve|nõuded ostjate|trade receivables|accounts receivable/iu.test(a.name_est)
@@ -114,7 +118,7 @@ function controlRole(a: Account, sales: boolean) {
       /võlad (?:tarnijatele|hankijatele)|tarnijatele tasumata|trade payables|accounts payable/iu.test(a.name_est);
 }
 
-function controlAccount(j: Journal, sales: boolean, chart: Map<number, Account>, explicit?: number) {
+export function controlAccount(j: Journal, sales: boolean, chart: Map<number, Account>, explicit?: number) {
   const type = sales ? "Varad" : "Kohustused";
   const possible = new Set(j.postings.filter(p => !p.is_deleted &&
     chart.get(p.accounts_id)?.account_type_est === type && !chart.get(p.accounts_id)?.is_vat_account)
@@ -187,7 +191,7 @@ interface Allocation { date: string; amount: number; tx: number; client: Journal
 
 /** List rows often lack items. A single explicit invoice backlink and
  * the matching registered contra leg can still prove a simple payment. */
-function paymentLinks(
+export function paymentLinks(
   sales: boolean, transactions: Transaction[], receipts: Map<number, Journal[]>,
   linked: Map<number, number[]>, accountOf: Map<number, number>,
 ) {
@@ -209,16 +213,22 @@ function paymentLinks(
       if (account && amount && amount > 0) assigned.set(account, (assigned.get(account) ?? 0) + amount);
       else invalid.set(link.id, registration ?? []);
     }
-    const proven = j && t.cl_currencies_id === "EUR" && j.effective_date === t.date &&
+    const normal = sales ? "C" : "D";
+    // A linked refund reverses a collection. Require the opposite control
+    // posting as well as a matching transaction direction, never text alone.
+    const refund = t.type === normal;
+    const proven = j && t.cl_currencies_id === "EUR" && positiveEurAmount(t).ok &&
+      (t.type === "D" || t.type === "C") && j.effective_date === t.date &&
       [...assigned.values()].reduce((s, v) => s + v, 0) <= (cents(t.amount) ?? 0) &&
       [...assigned].every(([account, total]) => total === j.postings
-        .filter(p => !p.is_deleted && p.accounts_id === account && p.type === (sales ? "C" : "D"))
-        .reduce((s, p) => s + (postingCents(p, j) ?? NaN), 0));
+        .filter(p => !p.is_deleted && p.accounts_id === account)
+        .reduce((s, p) => (p.type === "D" || p.type === "C") && (p.type === normal) !== refund
+          ? s + (postingCents(p, j) ?? NaN) : NaN, 0));
     for (const link of links) {
       if (!proven) invalid.set(link.id, registration ?? []);
       if (invalid.has(link.id)) continue;
       if (!allocations.has(link.id)) allocations.set(link.id, []);
-      allocations.get(link.id)!.push({ date: t.date, amount: exactCents(link.amount!), tx: t.id, client: j!.clients_id });
+      allocations.get(link.id)!.push({ date: t.date, amount: (refund ? -1 : 1) * exactCents(link.amount!), tx: t.id, client: j!.clients_id });
     }
   }
   return { allocations, invalid };
@@ -285,7 +295,7 @@ export function checkInvoices(data: YearLedger): CheckResult {
       // Some confirmed zero-total invoices have no journal at all. Cash
       // invoices can either bypass the control account or clear it in a
       // separate transaction. Only the former are outside this comparison.
-      if (!js.length && inv.payment_status === "PAID" && inv.gross_price === 0 && (inv.base_gross_price ?? 0) === 0) continue;
+      if (!js.length && isPaidZeroInvoice(inv)) continue;
       if (inv.paid_in_cash && j && !j.postings.some(p => !p.is_deleted &&
         (controls.has(p.accounts_id) || p.accounts_id === explicit))) continue;
       const account = j && controlAccount(j, sales, chart, explicit);
@@ -325,6 +335,11 @@ export function checkInvoices(data: YearLedger): CheckResult {
     }
     const differences: Difference[] = [];
     const { allocations, invalid } = paymentLinks(sales, transactions, receipts, linked, accountOf);
+    const settlements = indexBy(rows.filter(j => j.operation_type === "SETTLEMENT"), j => j.operations_id);
+    const offsetCounts = new Map<number, number>();
+    for (const invoices of parties.values()) for (const inv of invoices) {
+      for (const id of inv.settlements ?? []) offsetCounts.set(id, (offsetCounts.get(id) ?? 0) + 1);
+    }
 
     for (const client of [...new Set([...byParty.keys(), ...parties.keys()])].sort((a, b) => a - b)) {
       const gap = (reason: string) => partyGap(client, reason);
@@ -340,6 +355,7 @@ export function checkInvoices(data: YearLedger): CheckResult {
       if (blocked.has(client)) continue;
       const positions = new Map<number, Position>();
       const payments = new Set<number>();
+      const appliedOffsets = new Set<Journal>();
       const crossPartyInvoices = new Set<number>();
       for (const inv of invoices) {
         if (!isUnpaidPaymentStatus(inv.payment_status) && inv.payment_status !== "PAID" && inv.payment_status !== "PARTIALLY_PAID") {
@@ -353,8 +369,29 @@ export function checkInvoices(data: YearLedger): CheckResult {
         const amount = "sale_invoice_type" in inv ? signedByInvoiceType(gross, inv) : gross;
         const position = { invoice: inv, cutoff: inv.journal_date <= data.end ? amount : 0, remaining: amount };
         const links = allocations.get(inv.id!) ?? [];
-        if (invalid.has(inv.id!) || inv.settlements?.length || inv.transactions?.some(id => !links.some(l => l.tx === id))) {
+        if (invalid.has(inv.id!) || inv.transactions?.some(id => !links.some(l => l.tx === id))) {
           hold(client, journalGap(linksMissing, invalid.get(inv.id!) ?? []));
+        }
+        // A settlement can clear both a sale and a purchase. Prove the
+        // invoice independently on this side before assigning its control leg.
+        for (const id of inv.settlements ?? []) {
+          const candidates = settlements.get(id) ?? [];
+          const j = candidates.length === 1 ? candidates[0] : undefined;
+          if (!j?.id || offsetCounts.get(id) !== 1 || j.clients_id !== client ||
+              !isStrictDate(j.effective_date) || j.effective_date < inv.journal_date ||
+              invoices.some(i => i.journal_date <= j.effective_date && i.settlements == null)) {
+            hold(client, journalGap(linksMissing, candidates));
+            continue;
+          }
+          const legs = j.postings.filter(p => !p.is_deleted && controls.has(p.accounts_id));
+          const change = legs.reduce((sum, p) => sum + (p.type === normal ? 1 : -1) * (postingCents(p, j) ?? NaN), 0);
+          if (!Number.isSafeInteger(change) || !change || legs.some(p => p.accounts_id !== accountOf.get(inv.id!))) {
+            hold(client, journalGap(linksMissing, [j]));
+            continue;
+          }
+          appliedOffsets.add(j);
+          position.remaining += change;
+          if (j.effective_date <= data.end) position.cutoff += change;
         }
         for (const link of links) {
           // A verified payment reduces the linked invoice, while its ledger
@@ -408,7 +445,7 @@ export function checkInvoices(data: YearLedger): CheckResult {
             if (before) unassignedPayments -= change;
             else laterPayments -= change;
           }
-          if (j.operation_type !== operation && !loss && !(payment && payments.has(j.operations_id!))) {
+          if (j.operation_type !== operation && !loss && !appliedOffsets.has(j) && !(payment && payments.has(j.operations_id!))) {
             if (before) adjustments.set(j, (adjustments.get(j) ?? 0) + change);
             else if (!payment) subsequent += change;
           }

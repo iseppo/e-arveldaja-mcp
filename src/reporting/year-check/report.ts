@@ -1,10 +1,13 @@
 import { createHash } from "node:crypto";
 import { canonicalPlanJson } from "../../plan-canonicalization.js";
 import { roundMoney } from "../../money.js";
+import { addUtcDays } from "../../date-utils.js";
 import { yearCoverage } from "./coverage.js";
 import { deferredTopics } from "./scope.js";
 import { outsideScope, yearChecks, type CheckDefinition } from "./registry.js";
 import type { CheckResult, CheckStatus, Finding, YearLedger } from "./types.js";
+import type { AnnualReviewOutput } from "../annual-review.js";
+import type { DetailCoverage } from "./detail-coverage.js";
 
 export { yearChecks };
 export const detailGetLimit = 100;
@@ -32,7 +35,7 @@ function summarize({ id, name, codes }: CheckDefinition, result: CheckResult, pe
 
 // The loader orders lists before hashing. Stream rows so the fingerprint
 // does not require a second, ledger-sized JSON document in memory.
-function fingerprint(data: YearLedger) {
+export function fingerprint(data: object) {
   const hash = createHash("sha256");
   for (const [key, value] of Object.entries(data).sort(([a], [b]) => a.localeCompare(b))) {
     hash.update(key + "\n");
@@ -43,6 +46,9 @@ function fingerprint(data: YearLedger) {
 
 export interface YearCheckResult {
   report: "year_check";
+  coverage?: DetailCoverage;
+  annual_review?: AnnualReviewOutput;
+  open_balances?: ReturnType<typeof import("../invoice-cutoff.js").annualInvoiceBalances>;
   /** Saved company facts used for this period. Findings remain visible. */
   answered_count: number;
   detail_get_limit: number;
@@ -71,7 +77,7 @@ export function unavailable(year: number, asOf: string, reason: string): YearChe
   };
 }
 
-export function runYearCheck(data: YearLedger): YearCheckResult {
+export function runYearCheck(data: YearLedger, details?: DetailCoverage): YearCheckResult {
   const findings: Finding[] = [];
   const coverage = yearCoverage(data);
   if (coverage.overflow) return unavailable(data.year, data.asOf, "Kannete summa on täpseks võrdluseks liiga suur.");
@@ -89,18 +95,25 @@ export function runYearCheck(data: YearLedger): YearCheckResult {
       const ids = [...new Set(f.journal_ids)];
       const recent = ids.length > 10 ? {
         journal_count: ids.length,
-        journal_ids: ids.sort((a,b) => (dates.get(b) ?? "").localeCompare(dates.get(a) ?? "") || b - a).slice(0, 10),
+        journal_ids: ids.sort((a,b) => (dates.get(b) ?? "").localeCompare(dates.get(a) ?? "") || b - a),
       } : {};
       findings.push({ ...f, ...recent, check_id: id, cause_ids: f.cause_ids?.filter(key => !initial.has(key)),
         ...(assets && assets > 0 && exposure != null
         ? { percent_of_assets: roundMoney(100 * Math.abs(exposure) / assets) } : {}) });
     }
-    return summarize(check, { ...result, gaps: [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])] }, coverage.pending.get(id));
+    const gaps = [...(coverage.gaps.get(id) ?? []), ...(result.gaps ?? [])];
+    if (id === 4 && details?.mode === "complete") {
+      const start = addUtcDays(data.period.from, -45);
+      const missing = data.purchases?.filter(i => !i.is_deleted && i.status === "CONFIRMED" && !i.items?.length &&
+        i.journal_date >= start && i.journal_date <= (details.cutoff_through ?? data.end)).length;
+      if (missing) gaps.push(`Teenuseperioodi kontrolliks puuduvad ${missing} ostuarve read.`);
+    }
+    return summarize(check, { ...result, gaps }, coverage.pending.get(id));
   });
   return {
     report: "year_check", detail_get_limit: detailGetLimit, year: data.year, period: data.period, as_of: data.asOf, checked_through: data.end,
     answered_count: data.vatFromOwnerSetting && data.vatHistory?.some(p => p.from <= data.end && p.to >= data.period.from) ? 1 : 0,
-    preliminary: data.end < data.period.to, legal_form: data.legalForm, drafts: coverage.drafts,
+    preliminary: data.asOf <= data.period.to, legal_form: data.legalForm, drafts: coverage.drafts,
     ledger_fingerprint: fingerprint(data),
     purchase_detail_get_limit: purchaseDetailLimit,
     purchase_details_missing: data.purchases?.filter(i => !i.is_deleted && i.status === "CONFIRMED" && !i.items?.length &&

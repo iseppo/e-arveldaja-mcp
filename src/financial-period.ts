@@ -295,6 +295,37 @@ export function resolveFinancialPeriod(input: {
   return { from: yearStart, to: yearEnd, source: "calendar" };
 }
 
+/**
+ * Read-only annual reports accept a confirmed pair of dates for a short first
+ * year. Never infer one from the first ledger row. Keep this route separate
+ * from closing, dividends and all write/approval paths.
+ */
+export function resolveReportFinancialPeriod(input: Parameters<typeof resolveFinancialPeriod>[0]): FinancialPeriod {
+  const { periodStart: from, periodEnd: to, year, journals, accounts } = input;
+  if (!from || !to || !isIsoCalendarDate(from) || !isIsoCalendarDate(to) ||
+      Number(to.slice(0, 4)) !== year || from > to || from <= defaultStartFor(to)) {
+    return resolveFinancialPeriod(input);
+  }
+  const evidence = nativeClosePeriods(journals, accounts);
+  // Use native evidence (including conflicting titles) exactly as for any
+  // explicit pair, even when the period ends on 31 December.
+  if (evidence.some(e => e.to.slice(0, 4) === String(year))) return resolveNonCalendarPeriod(input);
+  checkPriorClose(year, from, to, journals, accounts, evidence);
+  const broughtForward = new Set([accounts.currentYearProfit, accounts.retainedEarnings,
+    accounts.calculatedResult, ...accounts.profitAndLoss]);
+  const priorActivity = journals.some(j => !j.is_deleted && isOpeningBalanceJournal(j) &&
+    j.effective_date >= from && j.effective_date <= to && (j.postings ?? []).some(p =>
+      !p.is_deleted && broughtForward.has(p.accounts_id) && (p.amount !== 0 || (p.base_amount ?? 0) !== 0)));
+  if (priorActivity || journals.some(j => !j.is_deleted && (!isIsoCalendarDate(j.effective_date) || j.effective_date < from)) ||
+      unreadableCloses(journals, accounts).some(j => j.effective_date <= to)) {
+    throw new FinancialPeriodError("short_first_period_conflict",
+      "The short first period conflicts with prior activity, opening results or an unreadable closing period.",
+      { year, period_start: from, period_end: to },
+      "Check the company start and native close dates. Do not leave earlier entries outside the first report.");
+  }
+  return { from, to, source: "period_end" };
+}
+
 /** A late transfer must actually move a nonzero result to retained earnings or reserves. */
 function isPostedResultTransfer(journal: Journal, accounts: FinancialPeriodAccounts): boolean {
   return isRetainedTransferShape(journal, accounts) && movesPostedResult(journal, accounts);

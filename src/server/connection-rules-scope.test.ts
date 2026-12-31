@@ -15,6 +15,7 @@ import { JournalsApi } from "../api/journals.api.js";
 import { ClientsApi } from "../api/clients.api.js";
 import { SaleInvoicesApi } from "../api/sale-invoices.api.js";
 import { PurchaseInvoicesApi } from "../api/purchase-invoices.api.js";
+import { TransactionsApi } from "../api/transactions.api.js";
 import * as paths from "../paths.js";
 
 const configs: NamedConfig[] = ["a", "b"].map(name => ({
@@ -71,6 +72,7 @@ describe("invocation-scoped accounting rules", () => {
     vi.spyOn(ClientsApi.prototype, "listAll").mockResolvedValue([]);
     vi.spyOn(SaleInvoicesApi.prototype, "listAll").mockResolvedValue([]);
     vi.spyOn(PurchaseInvoicesApi.prototype, "listAll").mockResolvedValue([]);
+    vi.spyOn(TransactionsApi.prototype, "listAll").mockResolvedValue([]);
 
     const bootstrap = await createMcpServer({ configs, toolProfile: "full", connect: false });
     const client = new Client({ name: "rules-scope-test", version: "1" });

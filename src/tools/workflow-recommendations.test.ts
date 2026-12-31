@@ -665,6 +665,30 @@ describe("recommend_workflow", () => {
     }
   });
 
+  it.each(["guided", "guided-sales", "standard", "full"] as const)("starts annual reports with whole-year evidence on %s", async profile => {
+    for (const goal of ["Aita aastaaruanne teha", "Võrdle majandusaasta aruannet", "andmesild", "review annual report"]) {
+      const payload = await callOnProfile(profile, { goal });
+      expect(payload.recommended_workflow).toMatchObject({ id: "annual-report-review", prompt: "year-end-check" });
+      expect(payload.next_actions).toMatchObject([{ tool: "run_accounting_report",
+        args: { report: "year_check", coverage: "complete", annual_review: {}, fresh: true } }]);
+    }
+  });
+
+  it.each([
+    ["Import CAMT XML for the annual report", "import-camt"],
+    ["Reconcile bank transactions for the annual report", "reconcile-bank"],
+    ["Match payments for the annual report", "reconcile-bank"],
+    ["Sobita maksed aastaaruande jaoks", "reconcile-bank"],
+    ["Reconcile the annual report with the ledger", "annual-report-review"],
+    ["Check that the annual report and ledger match", "annual-report-review"],
+    ["Classify transactions for the annual report", "classify-unmatched"],
+    ["Impordi kviitungid aastaaruande jaoks", "receipt-batch"],
+    ["Read only annual report review", "annual-report-review"],
+  ])("prioritizes an explicit task in %s", async (goal, id) => {
+    const payload = await callOnProfile("full", { goal });
+    expect(payload.recommended_workflow.id).toBe(id);
+  });
+
   it("routes month-end close on guided to run_accounting_report month_end", async () => {
     const payload = await callOnProfile("guided", { goal: "month end close" });
     expect(payload.recommended_workflow.id).toBe("month-end-close");

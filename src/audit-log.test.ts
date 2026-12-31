@@ -395,6 +395,84 @@ describe("audit log Markdown rendering", () => {
     }
   });
 
+  it.each(["et", "en"])("filters the additional bank and workflow events with %s labels", async lang => {
+    process.env.EARVELDAJA_AUDIT_LANG = lang;
+    tempDir = await mkdtemp(join(tmpdir(), "audit-workflow-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "acme");
+    const events = [
+      ["PREPARE_FAILED", "transaction", "Ettevalmistamine ebaõnnestus", "Preparation failed"],
+      ["CONFIRM_FAILED", "transaction", "Kinnitamine ebaõnnestus", "Confirmation failed"],
+      ["LEDGER_CHECK_FAILED", "transaction", "Kande kontroll ebaõnnestus", "Ledger check failed"],
+      ["RELEASED", "purchase_invoice", "Vabastatud", "Released"],
+      ["DOCUMENT_DELETED", "journal", "Alusdokument kustutatud", "Source document deleted"],
+      ["ACKNOWLEDGED", "camt_journal_review", "CAMT kande ülevaatus", "CAMT journal review"],
+      ["UPDATED", "company_vat_status", "Ettevõtte käibemaksustaatus", "Company VAT status"],
+    ] as const;
+    for (const [action, entity_type] of events) {
+      expect(audit.logAudit({ action, entity_type, summary: "probe", tool: "probe", details: {} })).toBe(true);
+    }
+    for (const [action, entity_type, et, en] of events) {
+      const found = audit.getAuditLog({ action: audit.AuditAction.parse(action), entity_type: audit.AuditEntityType.parse(entity_type) });
+      expect(found.match(/<!-- audit:/g)).toHaveLength(1);
+      expect(found.toLowerCase()).toContain((lang === "et" ? et : en).toLowerCase());
+    }
+  });
+
+  it("keeps a document removal out of the parent record deletion history", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-document-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "acme");
+    audit.logAudit({tool:"delete_document",action:"DOCUMENT_DELETED",entity_type:"journal",entity_id:7,summary:"Removed file",details:{}});
+    expect(audit.getAuditLog({entity_type:"journal",action:"DELETED"})).toBe("");
+    const found = audit.getAuditLog({entity_type:"journal",action:"DOCUMENT_DELETED"});
+    expect(found).toContain("Removed file");
+    expect(found).not.toContain("Journal #7 deleted");
+  });
+
+  it("finds guided sale confirm, invalidate and delete by their filter values", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-guided-sale-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "acme");
+    const { setupSaleTools } = await import("./__fixtures__/sale-tools.js");
+    try {
+      const tools = await setupSaleTools();
+      const id = await tools.sale({}, false);
+      for (const action of ["confirm", "invalidate", "delete"]) {
+        const args = { action, id };
+        const prepared = await tools.call("manage_sale_invoice", { ...args, mode: "prepare" });
+        expect(prepared.plan_handle).toBeTruthy();
+        await tools.call("manage_sale_invoice", { ...args, mode: "execute", plan_handle: prepared.plan_handle });
+      }
+      for (const action of ["CONFIRMED", "INVALIDATED", "DELETED"] as const) {
+        const found = audit.getAuditLog({ action, entity_type: "sale_invoice" });
+        expect(found).toContain(`"a":"${action}","e":"sale_invoice","id":${id}`);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("finds entries logged under the old action names without rewriting the log", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "audit-legacy-actions-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "acme");
+    const stored = ["CONFIRM", "INVALIDATE", "DELETE"].map((a, index) =>
+      `### 2026-03-01 10:00:0${index} — old #${index + 1}\n\n<!-- audit:{"t":"manage_sale_invoice","a":"${a}","e":"sale_invoice","id":${index + 1}} -->\nold\n---\n\n`).join("");
+    const logFile = join(tempDir, "logs", "acme.audit.md");
+    writeFileSync(logFile, stored);
+    for (const [index, action] of (["CONFIRMED", "INVALIDATED", "DELETED"] as const).entries()) {
+      const found = audit.getAuditLog({ action });
+      expect(found).toContain(`old #${index + 1}`);
+      expect(found.match(/<!-- audit:/g)).toHaveLength(1);
+      const oldAction = ["CONFIRM", "INVALIDATE", "DELETE"][index]!;
+      expect(audit.getAuditLog({ action: oldAction })).toBe(found);
+      expect(audit.AuditAction.safeParse(oldAction).success).toBe(false);
+      expect(audit.getAuditLog({ action, entity_type: "journal" })).toBe("");
+    }
+    expect(readFileSync(logFile, "utf-8")).toBe(stored);
+  });
+
   it("renders batch reasons with a human label instead of the raw detail key", async () => {
     process.env.EARVELDAJA_AUDIT_LANG = "et";
     tempDir = await mkdtemp(join(tmpdir(), "e-arveldaja-audit-log-render-batch-"));
@@ -480,6 +558,27 @@ describe("audit log labels", () => {
       await rm(tempDir, { recursive: true, force: true });
       tempDir = undefined;
     }
+  });
+
+  it("distinguishes unreadable logs and broken company bindings from empty history", async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "e-arveldaja-audit-read-"));
+    const audit = await loadAuditLogModule(tempDir);
+    audit.initAuditLog(() => "env", { env: "fingerprint" });
+    const dir = join(tempDir, "logs");
+    mkdirSync(join(dir, "broken.audit.md"));
+    expect(() => audit.listAuditLogs()).toThrow(audit.AuditLogReadError);
+    audit.setAuditLogLabel("env", "Acme");
+    writeFileSync(join(dir, ".audit-labels.json"), "{");
+    const append = () => audit.logAudit({ tool: "create_purchase_invoice", action: "CREATED",
+      entity_type: "purchase_invoice", summary: "Preserved entry", details: {} });
+    expect(append()).toBe(true);
+    expect(audit.getAuditLogByLabel("Acme")).toContain("Preserved entry");
+    expect(() => audit.initAuditLog(() => "env", { env: "fingerprint" })).not.toThrow();
+    expect(append()).toBe(true);
+    expect((await readdir(dir)).some(f => f.startsWith("pending-") && f.endsWith(".audit.md"))).toBe(true);
+    expect(() => audit.getSessionAuditPage()).toThrow(audit.AuditLogReadError);
+    expect(() => audit.setAuditLogLabel("env", "Acme")).toThrow(audit.AuditLogReadError);
+    expect(readFileSync(join(dir, ".audit-labels.json"), "utf8")).toBe("{");
   });
 
   it("migrates an existing log file when a company label is assigned", async () => {
@@ -1515,7 +1614,7 @@ describe("clear_session_log tombstone (L7) and audit-failure visibility (L4)", (
     }
   });
 
-  const entry = (id: number) => ({
+  const entry = (id: number): Parameters<typeof import("./audit-log.js").logAudit>[0] => ({
     tool: "create_journal",
     action: "CREATED",
     entity_type: "journal",

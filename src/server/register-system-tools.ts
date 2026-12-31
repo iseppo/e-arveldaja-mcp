@@ -9,14 +9,14 @@ import { buildSwitchBlockedPayload } from "../connection-safety.js";
 import { switchActiveConnection } from "../runtime/connection-manager.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { registerCredentialTools } from "../tools/credential-tools.js";
+import { registerFeedbackTool } from "../tools/feedback.js";
 import { registerCacheControlTool } from "../cache-control.js";
 import { toolError } from "../tool-error.js";
 import { toMcpJson, wrapUntrustedOcr, capUntrustedText, MAX_UNTRUSTED_TEXT_CHARS } from "../mcp-json.js";
 import { readOnly, mutate, destructive } from "../annotations.js";
 import {
-  getAuditLog,
-  getAuditLogByLabel,
-  getAuditLogByConnection,
+  AuditLogReadError,
+  getSessionAuditPage,
   listAuditLogs,
   clearAuditLog,
   AuditEntityType,
@@ -108,6 +108,8 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       }],
     })
   );
+
+  registerFeedbackTool(publicServer);
 
   // Credential-management tools are only needed in setup mode (no connections
   // yet) or when an operator is adding/rotating credentials, so they are hidden
@@ -252,11 +254,14 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
         date_to: params.date_to,
         limit: params.limit,
       };
-      const content = params.connection
-        ? params.connection.startsWith("connection:")
-          ? getAuditLogByConnection(params.connection.slice("connection:".length), filter)
-          : getAuditLogByLabel(params.connection, filter) || getAuditLogByConnection(params.connection, filter)
-        : getAuditLog(filter);
+      let page;
+      try {
+        page = getSessionAuditPage(params.connection, filter);
+      } catch (error) {
+        if (error instanceof AuditLogReadError) return toolError({ category: "audit_log_unreadable", error: error.message });
+        throw error;
+      }
+      const { content, matched } = page;
       // Audit log entries embed OCR/CAMT/Wise-origin fields (PDF item titles,
       // bank-statement descriptions, auto-booking titles). Reading them back
       // to the LLM without a sandbox turns this readback into another bypass
@@ -274,8 +279,8 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       const capped = capUntrustedText(newest.text, MAX_UNTRUSTED_TEXT_CHARS);
       const wrapped = wrapUntrustedOcr(capped.text) ?? capped.text ?? content;
       const notices = [
-        ...(newest.omitted > 0
-          ? [`only the newest ${newest.shown} of ${newest.shown + newest.omitted} entries are shown, ${newest.omitted} older left out; ` +
+        ...(matched > newest.shown
+          ? [`only the newest ${newest.shown} of ${matched} entries are shown, ${matched - newest.shown} older left out; ` +
             "read them with date_to set to the time of the oldest entry shown"]
           : []),
         ...(capped.truncated ? [`the newest entry is too long: its first ${MAX_UNTRUSTED_TEXT_CHARS} of ${capped.original_length} chars are shown`] : []),
@@ -295,7 +300,13 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
     {},
     { ...readOnly, title: "List Audit Logs" },
     async () => {
-      const logs = listAuditLogs();
+      let logs;
+      try {
+        logs = listAuditLogs();
+      } catch (error) {
+        if (error instanceof AuditLogReadError) return toolError({ category: "audit_log_unreadable", error: error.message });
+        throw error;
+      }
       const items = logs.map(l => ({
         connection: l.connection,
         file: l.file,

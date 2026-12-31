@@ -66,6 +66,10 @@ Do not claim completion, commit, tag, publish, or push until the relevant verifi
 
 ## Git Workflow
 
+### Release containing the fixes from issue #66
+
+For the first public release that includes Tom Kristian Abel’s five contributions, retain the named thanks in `CHANGELOG.md` and thank him by full name in both Estonian and English seppo.ai release news. See [the prepared news copy](docs/issue-66-release-news.md). Check the actual version number and verify both public pages after publication. Do not publish the news before the package and registry release are available.
+
 - Check `git status --short --branch` before editing, before staging, and before final reporting.
 - The worktree may contain user changes. Do not revert changes you did not make.
 - Stage only files relevant to the completed task.

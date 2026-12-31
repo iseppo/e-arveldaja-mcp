@@ -527,7 +527,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
 
   registerTool(server, "invalidate_sale_invoice",
     "Return a confirmed sale invoice to draft status for editing. Required before delete_sale_invoice against a CONFIRMED invoice. RPS § 10: corrections must stay traceable — record why and what replaces it.",
-    idParam.shape, { ...mutate, title: "Invalidate Sale Invoice" }, lifecycleHandler("invalidate_sale_invoice", "Invalidated", "sale_invoice", (id) => withSaleInvoiceLock(id, () => api.saleInvoices.invalidate(id))));
+    idParam.shape, { ...destructive, title: "Invalidate Sale Invoice" }, lifecycleHandler("invalidate_sale_invoice", "Invalidated", "sale_invoice", (id) => withSaleInvoiceLock(id, () => api.saleInvoices.invalidate(id))));
 
   registerTool(server, "get_sale_invoice_delivery_options", "Get available delivery methods for a sales invoice (e-invoice or email)", idParam.shape, { ...readOnly, title: "Get Sale Invoice Delivery Options" }, async ({ id }) => {
     const result = await api.saleInvoices.getDeliveryOptions(id);

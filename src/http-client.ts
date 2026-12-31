@@ -13,6 +13,19 @@ import { rateLimitDiagnosticsFor } from "./rate-limit-diagnostics.js";
 /** Tells e-arveldaja which client and version sent a request; it names no user or company. */
 export const USER_AGENT = `e-arveldaja-mcp/${PACKAGE_VERSION}`;
 
+/** Separate from RIK: fixed destination, no company config, authorization, retries or redirects. */
+export const FEEDBACK_ENDPOINT = "https://tagasiside.seppo.ai/mcp";
+export function postFeedback(id: string, kind: "bug" | "idea" | "message", message: string): Promise<Response> {
+  return fetch(FEEDBACK_ENDPOINT, {
+    method: "POST",
+    redirect: "error",
+    credentials: "omit",
+    headers: { "content-type": "application/json" },
+    signal: AbortSignal.timeout(10_000),
+    body: JSON.stringify({ id, kind, message }),
+  });
+}
+
 export type HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /**

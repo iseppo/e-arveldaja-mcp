@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -12,7 +12,8 @@ afterEach(() => vi.restoreAllMocks());
 async function sessionLog(summaries: string[], args: Record<string, unknown> = {}): Promise<string> {
   // audit-log binds its directory at import time.
   vi.resetModules();
-  useAuditDirectory(mkdtempSync(join(tmpdir(), "session-log-")));
+  const dir = mkdtempSync(join(tmpdir(), "session-log-"));
+  useAuditDirectory(dir);
   const { logAudit } = await import("../audit-log.js");
   const { createMcpServer } = await import("./create-server.js");
   const { server } = await createMcpServer({ configs: [], toolProfile: "full", connect: false });
@@ -23,7 +24,9 @@ async function sessionLog(summaries: string[], args: Record<string, unknown> = {
     for (const summary of summaries) {
       expect(logAudit({ tool: "create_client", action: "CREATED", entity_type: "client", entity_id: 1, summary, details: {} })).toBe(true);
     }
+    if (args.connection === "broken") mkdirSync(join(dir,"logs","broken.audit.md"), {recursive:true});
     const result = await client.callTool({ name: "get_session_log", arguments: args });
+    if (args.connection === "broken") expect(result.isError).toBe(true);
     return (result.content as Array<{ text: string }>)[0]!.text;
   } finally {
     await Promise.allSettled([client.close(), server.close()]);
@@ -53,6 +56,20 @@ it("a log that fits is shown whole, without a notice", async () => {
 it("a limit still selects the newest entries", async () => {
   const text = await sessionLog([entry(1), entry(2), entry(3)], { limit: 2 });
   expect(shownEntries(text)).toEqual([2, 3]);
+  expect(text).toContain("only the newest 2 of 3 entries are shown, 1 older left out");
+});
+
+it("reports all matches before both the default and text limits", async () => {
+  const text = await sessionLog(Array.from({ length: 150 }, (_, i) => entry(i + 1, 0)));
+  const count = shownEntries(text).length;
+  expect(count).toBeLessThanOrEqual(100);
+  expect(text).toContain(`only the newest ${count} of 150 entries are shown, ${150-count} older left out`);
+});
+
+it("reports a read failure instead of an empty log", async () => {
+  const text = await sessionLog([], {connection:"broken"});
+  expect(text).toContain("audit_log_unreadable");
+  expect(text).not.toContain("broken.audit.md");
 });
 
 it("a newest entry longer than the cap is still returned, for the caller to cut (written before entries were bounded)", async () => {

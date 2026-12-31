@@ -15,6 +15,8 @@ import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { loadMutant } from "../__fixtures__/boundary-mutation.js";
 import type { CashFlowAccountReview, SaveAnnualReportAccountRulePayload, YearEndClosePreview } from "./annual-report.js";
+import type { AnnualReportWorksheet } from "./annual-report.js";
+import { worksheetSchema } from "../reporting/annual-worksheet-input.js";
 import { makePosting, makeJournal } from "../__fixtures__/accounting.js";
 import {
   getCashFlowCategoryRule, getLiabilityClassificationRule, initAccountingRulesConnection, resetAccountingRulesCache,
@@ -25,6 +27,9 @@ import { MutationIndeterminateError } from "../mutation-outcome.js";
 let apiOpeningFixture: Journal | null = null;
 function resetApiOpening() { apiOpeningFixture = null; }
 beforeEach(resetApiOpening);
+// The fixtures include closed non-calendar financial years ending in 2026.
+beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2028-01-02T00:00:00Z")); });
+afterEach(() => { vi.useRealTimers(); });
 function seedApiOpening(data: { openingDate: string; accounts: Array<{ code: string; debit: number; credit: number; [key: string]: unknown }>; [key: string]: unknown }, _timestamp?: string) {
   apiOpeningFixture = {
     id: 88001, operation_type: "INITIAL", effective_date: data.openingDate,
@@ -356,6 +361,34 @@ describe("year-end approved plan binding (T6/F4)", () => {
     return { journals, journalsCreate, api, ctx, execute, preview };
   }
 
+  it("only releases a plan after Tallinn midnight and rechecks the date before writing", async () => {
+    const { preview, execute, journalsCreate } = setup();
+    for (const date of ["2025-12-30T09:00:00Z", "2025-12-31T12:00:00Z", "2025-12-31T21:59:59Z"]) {
+      vi.setSystemTime(new Date(date));
+      const report = await preview();
+      expect(report.preliminary).toBe(true);
+      expect(report.execution_status).toMatchObject({ can_execute: false, recommended_to_execute: false });
+      expect(report.plan_handle).toBeUndefined();
+    }
+    vi.setSystemTime(new Date("2025-12-31T22:00:00Z"));
+    const report = await preview();
+    expect(report.as_of).toBe("2026-01-01");
+    expect(report.plan_handle).toBeTruthy();
+    vi.setSystemTime(new Date("2025-12-31T21:59:59Z"));
+    const result = await execute({ year: 2025, confirm: true, plan_handle: report.plan_handle });
+    expect(result.content[0]!.text).toContain("financial_period_not_ended");
+    expect(journalsCreate).not.toHaveBeenCalled();
+  });
+
+  it("uses the actual non-calendar period and summer time for closing", async () => {
+    const { preview } = setup();
+    const options = { period_start: "2024-07-01", period_end: "2025-06-30" };
+    vi.setSystemTime(new Date("2025-06-30T20:59:59Z"));
+    expect((await preview(options)).plan_handle).toBeUndefined();
+    vi.setSystemTime(new Date("2025-06-30T21:00:00Z"));
+    expect((await preview(options)).plan_handle).toBeTruthy();
+  });
+
   it.each(["add", "modify"])("binds unresolved purchases beyond the preview cap (%s)", async change => {
     const { api, preview, execute, journalsCreate } = setup();
     const purchases = Array.from({ length: 21 }, (_, i) => ({
@@ -472,6 +505,141 @@ async function m20PrepareWith(journals: Journal[], extraAccounts: Account[]): Pr
 }
 
 describe("buildAnnualReportData", () => {
+  it.each(["2025-12-31", "2025-06-30"])("supports confirmed short first years only for reporting (%s)", async to => {
+    const journals = [makeJournal("2025-05-01", [makePosting(1020, "D", 10), makePosting(3100, "C", 10)])];
+    const options = { year: 2025, period_start: "2025-05-01", period_end: to };
+    const result = await buildAnnualReportData(createApi(journals), 2025, options.period_start, to);
+    expect(result.period).toMatchObject({ from: "2025-05-01", to });
+    expect(extractEquity(result).result_reconciliation.year_net_profit).toBe(10);
+    await expect(buildAnnualReportData(createApi(journals), 2025, "2025-05-02", to))
+      .rejects.toMatchObject({ error_code: "short_first_period_conflict" });
+    const preview = await setupTool("prepare_year_end_close", { journals })({ ...FALLBACK, ...options });
+    expect(preview.content[0]!.text).toContain("period_start_out_of_range");
+    expect(preview.content[0]!.text).not.toContain("plan_handle");
+  });
+  const document = { company: "Test Co", source: "Annual report", unit: "EUR", confirmed: true };
+  const previous = { ...document, from: "2024-01-01", to: "2024-12-31", approved: true,
+    rows: [{ id: "assets", amount: 140, correction: { delta: 10, reason: "Restatement", evidence: "Approved decision" } },
+      { id: "revenue", amount: 20 }, { id: "retained", amount: 40 }, { id: "net_profit", amount: 10 },
+      { id: "liabilities", amount: 0 }, { id: "equity", amount: 150 }] };
+  const rik = { ...document, from: "2025-01-01", to: "2025-12-31", taxonomy: "2025",
+    rows: [{ id: "Assets", amount: 220, comparative: 150 }, { id: "Revenue", amount: 58, comparative: 19 },
+      { id: "Other", amount: 17 }] };
+  const taxonomy = { version: "2025", mappings: [{ id: "assets", concept: "Assets" }, { id: "revenue", concept: "Revenue" },
+    { id: "bank", concept: "Cash" }], details: [{ id: "bank", parent: "current_assets", accounts: [1020] }] };
+  it("withholds allocation while unresolved records are absent from registered balances", async () => {
+    const allocation = worksheetSchema.parse({ allocation: { dividends: 10, reserve: 0 } });
+    const clean = await buildAnnualReportData(createApi(makeM20BaseJournals()), 2025, undefined, undefined, allocation);
+    expect((clean.worksheet as AnnualReportWorksheet).allocation_draft.proposal_et).toBeTruthy();
+    const api = createApi(makeM20BaseJournals(), {
+      purchaseInvoices: [{ id: 33, status: "PROJECT", journal_date: "2025-12-20", gross_price: 30000 }],
+      transactions: [{ id: 34, status: "PROJECT", date: "2025-12-21", amount: 100 },
+        { id: 35, status: "PROJECT", date: "2026-01-02", amount: 100 }],
+    });
+    const result = await buildAnnualReportData(api, 2025, undefined, undefined, allocation);
+    expect(result.unresolved_items).toMatchObject({total_issues:2, unconfirmed_transactions:{count:1}, unconfirmed_purchase_invoices:{count:1}});
+    const sheet = result.worksheet as AnnualReportWorksheet;
+    expect(sheet.ledger_issues.join(" ")).toContain("Unconfirmed items");
+    expect(sheet.allocation_draft.proposal_et).toBeNull();
+  });
+  it("withholds allocation separately for earlier drafts affecting opening equity", async () => {
+    const allocation = worksheetSchema.parse({ allocation: { dividends: 10, reserve: 0 } });
+    const api = createApi(makeM20BaseJournals(), {
+      purchaseInvoices: [{ id: 36, status: "PROJECT", journal_date: "2024-12-20", gross_price: 30000 }],
+    });
+    const result = await buildAnnualReportData(api, 2025, undefined, undefined, allocation);
+    expect(result.unresolved_items).toMatchObject({total_issues:0});
+    expect(result.earlier_unresolved_items).toMatchObject({total_issues:1, unconfirmed_purchase_invoices:{count:1}});
+    const sheet = result.worksheet as AnnualReportWorksheet;
+    expect(sheet.ledger_issues.join(" ")).toContain("Unconfirmed items before 2025-01-01");
+    expect(sheet.allocation_draft.proposal_et).toBeNull();
+  });
+  it("shows comparative-only detail and unmapped rows and still validates chart membership", async () => {
+    const api = createApi([]);
+    const input = (account: number) => worksheetSchema.parse({
+      previous: {...previous,rows:[{id:"old_sales",amount:500},{id:"unmapped",amount:10},
+        {id:"operating_profit",amount:500},{id:"finance",amount:0},{id:"before_tax",amount:510}]},
+      taxonomy: {version:"2025",mappings:[{id:"old_sales",concept:"OldSales"}],
+        details:[{id:"old_sales",parent:"revenue",accounts:[account]}]},
+    });
+    const report = await buildAnnualReportData(api,2025,undefined,undefined,input(3100));
+    const sheet = report.worksheet as AnnualReportWorksheet;
+    expect(sheet.rows.find(r=>r.id==="old_sales")).toMatchObject({ current_eur:0, comparative_eur:500 });
+    expect(sheet.rows.find(r=>r.id==="unmapped")).toMatchObject({ current_eur:0, comparative_eur:10 });
+    expect(sheet.rows.find(r=>r.id==="before_tax")?.comparative_subtotal_difference_eur).toBe(0);
+    for (const id of [5990,3199]) {
+      await expect(buildAnnualReportData(api,2025,undefined,undefined,input(id))).rejects.toThrow("Detail account");
+    }
+  });
+  it("compares confirmed rows with ledger openings and refreshes the ledger for RIK", async () => {
+    const api = createApi(makeM20BaseJournals());
+    const read = vi.spyOn(api.journals, "listAllWithPostings");
+    const result = await buildAnnualReportData(api, 2025, undefined, undefined, worksheetSchema.parse({ previous, taxonomy, rik,
+      allocation: { dividends: 80, reserve: 0 }, notes: [{ topic: "inventory", answer: "None", evidence: "Inventory sheet" }] }));
+    expect(read).toHaveBeenCalledWith(undefined, { reportOnly: true, fresh: true });
+    const worksheet = result.worksheet as AnnualReportWorksheet;
+    const row = (id: string) => worksheet.rows.find(r => r.id === id);
+    expect(row("assets")).toMatchObject({ current_eur: 220, opening_eur: 150, comparative_eur: 150, opening_difference_eur: 0, previous_eur: 140 });
+    expect(row("assets")?.correction?.reason).toContain(UNTRUSTED_OCR_START_PREFIX);
+    expect(row("bank")).toMatchObject({ current_eur: 220, opening_eur: 150, sources: [{ account_id: 1020 }] });
+    expect(row("revenue")).toMatchObject({ delta_eur: 40, delta_percent: 200, movements: { largest_postings: [{ journal_id: 1004 }] } });
+    expect(row("operating_expenses")).toMatchObject({ current_eur: -10, cents: -1000 });
+    expect(row("income_tax")?.comparative_eur).toBeNull();
+    expect(worksheet.retained_bridge.difference_before_reserves_eur).toBe(0);
+    expect(worksheet.comparative_balance_difference_eur).toBe(0);
+    expect(worksheet.allocation_draft).toMatchObject({ combined_eur: 100, remaining_eur: 20 });
+    expect(worksheet.activity_draft.financial_summary_et).toContain("01.01.2025–31.12.2025");
+    expect(worksheet.activity_draft.requires_review).toBe(true);
+    expect(worksheet.comparison?.differences.map(i => [i.id, i.field])).toEqual([
+      ["Revenue", "current"], ["Revenue", "comparative"], ["Cash", "current"], ["Cash", "unverified_comparative"], ["Other", "unknown_row"],
+    ]);
+    expect(worksheet.comparison?.open_topics).not.toContain("inventory");
+    expect(worksheet.questions.find(q => q.topic === "inventory")?.answer).toContain(UNTRUSTED_OCR_START_PREFIX);
+  });
+
+  it("rejects foreign, duplicated, stale and mismatched source rows before comparing", async () => {
+    for (const invalid of [
+      { previous: { ...previous, company: "Other" } }, { previous: { ...previous, rows: [...previous.rows, previous.rows[0]] } },
+      { previous: { ...previous, to: "2024-11-30" } }, { rik },
+      { taxonomy: { ...taxonomy, details: [{ id: "bank", parent: "current_assets", accounts: [1020,1020] }] } },
+    ]) {
+      const result = await setupTool("generate_annual_report_data", { journals: makeM20BaseJournals() })({
+        year: 2025, worksheet: worksheetSchema.parse(invalid) });
+      expect(result.content[0]!.text).toContain("invalid_annual_worksheet");
+    }
+  });
+
+  it("leaves first-year comparisons empty, refreshes on request and does not suppress later corrections", async () => {
+    const journals = makeM20BaseJournals();
+    const handler = setupTool("generate_annual_report_data", { journals });
+    const report = async () => parseToolPayload<{ worksheet: AnnualReportWorksheet; cache: { fresh: boolean } }>(
+      (await handler({ year: 2025, fresh: true, worksheet: { profile: { first_year: true } } })).content[0]!.text);
+    const first = await report();
+    expect(first.cache.fresh).toBe(true);
+    expect(first.worksheet.missing_previous).toEqual([]);
+    expect(first.worksheet.rows.every(r => r.previous_eur === null)).toBe(true);
+    journals.push(makeJournal("2025-12-31", [makePosting(1020,"D", 1.50), makePosting(3100,"C", 1.50)], { id: 5010 }));
+    const rerun = await report();
+    expect(rerun.worksheet.rows.find(r => r.id === "net_profit")).toMatchObject({ current_eur: 51.5, whole_eur: 52, rounding_eur: 0.5 });
+  });
+  it("flags offsetting unclassified debts and missing asset lines despite a balanced total", async () => {
+    const api = createApi([makeJournal("2025-05-01", [
+      makePosting(1020, "D", 120), makePosting(2101, "C", 120),
+      makePosting(2001, "D", 1000), makePosting(2002, "C", 1000),
+      makePosting(9100, "D", 3), makePosting(3100, "C", 3),
+    ])], { extraAccounts: [
+      ...[2001, 2002, 2101].map(id => makeAccount({ id, balance_type: "C", account_type_est: "Kohustused",
+        account_type_eng: "Liabilities", name_est: "Võlg", name_eng: "Debt" })),
+      makeAccount({ id: 9100, balance_type: "D", account_type_est: "Varad", account_type_eng: "Assets", name_est: "Vara", name_eng: "Asset" }),
+    ] });
+    const result = await buildAnnualReportData(api, 2025);
+    expect(result).toMatchObject({ balance_sheet: { check: { balanced: true }, mapping: {
+      complete: false, assets_difference: 3, liabilities_difference: 0,
+      unclassified_assets: [{ account_id: 9100, amount: 3 }],
+      unclassified_liabilities: [{ account_id: 2001 }, { account_id: 2002 }],
+    } }, key_ratios: { current_ratio: null } });
+    expect(result.warnings).toContainEqual(expect.stringContaining("Some liabilities could not be classified"));
+  });
   const ACCOUNT_999_WARNING =
     "Some asset accounts fall outside the current (10–16) / non-current (17–19) balance-sheet ranges, so they count toward total assets but appear in neither asset line: 999. Review their classification.";
   // The 999 purchase is cash out that the indirect operating adjustments do not
@@ -2699,6 +2867,15 @@ describe("prepare_year_end_close EMTA dividend tax check", () => {
     makeJournal("2025-03-20", [makePosting(2650, "D", 100), makePosting(1020, "C", 100)], { id: 2004, registered: true }),
   ];
 
+  it("withholds allocation on matched EMTA double expense", async () => {
+    const report = await buildAnnualReportData(createApi([...makeM20BaseJournals(), ...emtaJournals], {extraAccounts}),
+      2025, undefined, undefined, worksheetSchema.parse({allocation:{dividends:1,reserve:0}}));
+    expect(report.emta_cit_double_expense_count).toBe(1);
+    expect(report.emta_cit_double_expense).toEqual([expect.objectContaining({confidence:"matched_dividend_tax"})]);
+    const sheet = report.worksheet as AnnualReportWorksheet;
+    expect(sheet.ledger_issues.join(" ")).toContain("EMTA");
+    expect(sheet.allocation_draft.proposal_et).toBeNull();
+  });
   it("holds the fallback close on matched EMTA double expense", async () => {
     const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 9901 });
     const preview = parseToolPayload<YearEndClosePreview>((await setupTool("prepare_year_end_close", {

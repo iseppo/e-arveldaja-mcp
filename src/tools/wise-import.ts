@@ -14,6 +14,7 @@ import { ISO_DATE_REGEX } from "../wise/preflight.js";
 import { SHA256_HEX } from "../wise/projection.js";
 import { WiseOperationFailedError, type WiseRunInput } from "../wise/executor.js";
 import { createWiseOperations, type WiseOperationsDeps } from "../wise/operations.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 import {
   issueWiseResultHandle,
   renderWiseFailure,
@@ -73,7 +74,7 @@ export function registerWiseImportTools(
     "Import Wise transaction-history CSV rows. Direct-call contract: DRY RUN by default; execute=true creates rows; each created bank row carries the API type of its true direction (incoming IN → type D, outgoing OUT → type C) and source_direction records that same flow; fees are separate outgoing (type C) transactions; inter-account transfers avoid double-counting confirmed counterpart journals.",
     {
       ...activityInputs,
-      file_path: z.string().optional().describe("Absolute path/base64 Wise CSV input. For CSV provide exactly one of file_path or file_ref."),
+      file_path: z.string().optional().describe(`Absolute path/base64 Wise CSV input. ${INLINE_INPUT_LIMIT_NOTE} For CSV provide exactly one of file_path or file_ref.`),
       file_ref: z.string().optional().describe("Opaque Accounting Inbox Wise CSV reference. Provide exactly one of file_path or file_ref."),
       accounts_dimensions_id: coerceId.describe("Bank account dimension ID for the Wise account in e-arveldaja. Must be the dimension of a configured bank account; otherwise refused with wise_dimension_not_bank_account before any write."),
       fee_account_dimensions_id: z.number().optional().describe("Account dimension ID for the Wise fee expense account."),

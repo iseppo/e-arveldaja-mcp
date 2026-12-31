@@ -1,4 +1,5 @@
 import { isPosting } from "../lightyear/journal-evidence.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -205,7 +206,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
   registerTool(server, "book_lightyear_trades",
     "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait." + bundleRequirement,
     {
-      file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
+      file_path: z.string().optional().describe(`CSV only. ${INLINE_INPUT_LIMIT_NOTE} Provide file_path or file_ref. Omit both with mcp_activity.`),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
       mcp_activity: activitySchema.optional().describe("Use the same MCP pages for preview and execution. A from/through window includes only the selected dates and earlier fills the parser includes for late settlement. Use a closed month for monthly_mixed. No CSV or gains file."),
       capital_gains_file: z.string().optional().describe("Lightyear gains CSV for sales, exported with the company's cost method (FIFO or average cost). Omit when using reconciled cost_basis."),

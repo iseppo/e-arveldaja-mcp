@@ -3,7 +3,7 @@ import { makeJournal, makePosting, makeTransaction } from "../../__fixtures__/ac
 import { account, ledger } from "../../__fixtures__/year-check.js";
 import type { StatementBalanceRecord } from "../../statement-balance-store.js";
 import { checkBank, statementAgrees } from "./bank.js";
-import { projectYearCheck } from "./grouping.js";
+import { projectYearCheck, yearEvidence } from "./grouping.js";
 import { runYearCheck } from "./report.js";
 
 const end = "2032-12-31";
@@ -101,6 +101,11 @@ describe("year check – bank and cash", () => {
       const f = projectYearCheck(result, detail, 0).findings.find(f => f.code === "negative_cash")!;
       expect(f.journal_ids).toEqual(Array.from({ length: 10 }, (_, i) => 3830 - i));
       expect(f.journal_count).toBe(31);
+      const first = yearEvidence(result, f.id, 0)!;
+      const last = yearEvidence(result, f.id, first.next_offset!)!;
+      expect(last.next_offset).toBeUndefined();
+      expect([...first.refs, ...last.refs].filter(r => r.type === "journal_ids").map(r => r.id))
+        .toEqual(Array.from({ length: 31 }, (_, i) => 3830 - i));
     }
   });
   it("marks unavailable bank mappings even when the visible EUR balance agrees", () => {

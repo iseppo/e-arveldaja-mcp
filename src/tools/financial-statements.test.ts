@@ -1631,12 +1631,18 @@ describe("loadMonthEndScan / monthEndSummary", () => {
 
   it("does not read sale invoices when sales is disabled", async () => {
     const api = scanApi([], [makePurchaseInvoice({ id: 5, create_date: "2023-01-01", journal_date: "2023-01-01", term_days: 0, gross_price: 10 })]);
-    const { scan } = await loadMonthEndScan(api, "2024-03", false);
+    Object.assign(api, { readonly: { getAccounts: async () => { throw new Error("offline"); } } });
+    Object.assign(api.journals, { listAllWithPostings: async () => [] });
+    const { scan, warnings } = await loadMonthEndScan(api, "2024-03", false);
     expect(api.saleInvoices.listAll).not.toHaveBeenCalled();
     expect(scan.overduePayables.map(i => i.id)).toEqual([5]);
-    // The February draft blocks readiness. The overdue payable only adds an issue.
-    expect(monthEndSummary(scan)).toEqual({ issues_found: 2, ready_to_close: false });
-    expect(monthEndSummary({ ...scan, earlierUnconfirmedJournalsInYear: [] })).toEqual({ issues_found: 1, ready_to_close: true });
+    // Both the February draft and missing cutoff books block readiness.
+    expect(warnings.join(" ")).toContain("Historical open balances");
+    expect(warnings.join(" ")).toContain("Ledger or transaction reads failed");
+    expect(monthEndSummary(scan)).toEqual({ issues_found: 2, ready_to_close: false, balance_verification: "not_performed" });
+    const noDraft = { ...scan, earlierUnconfirmedJournalsInYear: [] };
+    expect(monthEndSummary(noDraft)).toEqual({ issues_found: 1, ready_to_close: false, balance_verification: "not_performed" });
+    expect(monthEndSummary({ ...noDraft, balanceCheckUnavailable: false })).toEqual({ issues_found: 1, ready_to_close: true });
   });
 });
 

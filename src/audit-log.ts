@@ -33,7 +33,7 @@ import { isStrictDate } from "./strict-date.js";
 //
 // These are the canonical entity-type and action values the audit writer
 // (`logAudit`) emits for the core CRUD/mutation surface, and the only values
-// the get_session_log / list_audit_logs filters accept. The document-attachment
+// the get_session_log filters accept. The document-attachment
 // tools derive their 4-value entity enum from `AuditEntityType` so the two
 // stay in lockstep. Keep these in sync with ACTION_LABELS / ENTITY_LABELS below.
 // ---------------------------------------------------------------------------
@@ -53,12 +53,16 @@ export const AUDIT_ENTITY_TYPES = [
   // Meta (connection-switch-interrupted in-flight tool)
   "tool_execution",
   "company_data",
+  // Workflow state outside the RIK records
+  "camt_journal_review",
+  "company_vat_status",
 ] as const;
 
 export const AUDIT_ACTIONS = [
   "CREATED",
   "UPDATED",
   "DELETED",
+  "DOCUMENT_DELETED",
   // Soft (reversible) activation changes on clients/products — distinct from DELETED
   "DEACTIVATED",
   "REACTIVATED",
@@ -71,6 +75,13 @@ export const AUDIT_ACTIONS = [
   "RECOVERY_RELEASED",
   "SENT",
   "DELETE_FAILED",
+  // Bank reconciliation steps that did not complete or did not verify
+  "PREPARE_FAILED",
+  "CONFIRM_FAILED",
+  "LEDGER_CHECK_FAILED",
+  // Owner decisions: a held verified reading released, a CAMT review accepted
+  "RELEASED",
+  "ACKNOWLEDGED",
   "CONNECTION_SWITCH_INTERRUPTED",
   // A cancelled call, or one cut short by the server closing, that had written something
   "STOPPED",
@@ -82,12 +93,13 @@ export const AUDIT_ACTIONS = [
 export const AuditEntityType = z.enum(AUDIT_ENTITY_TYPES);
 export const AuditAction = z.enum(AUDIT_ACTIONS);
 export type AuditEntityType = z.infer<typeof AuditEntityType>;
+export type AuditAction = z.infer<typeof AuditAction>;
 
 export interface AuditEntry {
   timestamp: string;
   tool: string;
-  action: string;
-  entity_type: string;
+  action: AuditAction;
+  entity_type: AuditEntityType;
   entity_id?: number;
   summary: string;
   details: Record<string, unknown>;
@@ -177,11 +189,13 @@ function appendPrivateTextFile(filePath: string, content: string): void {
 }
 
 function readPersistedAuditLabels(): Record<string, unknown> {
-  if (!existsSync(LABELS_FILE)) return {};
   try {
-    return JSON.parse(readFileSync(LABELS_FILE, "utf-8")) as Record<string, unknown>;
-  } catch {
-    return {};
+    const labels: unknown = JSON.parse(readFileSync(LABELS_FILE, "utf-8"));
+    if (!labels || typeof labels !== "object" || Array.isArray(labels)) throw new AuditLogReadError();
+    return labels as Record<string, unknown>;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new AuditLogReadError();
   }
 }
 
@@ -203,8 +217,8 @@ function parsePersistedAuditLabel(value: unknown): PersistedAuditLabel | null {
 }
 
 function loadAuditLabelMap(): void {
-  auditLabelByConnection.clear();
   const persistedLabels = readPersistedAuditLabels();
+  auditLabelByConnection.clear();
   const labelsByFingerprint = new Map<string, Set<string>>();
   for (const [connectionName, persistedValue] of Object.entries(persistedLabels)) {
     const persisted = parsePersistedAuditLabel(persistedValue);
@@ -272,7 +286,13 @@ export function initAuditLog(
     }
   }
   ensureLogsDir();
-  loadAuditLabelMap();
+  auditLabelByConnection.clear();
+  try {
+    loadAuditLabelMap();
+  } catch (error) {
+    if (!(error instanceof AuditLogReadError)) throw error;
+    process.stderr.write("[audit] Cannot read label bindings. Check .audit-labels.json before using audit history.\n");
+  }
 }
 
 function getAuditLabel(connectionName: string): string {
@@ -517,14 +537,14 @@ function getLang(): Lang {
   return v === "en" ? "en" : "et";
 }
 
-const ACTION_LABELS: Record<Lang, Record<string, string>> = {
-  et: { EXPORTED: "Eksporditud", RECOVERY_ADOPTED: "Taastamisel seostatud", RECOVERY_RELEASED: "Taastamise ootel olek lõpetatud", CREATED: "Loodud", UPDATED: "Muudetud", DELETED: "Kustutatud", DEACTIVATED: "Deaktiveeritud", REACTIVATED: "Taasaktiveeritud", CONFIRMED: "Kinnitatud", INVALIDATED: "Tühistatud", UPLOADED: "Üles laetud", IMPORTED: "Imporditud", SENT: "Saadetud", DELETE_FAILED: "Kustutamine ebaõnnestus", CONNECTION_SWITCH_INTERRUPTED: "Ühenduse vahetus katkestatud", STOPPED: "Katkestatud", MUTATION_INDETERMINATE: "Mutatsiooni tulemus määramatu", LOG_CLEARED: "Logi tühjendatud" },
-  en: { EXPORTED: "Exported", RECOVERY_ADOPTED: "Recovery adopted", RECOVERY_RELEASED: "Recovery released", CREATED: "Created", UPDATED: "Updated", DELETED: "Deleted", DEACTIVATED: "Deactivated", REACTIVATED: "Reactivated", CONFIRMED: "Confirmed", INVALIDATED: "Invalidated", UPLOADED: "Uploaded", IMPORTED: "Imported", SENT: "Sent", DELETE_FAILED: "Delete failed", CONNECTION_SWITCH_INTERRUPTED: "Connection switch interrupted", STOPPED: "Stopped", MUTATION_INDETERMINATE: "Mutation outcome indeterminate", LOG_CLEARED: "Log cleared" },
+const ACTION_LABELS: Record<Lang, Record<AuditAction, string>> = {
+  et: { EXPORTED: "Eksporditud", RECOVERY_ADOPTED: "Taastamisel seostatud", RECOVERY_RELEASED: "Taastamise ootel olek lõpetatud", CREATED: "Loodud", UPDATED: "Muudetud", DELETED: "Kustutatud", DOCUMENT_DELETED: "Alusdokument kustutatud", DEACTIVATED: "Deaktiveeritud", REACTIVATED: "Taasaktiveeritud", CONFIRMED: "Kinnitatud", INVALIDATED: "Tühistatud", UPLOADED: "Üles laetud", IMPORTED: "Imporditud", SENT: "Saadetud", DELETE_FAILED: "Kustutamine ebaõnnestus", PREPARE_FAILED: "Ettevalmistamine ebaõnnestus", CONFIRM_FAILED: "Kinnitamine ebaõnnestus", LEDGER_CHECK_FAILED: "Kande kontroll ebaõnnestus", RELEASED: "Vabastatud", ACKNOWLEDGED: "Heaks kiidetud", CONNECTION_SWITCH_INTERRUPTED: "Ühenduse vahetus katkestatud", STOPPED: "Katkestatud", MUTATION_INDETERMINATE: "Mutatsiooni tulemus määramatu", LOG_CLEARED: "Logi tühjendatud" },
+  en: { EXPORTED: "Exported", RECOVERY_ADOPTED: "Recovery adopted", RECOVERY_RELEASED: "Recovery released", CREATED: "Created", UPDATED: "Updated", DELETED: "Deleted", DOCUMENT_DELETED: "Source document deleted", DEACTIVATED: "Deactivated", REACTIVATED: "Reactivated", CONFIRMED: "Confirmed", INVALIDATED: "Invalidated", UPLOADED: "Uploaded", IMPORTED: "Imported", SENT: "Sent", DELETE_FAILED: "Delete failed", PREPARE_FAILED: "Preparation failed", CONFIRM_FAILED: "Confirmation failed", LEDGER_CHECK_FAILED: "Ledger check failed", RELEASED: "Released", ACKNOWLEDGED: "Acknowledged", CONNECTION_SWITCH_INTERRUPTED: "Connection switch interrupted", STOPPED: "Stopped", MUTATION_INDETERMINATE: "Mutation outcome indeterminate", LOG_CLEARED: "Log cleared" },
 };
 
-const ENTITY_LABELS: Record<Lang, Record<string, string>> = {
-  et: { company_data: "Ettevõtte andmed", client: "Klient", product: "Toode", journal: "Kanne", transaction: "Pangatehing", sale_invoice: "Müügiarve", purchase_invoice: "Ostuarve", invoice_series: "Arvete seeria", bank_account: "Pangakonto", invoice_info: "Arve seadistus", tool_execution: "Tööriista käivitus" },
-  en: { company_data: "Company data", client: "Client", product: "Product", journal: "Journal", transaction: "Transaction", sale_invoice: "Sale invoice", purchase_invoice: "Purchase invoice", invoice_series: "Invoice series", bank_account: "Bank account", invoice_info: "Invoice settings", tool_execution: "Tool execution" },
+const ENTITY_LABELS: Record<Lang, Record<AuditEntityType, string>> = {
+  et: { company_data: "Ettevõtte andmed", client: "Klient", product: "Toode", journal: "Kanne", transaction: "Pangatehing", sale_invoice: "Müügiarve", purchase_invoice: "Ostuarve", invoice_series: "Arvete seeria", bank_account: "Pangakonto", invoice_info: "Arve seadistus", tool_execution: "Tööriista käivitus", camt_journal_review: "CAMT kande ülevaatus", company_vat_status: "Ettevõtte käibemaksustaatus" },
+  en: { company_data: "Company data", client: "Client", product: "Product", journal: "Journal", transaction: "Transaction", sale_invoice: "Sale invoice", purchase_invoice: "Purchase invoice", invoice_series: "Invoice series", bank_account: "Bank account", invoice_info: "Invoice settings", tool_execution: "Tool execution", camt_journal_review: "CAMT journal review", company_vat_status: "Company VAT status" },
 };
 
 const FIELD_LABELS: Record<Lang, Record<string, string>> = {
@@ -564,12 +584,12 @@ function l(key: string): string {
   return FIELD_LABELS[getLang()][key] ?? humanizeFieldKey(key);
 }
 
-function actionLabel(action: string): string {
-  return ACTION_LABELS[getLang()][action] ?? action;
+function actionLabel(action: AuditAction): string {
+  return ACTION_LABELS[getLang()][action];
 }
 
-function entityLabel(entityType: string): string {
-  return ENTITY_LABELS[getLang()][entityType] ?? entityType;
+function entityLabel(entityType: AuditEntityType): string {
+  return ENTITY_LABELS[getLang()][entityType];
 }
 
 function formatTimestamp(iso: string): string {
@@ -916,7 +936,14 @@ export function logAudit(
           `[audit] waited ${waitedMs}ms for the audit-log lock ${describeAuditEntry(entry)}\n`,
         );
       }
-      loadAuditLabelMap();
+      try {
+        loadAuditLabelMap();
+      } catch (error) {
+        if (!(error instanceof AuditLogReadError)) throw error;
+        // Only appends may fall back. Keep the last known binding, or a
+        // fingerprint-specific pending file if startup could not load it.
+        process.stderr.write("[audit] Label bindings unreadable. Appending with the last known or pending label.\n");
+      }
       const filePath = opts?.connectionName
         ? getLogFilePathForConnection(opts.connectionName)
         : getLogFilePath();
@@ -942,6 +969,15 @@ const AUDIT_LOCK_SLOW_WAIT_MS = 5_000;
 function describeAuditEntry(entry: Omit<AuditEntry, "timestamp">): string {
   const id = entry.entity_id !== undefined ? ` id=${entry.entity_id}` : "";
   return `tool="${entry.tool}" action="${entry.action}" entity="${entry.entity_type}"${id}`;
+}
+
+/** Preserve historical metadata and callers of the string-based log reader.
+ * The MCP schema and new audit entries only use the canonical names. */
+const LEGACY_ACTIONS = new Map<string, AuditAction>([
+  ["CONFIRM", "CONFIRMED"], ["INVALIDATE", "INVALIDATED"], ["DELETE", "DELETED"],
+]);
+function comparableAction(action: string | undefined) {
+  return action && (LEGACY_ACTIONS.get(action) ?? action);
 }
 
 export interface AuditLogFilter {
@@ -1005,18 +1041,25 @@ function parseLimitFilter(value: number | undefined): number {
   return value;
 }
 
-function getAuditLogFromFile(filePath: string, filter?: AuditLogFilter): string {
+export class AuditLogReadError extends Error {
+  constructor() {
+    super("Could not read the audit log. Check file access before relying on the history.");
+  }
+}
+
+interface AuditLogPage { content: string; matched: number }
+
+function getAuditLogFromFile(filePath: string, filter?: AuditLogFilter): AuditLogPage {
   const dateFromMs = filter?.date_from ? parseFilterBoundary(filter.date_from, "from") : undefined;
   const dateToMs = filter?.date_to ? parseFilterBoundary(filter.date_to, "to") : undefined;
   const limit = parseLimitFilter(filter?.limit);
 
-  if (!existsSync(filePath)) return "";
-
   let content: string;
   try {
     content = readFileSync(filePath, "utf-8");
-  } catch {
-    return "";
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { content: "", matched: 0 };
+    throw new AuditLogReadError();
   }
 
   // No raw-content fast path: an unfiltered read must still honour the default
@@ -1047,7 +1090,7 @@ function getAuditLogFromFile(filePath: string, filter?: AuditLogFilter): string 
       try {
         const meta = JSON.parse(metaMatch[1]!) as { a?: string; e?: string };
         if (filter.entity_type && meta.e !== filter.entity_type) return false;
-        if (filter.action && meta.a !== filter.action) return false;
+        if (filter.action && comparableAction(meta.a) !== comparableAction(filter.action)) return false;
         return true;
       } catch {
         return true;
@@ -1055,11 +1098,12 @@ function getAuditLogFromFile(filePath: string, filter?: AuditLogFilter): string 
     });
   }
 
-  if (filtered.length > limit) {
+  const matched = filtered.length;
+  if (matched > limit) {
     filtered = filtered.slice(-limit);
   }
 
-  return filtered.join(ENTRY_SEPARATOR) + (filtered.length > 0 ? ENTRY_SEPARATOR : "");
+  return { content: renderMergedSections(filtered), matched };
 }
 
 /**
@@ -1081,8 +1125,7 @@ export function newestAuditEntries(content: string, maxChars: number): { text: s
 
 /** Read the current connection's audit log. Returns raw Markdown content. */
 export function getAuditLog(filter?: AuditLogFilter): string {
-  loadAuditLabelMap();
-  return getAuditLogFromFile(getLogFilePath(), filter);
+  return getSessionAuditPage(undefined, filter).content;
 }
 
 /**
@@ -1128,7 +1171,6 @@ export function clearAuditLog(): { cleared: boolean; entries_removed: number } {
 
 /** List available audit log files with metadata. */
 export function listAuditLogs(): Array<{ connection: string; file: string; entries: number; last_entry?: string }> {
-  if (!existsSync(LOGS_DIR)) return [];
   try {
     const files = readdirSync(LOGS_DIR).filter(f => f.endsWith(".audit.md")).sort();
     return files.map(file => {
@@ -1144,16 +1186,21 @@ export function listAuditLogs(): Array<{ connection: string; file: string; entri
           const match = sections[sections.length - 1]!.match(/^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})/);
           if (match) last_entry = match[1];
         }
-      } catch { /* ignore */ }
+      } catch { throw new AuditLogReadError(); }
       return { connection, file, entries, last_entry };
     });
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw new AuditLogReadError();
   }
 }
 
 /** Read a specific connection's audit log (not just the active one). */
 export function getAuditLogByConnection(connectionName: string, filter?: AuditLogFilter): string {
+  return getConnectionAuditPage(connectionName, filter).content;
+}
+
+function getConnectionAuditPage(connectionName: string, filter?: AuditLogFilter): AuditLogPage {
   loadAuditLabelMap();
   const mappedPath = getLogFilePathForConnection(connectionName);
   if (auditFingerprintByConnection.has(connectionName) || existsSync(mappedPath)) {
@@ -1165,5 +1212,16 @@ export function getAuditLogByConnection(connectionName: string, filter?: AuditLo
 
 /** Read an audit log by its human-readable label / file stem. */
 export function getAuditLogByLabel(label: string, filter?: AuditLogFilter): string {
-  return getAuditLogFromFile(getLogFilePathForLabel(label), filter);
+  return getAuditLogFromFile(getLogFilePathForLabel(label), filter).content;
+}
+
+/** Preserve label-first selection, but count matching entries before applying either cap. */
+export function getSessionAuditPage(selector?: string, filter?: AuditLogFilter): AuditLogPage {
+  if (!selector) {
+    loadAuditLabelMap();
+    return getAuditLogFromFile(getLogFilePath(), filter);
+  }
+  if (selector.startsWith("connection:")) return getConnectionAuditPage(selector.slice("connection:".length), filter);
+  const labelled = getAuditLogFromFile(getLogFilePathForLabel(selector), filter);
+  return labelled.content ? labelled : getConnectionAuditPage(selector, filter);
 }

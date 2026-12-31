@@ -6,7 +6,7 @@ import {
 import { z } from "zod";
 import { log } from "./logger.js";
 import { toolError } from "./tool-error.js";
-import { MUTATION_OPERATIONS } from "./mutation-outcome.js";
+import { consumeMutationAudit, MUTATION_OPERATIONS } from "./mutation-outcome.js";
 
 const MutationAuditRecovery = z.object({
   category: z.literal("mutation_indeterminate"),
@@ -110,7 +110,7 @@ export function auditMutationIndeterminate(
 export function serializeToolMutationError(
   options: SerializeToolMutationErrorOptions,
 ) {
-  const recovery = options.trackMutation
+  const recovery = options.trackMutation && !consumeMutationAudit(options.error)
     ? parseMutationAuditRecovery(options.error)
     : undefined;
   if (

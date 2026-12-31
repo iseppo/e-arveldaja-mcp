@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.75.0] - 2027-01-01
+
+- **Review new rules before importing them.** Check the proposed contents and differences. Incomplete previews hold the affected files. Concurrent document uploads to one record are serialized within one server process. Session filters also find older sales actions.
+- **Keep inline document content under about 7 MB.** Use an absolute local path for larger files. The supplier lookup now limits both the wait and bytes read through the response body. Thanks to Tom Kristian Abel for [issue #66](https://github.com/iseppo/e-arveldaja-mcp/issues/66) and [the five proposed patches](https://github.com/tomkabel/e-arveldaja-mcp/pulls), adapted here. Invalidation is now marked destructive.
+- **Give the maintainer feedback directly.** After three technical failures on one connection in ten minutes, the assistant can offer to prepare feedback once per server session. Review the local `send_feedback` preview and separately approve delivery. Nothing is sent automatically. No accounting credentials required.
+
+- **Start an annual report by checking the whole year, including purchases around the reporting date.** Resume bounded reads, inspect evidence beyond the first ten references and see remaining gaps. An open period stays preliminary. Details: use `year_check` with `coverage: "complete"` and `annual_review: {}`.
+- **Check what customers and suppliers owed at the reporting date.** Later payments are kept separate. Look for unresolved partners before using totals or unsent confirmation drafts. Details: use `aging` with `as_of_date` and full detail.
+- **Compare the ledger with external documents and an earlier review.** Review tax movements, payroll, balances, asset cards, inventory and investment positions using confirmed schedules. Details: supply scoped `annual_review.evidence` and optionally a previous checkpoint.
+- **Compare the draft with approved prior figures and RIK forms.** Review signed rows, rounding, classification, suggested revenue splits, note questions and proposed allocation. An Andmesild transfer still needs checking in the reporting portal. Details: request `generate_annual_report_data` with `worksheet: {}` and supply selected source rows for comparison. No signing or filing is performed.
+
 ## [0.70.0] - 2026-12-30
 
 - **You can try a month of Lightyear bookings without creating drafts or saving an opening.** Start with the previous day's holdings and USD balances. The preview shows what each movement would post, which entries already exist and which should wait because earlier transactions may still appear. Ask for `lightyear_portfolio_summary` with `simulate_month`. Compare pages only when their `comparison_id` agrees.

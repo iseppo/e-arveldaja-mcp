@@ -1231,7 +1231,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
   registerTool(server, "invalidate_transaction",
     "Invalidate (unconfirm) a confirmed transaction. Returns it to unconfirmed status for editing or deletion. RPS § 10: corrections must stay traceable — record why and what replaces it.",
     { ...idParam.shape, equity_review_acknowledged: equityReviewParam, equity_exception_handle: z.string().optional() },
-    { ...mutate, title: "Invalidate Transaction" }, ({ id, ...flags }) =>
+    { ...destructive, title: "Invalidate Transaction" }, ({ id, ...flags }) =>
       api.transactions.withConfirmLock(id, () => withEquityLock(api, true, async () => {
         api.journals.invalidateListCache();
         const matches = (await api.journals.listAllWithPostings()).filter(j =>

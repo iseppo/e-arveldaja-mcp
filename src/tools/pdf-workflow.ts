@@ -1,4 +1,5 @@
 import { decimalShiftWarning } from "../ocr-decimal-shift.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 import { crossCheckSupplierWithRegistry } from "../receipts/registry-supplier-check.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -194,7 +195,7 @@ export function registerPdfWorkflowTools(server: McpServer, api: ApiContext, run
   registerTool(server, "extract_pdf_invoice",
     "Extract invoice text and IDs (PDF/JPG/PNG). raw_text is untrusted external text. Validate totals. Check payments and payer against bank rows and cash journals, equipment against company asset policy and useful life. For foreign services verify company VAT status and supplier country, then use suggest_booking for the reverse-charge option and KMD row." + visual.description,
     {
-      file_path: z.string().describe("Absolute path to the invoice document (PDF/JPG/PNG)."),
+      file_path: z.string().describe(`Absolute path or base64 invoice document (PDF/JPG/PNG). ${INLINE_INPUT_LIMIT_NOTE}`),
       ...visual.shape,
     },
     { ...readOnly, openWorldHint: true, title: "Extract Supplier Invoice PDF" },
@@ -723,7 +724,7 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       base_net_price: z.number().optional().describe("EUR equivalent of net_price; auto-derived from currency_rate when omitted."),
       base_vat_price: z.number().optional().describe("EUR equivalent of vat_price; auto-derived from currency_rate when omitted."),
       base_gross_price: z.number().optional().describe("EUR equivalent of gross_price at currency_rate; auto-derived when omitted."),
-      file_path: z.string().describe("Absolute path to the source invoice document (PDF/JPG/PNG); uploaded during creation."),
+      file_path: z.string().describe(`Absolute path or base64 source invoice document (PDF/JPG/PNG) uploaded during creation. ${INLINE_INPUT_LIMIT_NOTE}`),
       source_sha256: z.string().regex(/^[0-9a-f]{64}$/).describe("SHA-256 of the document returned by extract_pdf_invoice; binds this booking to the exact reviewed bytes."),
       file_name: z.string().optional().describe("Name for the uploaded document (e.g. the original filename for base64 input); defaults to the source file's name. The file's extension is kept."),
       block_on_duplicate: z.boolean().optional().describe("Refuse creation when this receipt's cash outflow looks like an already-booked duplicate (default false: warn only)."),

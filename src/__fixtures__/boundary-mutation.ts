@@ -1037,11 +1037,12 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   CASH_FLOW_ACCOUNT_REVIEW_JOURNAL_LIMIT: "budget", LIST_BASE_MIN_PAGES: "budget", MAX_ATTACHMENT_READS: "budget",
   MAX_MONTH_CANDIDATES: "budget", MAX_LOTS: "budget", QUESTIONS_SHOWN: "budget", MONTH_PAGE: "budget", MAX_RETRIES: "budget", MAX_STORE_HANDLE_ATTEMPTS: "budget",
   MAX_PAYMENT_LINK_READS: "budget", PAYROLL_LINK_READ_LIMIT: "budget",
-  // display (15)
+  // display (16)
   PAGE: "display", INCOME_PAGE: "display", MAX_JOURNAL_HINTS: "display",
   MAX_CANDIDATE_INVOICES: "display",
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
+  MAX_IMPORTED_TEXT_CHARS: "display",
   PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display", ZERO_WRITE_HELD_LIST_CHARS: "display",
   // time (15)
   INITIAL_RETRY_DELAY_MS: "time", MAX_RATE_LIMIT_DELAY_MS: "time", MAX_RATE_LIMIT_TOTAL_DELAY_MS: "time",

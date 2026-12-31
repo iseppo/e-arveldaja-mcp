@@ -1,0 +1,58 @@
+import { z } from "zod";
+import { isIsoCalendarDate } from "../financial-period.js";
+
+const text = z.string().trim().min(1).max(240);
+const date = z.string().refine(isIsoCalendarDate);
+const money = z.number().finite().min(-1e12).max(1e12).refine(n => Math.abs(n * 100 - Math.round(n * 100)) < 0.0001, "Use whole cents.");
+const amount = money.refine(n => n >= 0);
+const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$/);
+const category = z.enum(["micro", "small", "medium", "large"]);
+const source = {
+  company: text.describe("Exact active invoice company name, confirmed by owner."),
+  from: date, to: date, source: text, unit: z.literal("EUR"), confirmed: z.literal(true),
+};
+const correction = z.object({ delta: money, reason: text, evidence: text }).strict();
+const note = z.enum(["policies", "employees", "related_parties", "guarantees", "subsequent_events",
+  "going_concern", "management_pay", "loans", "commitments", "share_capital", "inventory", "fixed_assets"]);
+const code = z.string().regex(/^\d{4,5}$/);
+export const worksheetSchema = z.object({
+  profile: z.object({
+    legal_form: z.enum(["OU", "other"]).optional(),
+    standard: z.enum(["EFS", "other"]).optional(),
+    consolidated: z.boolean().optional(), group: z.boolean().optional(),
+    special_rules: z.boolean().optional(),
+    schema: z.enum(["1", "2"]).optional(),
+    annual_income: amount.optional().describe("Owner-confirmed RPS category income in EUR."),
+    audit_income: amount.optional().describe("Applicable AudS sales revenue or income, EUR."),
+    average_employees: z.number().finite().min(0).max(1e7).optional(),
+    selected: category.optional(), first_year: z.boolean().optional(),
+    previous_category: category.optional().describe("Applicable prior category, not the voluntary report format."),
+    previous_exceeded: z.boolean().optional().describe("Did the company exceed that category's limits on the preceding report date too?"),
+    net_assets_compliant: z.boolean().optional(),
+  }).strict().optional(),
+  previous: z.object({ ...source, approved: z.literal(true),
+    rows: z.array(z.object({ id: identifier, amount: money, correction: correction.optional() }).strict()).min(1).max(400),
+  }).strict().optional(),
+  rik: z.object({ ...source, taxonomy: identifier,
+    rows: z.array(z.object({ id: identifier, amount: z.number().int().min(-1e12).max(1e12),
+      comparative: z.number().int().min(-1e12).max(1e12).optional() }).strict()).min(1).max(400),
+  }).strict().optional(),
+  taxonomy: z.object({ version: identifier, mappings: z.array(z.object({
+    id: identifier.describe("Worksheet row ID"), concept: identifier.describe("RIK form key for this period"),
+  }).strict()).min(1).max(400), details: z.array(z.object({
+    id: identifier, parent: identifier, accounts: z.array(z.number().int().positive()).min(1).max(200),
+  }).strict()).max(200).optional() }).strict().optional(),
+  emtak: z.object({
+    products: z.array(z.object({ product_id: z.number().int().positive(), code }).strict()).max(500).optional(),
+    coverage: z.enum(["sample", "complete"]).optional().describe("Complete reads every missing sales detail in batches. Do not combine with detail_limit."),
+    detail_limit: z.number().int().min(0).max(100).optional(),
+  }).strict().optional(),
+  notes: z.array(z.object({ topic: note, answer: text, evidence: text }).strict()).max(12).optional(),
+  allocation: z.object({ dividends: amount, reserve: amount }).strict().optional(),
+}).strict().describe("Read-only draft. Start with {}. Use worksheet row IDs for approved previous figures and versioned mappings to RIK row IDs. Expenses negative. No filing.");
+export type WorksheetInput = z.infer<typeof worksheetSchema>;
+export class WorksheetError extends Error {}
+
+export function uniqueRows<T>(rows: T[], key: (row: T) => string | number): void {
+  if (new Set(rows.map(key)).size !== rows.length) throw new WorksheetError("Duplicate worksheet key. Send each row, concept, product or question only once.");
+}

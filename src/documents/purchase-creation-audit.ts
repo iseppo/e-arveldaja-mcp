@@ -1,5 +1,5 @@
 import { InvoiceCreationError, type PurchaseInvoicesApi } from "../api/purchase-invoices.api.js";
-import { logAudit } from "../audit-log.js";
+import { logAudit, type AuditEntry } from "../audit-log.js";
 
 /** Callers audit success after their own follow-up. A failed totals step
  * already has a known creation, even when cleanup removed the only record. */
@@ -12,7 +12,7 @@ export async function createWithFollowUpAudit(
     return await invoices.createAndSetTotals(...args);
   } catch (error) {
     if (error instanceof InvoiceCreationError) {
-      const entry = {
+      const entry: Pick<AuditEntry, "tool" | "entity_type" | "entity_id" | "details"> = {
         tool, entity_type: "purchase_invoice", entity_id: error.invoiceId,
         details: { follow_up_failed: true, cleanup: error.cleanup, automatic_retry_forbidden: true },
       };

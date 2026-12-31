@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { makeJournal, makePosting } from "./__fixtures__/accounting.js";
 import {
   FinancialPeriodError, anniversary, dayAfter, dayBefore, defaultStartFor, earliestStartFor, isMonthEnd, nativeClosePeriods,
-  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, shiftMonths, unreadableCloses,
+  nativePeriodEvidence, nonCalendarPeriods, resolveFinancialPeriod, resolveReportFinancialPeriod, shiftMonths, unreadableCloses,
 } from "./financial-period.js";
 import type { Journal } from "./types/api.js";
 
@@ -18,6 +18,13 @@ const codeOf = (fn: () => unknown) => {
 };
 
 describe("resolveFinancialPeriod", () => {
+  it("distinguishes opening capital from prior activity in a short first year", () => {
+    const first = (id: number) => resolveReportFinancialPeriod({ year: 2025, accounts,
+      periodStart: "2025-05-01", periodEnd: "2025-12-31",
+      journals: [makeJournal("2025-05-01", [makePosting(1020,"D",100),makePosting(id,"C",100)], {operation_type:"INITIAL"})] });
+    for (const id of [2960,2970,3100,5990,9000]) expect(codeOf(()=>first(id))).toBe("short_first_period_conflict");
+    expect(first(2900).from).toBe("2025-05-01");
+  });
   it.each([undefined, "2026-12-31"])("refuses a calendar period overlapping a registered close (end %s)", periodEnd => {
     const closed = titled("Lõpetamine (periood: 01.01.2025-31.12.2025)", { operation_type: "YEAR_CLOSING" });
     const run = (journal: Journal, periodStart = "2025-10-01") =>

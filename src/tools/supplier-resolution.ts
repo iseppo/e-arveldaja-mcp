@@ -1,9 +1,13 @@
 import type { Client } from "../types/api.js";
 import type { ApiContext } from "./crud-tools.js";
 import { logAudit } from "../audit-log.js";
+import { isLiveClient } from "../api/clients.api.js";
+import { ConnectionSwitchInterruptedError } from "../connection-safety.js";
+import { classifyMutationFailure, markMutationAudited } from "../mutation-outcome.js";
 import { normalizeVatValue } from "../document-identifiers.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { validateLegalEntityIdentity } from "../legal-entity-identity.js";
+import { readCappedBody } from "../emta-kmkr.js";
 import { desandboxText } from "../external-text-renderer.js";
 import { matchSupplier } from "../resolution/supplier-default-resolution.js";
 import {
@@ -139,21 +143,23 @@ export async function fetchRegistryData(regCode?: string, country = "EST", fallb
     return null;
   }
 
+  const controller = new AbortController();
+  // The deadline covers the body too, so it is cleared only in `finally`.
+  const timeout = setTimeout(() => controller.abort(), 10_000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10_000);
     const response = await fetch(
       `https://ariregister.rik.ee/est/api/autocomplete?q=${encodeURIComponent(regCode)}`,
       { signal: controller.signal },
     );
-    clearTimeout(timeout);
 
-    if (!response.ok) return null;
+    if (!response.ok) {
+      // Discard any error stream before the deadline is cleared.
+      controller.abort();
+      return null;
+    }
 
-    const contentLength = Number(response.headers.get("content-length") ?? "0");
-    if (contentLength > 64 * 1024) return null;
-    const text = await response.text();
-    if (text.length > 64 * 1024) return null;
+    const text = await readCappedBody(response, 64 * 1024);
+    if (text === null) return null;
     // Live shape: { status, data: [{ reg_code (number), name, legal_address, status }] }.
     // Autocomplete is a prefix search, so require an exact reg_code match.
     const payload: unknown = JSON.parse(text);
@@ -183,6 +189,8 @@ export async function fetchRegistryData(regCode?: string, country = "EST", fallb
     };
   } catch {
     return null;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 
@@ -205,6 +213,15 @@ function registryNotConfirmedReason(regCode: string | undefined, country: string
 // ---------------------------------------------------------------------------
 // Supplier resolution
 // ---------------------------------------------------------------------------
+
+// Keep pending or unverified creations separate from bookable clients. A fresh
+// client list starts a new batch and can establish the actual stored identity.
+const unverified = new WeakMap<Client[], Set<Client>>();
+function readbackFailure(id: number | undefined) {
+  return Object.assign(new Error(`Client${id ? " #" + id : ""} was created but could not be verified. Check it in e-arveldaja before booking. Do not create it again.`), {
+    created: true, created_object_id: id, requires_manual_review: true, code: "client_readback_failed",
+  });
+}
 
 /**
  * Resolve a supplier from extracted receipt fields. Searches by registry code,
@@ -452,18 +469,50 @@ export async function resolveSupplierInternal(
     };
   }
 
-  const created = await api.clients.create(previewClient as Client);
-  const createdId = created.created_object_id;
-  const client = createdId ? await api.clients.get(createdId) : undefined;
-  if (client) {
-    clients.push(client);
+  const pending = unverified.get(clients) ?? new Set<Client>();
+  for (const candidate of pending) {
+    if (matchSupplier([candidate], fields, options).kind !== "matched" &&
+        normalizeCompanyName(candidate.name) !== normalizeCompanyName(clientName)) continue;
+    if (candidate.id) throw readbackFailure(candidate.id);
+    throw new Error("Client creation is pending or unverified. Check e-arveldaja before booking. Do not create it again.");
   }
+  const candidate = { ...previewClient } as Client;
+  pending.add(candidate);
+  unverified.set(clients, pending);
+  let created;
+  try {
+    created = await api.clients.create(previewClient as Client);
+  } catch (error) {
+    if (error instanceof ConnectionSwitchInterruptedError || classifyMutationFailure(error) === "definitive") {
+      pending.delete(candidate);
+    } else if (logAudit({
+      tool: "resolve_supplier", action: "MUTATION_INDETERMINATE", entity_type: "client",
+      summary: "Client creation may have succeeded. Check e-arveldaja before retrying.",
+      details: { operation: "create", name: candidate.name, reg_code: candidate.code },
+    })) {
+      markMutationAudited(error);
+    }
+    throw error;
+  }
+  const createdId = created.created_object_id;
+  candidate.id = createdId;
   logAudit({
     tool: "resolve_supplier", action: "CREATED", entity_type: "client",
     entity_id: createdId,
     summary: `Created client "${previewClient.name}" (reg: ${fields.supplier_reg_code ?? ""})`,
     details: { name: previewClient.name, reg_code: fields.supplier_reg_code },
   });
+  if (!createdId) throw readbackFailure(createdId);
+  let client;
+  try {
+    client = await api.clients.get(createdId);
+  } catch (error) {
+    if (error instanceof ConnectionSwitchInterruptedError) throw error;
+    throw readbackFailure(createdId);
+  }
+  if (client?.id !== createdId || !isLiveClient(client)) throw readbackFailure(createdId);
+  clients.push(client);
+  pending.delete(candidate);
 
   return {
     found: false,

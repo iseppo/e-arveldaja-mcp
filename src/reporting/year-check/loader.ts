@@ -1,8 +1,9 @@
-import { readCurrentYearProfitAccountRule } from "../../accounting-rules.js";
+import { randomUUID } from "node:crypto";
+import { getBundleRecordIdentity, readCurrentYearProfitAccountRule } from "../../accounting-rules.js";
 import { JournalDetailLimitError } from "../../api/journals.api.js";
 import { cachedCompanyVatStatus } from "../../company-vat-status.js";
 import { ConnectionSwitchInterruptedError } from "../../connection-safety.js";
-import { resolveFinancialPeriod } from "../../financial-period.js";
+import { resolveReportFinancialPeriod } from "../../financial-period.js";
 import { todayInTallinn } from "../../local-date.js";
 import { openingFromApi } from "../../opening-balance-journal.js";
 import { isSetupModeError } from "../../server/setup-mode.js";
@@ -11,11 +12,19 @@ import { readStatementBalances } from "../../statement-balance-store.js";
 import type { ApiContext } from "../../tools/crud-tools.js";
 import type { Account, Journal } from "../../types/api.js";
 import { resolveCloseAccounts } from "../../year-end-closing-journal.js";
-import { detailGetLimit, purchaseDetailLimit, runYearCheck, unavailable, type YearCheckResult } from "./report.js";
+import { detailGetLimit, fingerprint, purchaseDetailLimit, runYearCheck, unavailable, type YearCheckResult } from "./report.js";
+import { attachAnnualReview, type AnnualReviewInput } from "../annual-review.js";
+import { annualInvoiceBalances, matchingControlTransactions, mergeControlTransaction, offsetCandidates, verifiedOffsets } from "../invoice-cutoff.js";
+import { detailCounts, mergeJournal, mergePurchase, purchaseWindows, updateStatus,
+  type DetailCoverage, type DetailFailure, type DetailRows, type ReadSession } from "./detail-coverage.js";
 import type { ApprovedFigures, LegalForm, VatPeriod, YearLedger } from "./types.js";
 import { purchaseDetailPlan } from "./purchase-detail-plan.js";
 
 export interface YearCheckOptions {
+  annualReview?: AnnualReviewInput;
+  coverage?: "sample" | "complete";
+  coverageHandle?: string;
+  readPage?: boolean;
   year: number;
   period?: { from?: string; to?: string };
   approved?: ApprovedFigures;
@@ -33,24 +42,101 @@ async function savedPeriod(api: ApiContext, asOf: string, now?: Date) {
   return { history: [{ from: state.effective_from, to: asOf, status: state.status }], ownerSetting: state.source === "setting" };
 }
 
-/** Supplement list headers only with matching line evidence. The separate
- * purchase budget cannot starve the journal reads needed by every check. */
-async function purchaseDetails(api: ApiContext, data: YearLedger) {
-  if (!data.purchases?.length) return;
-  const pending = purchaseDetailPlan(data, purchaseDetailLimit);
-  for (let n = 0; n < pending.length; n += 5) {
-    await Promise.all(pending.slice(n, n+5).map(async i => {
-      const detail = await read(() => api.purchaseInvoices.get(i.id!));
-      if (!detail || detail.is_deleted || !Array.isArray(detail.items) || !detail.items.length ||
-        !detail.items.every(item => item && typeof item === "object")) return;
-      const fields = ["id","clients_id","number","status","create_date","journal_date","cl_currencies_id","net_price","gross_price"] as const;
-      if (!fields.every(key => i[key] === detail[key])) return;
-      i.items = detail.items;
-      if (Array.isArray(detail.transactions)) i.transactions = [...new Set([...(i.transactions ?? []), ...detail.transactions])];
-      i.paid_in_cash ??= detail.paid_in_cash;
-      i.cash_payment_date ??= detail.cash_payment_date;
+// Sessions store only previously fetched details, never owner inputs or list
+// snapshots. A fresh header/rules fingerprint is required on every continuation.
+const sessions = new Map<string, ReadSession>();
+const maxSessionBytes = 32 * 1024 * 1024;
+function startSession(source: string): ReadSession {
+  const rows = <T>(): DetailRows<T> => ({ loaded: new Map(), failed: new Map() });
+  // Process-local handles use monotonic elapsed time, independent of civil dates.
+  return { fingerprint: source, handle: randomUUID(), expires: performance.now() + 30 * 60_000, bytes: 0,
+    journals: rows(), purchases: rows(), sales: rows(), transactions: rows() };
+}
+
+async function fetchBatch<T extends { id?: number }>(session: ReadSession, state: DetailRows<T>, rows: T[],
+  limit: number, get: (id: number) => Promise<T>, merge: (header: T, detail: T) => T | DetailFailure) {
+  // Give unattempted rows priority. A broken invoice cannot starve the next page.
+  const unread = rows.filter(r => !state.loaded.has(r.id!));
+  const pending = [...unread.filter(r => !state.failed.has(r.id!)),
+    ...unread.filter(r => state.failed.has(r.id!))].slice(0, limit);
+  let limited = false;
+  for (let n = 0; n < pending.length && !limited; n += 5) {
+    await Promise.all(pending.slice(n, n + 5).map(async row => {
+      const id = row.id!;
+      try {
+        const detail = await get(id);
+        const value = detail ? merge(row, detail) : "unavailable";
+        if (typeof value === "string") { state.failed.set(id, value); return; }
+        const bytes = Buffer.byteLength(JSON.stringify(value));
+        if (session.bytes + bytes > maxSessionBytes) { state.failed.set(id, "size_limit"); return; }
+        session.bytes += bytes;
+        state.loaded.set(id, value);
+        state.failed.delete(id);
+      } catch (error) {
+        if (error instanceof ConnectionSwitchInterruptedError || isSetupModeError(error)) throw error;
+        const rate = (error as { status?: number } | null)?.status === 429;
+        limited ||= rate;
+        state.failed.set(id, rate ? "rate_limited" : "unavailable");
+      }
     }));
   }
+  return limited;
+}
+
+async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCoverage, session: ReadSession, page: boolean) {
+  const { groups, cutoff_until, cutoff_through } = purchaseWindows(data);
+  coverage.cutoff_until = cutoff_until;
+  coverage.cutoff_through = cutoff_through;
+  const complete = coverage.mode === "complete";
+  const purchaseOffsets = complete ? offsetCandidates(data.journals, data.purchases ?? []) : [];
+  const saleOffsets = complete ? offsetCandidates(data.journals, data.sales ?? []) : [];
+  const needOffsets = new Set(purchaseOffsets.filter(i => i.settlements == null));
+  const needItems = new Set(Object.values(groups).flat().filter(i => !i.items?.length));
+  // The same purchase GET can supply both lines and offset identifiers.
+  // Count both requirements, but fetch each invoice at most once per pass.
+  const candidates = complete ? [...new Set([...needItems, ...needOffsets])]
+    : purchaseDetailPlan(data, purchaseDetailLimit);
+  let limited = await fetchBatch(session, session.purchases, candidates, page ? 0 : purchaseDetailLimit,
+    id => api.purchaseInvoices.get(id), (header, detail) => {
+      if (!needOffsets.has(header)) return mergePurchase(header, detail);
+      if (detail.is_deleted) return "deleted";
+      const settlements = verifiedOffsets(header, detail);
+      if (!settlements) return "mismatch";
+      const result = needItems.has(header) ? mergePurchase(header, detail) : header;
+      return typeof result === "string" ? result : { ...result, settlements };
+    });
+  if (purchaseOffsets.length) {
+    coverage.sources.purchase_offsets = detailCounts(purchaseOffsets, session.purchases, i => Array.isArray(i.settlements));
+    for (const row of purchaseOffsets) Object.assign(row, session.purchases.loaded.get(row.id!));
+  }
+  if (saleOffsets.length) {
+    const salesLimited = await fetchBatch(session, session.sales, saleOffsets.filter(i => i.settlements == null),
+      page || limited ? 0 : detailGetLimit, id => api.saleInvoices.get(id), (header, detail) => {
+        if (detail.is_deleted) return "deleted";
+        const settlements = verifiedOffsets(header, detail);
+        return settlements ? { ...header, settlements } : "mismatch";
+      });
+    limited ||= salesLimited;
+    coverage.sources.sales_offsets = detailCounts(saleOffsets, session.sales, i => Array.isArray(i.settlements));
+    data.sales = data.sales!.map(i => session.sales.loaded.get(i.id!) ?? i);
+  }
+  if (data.purchases) {
+    for (const key of Object.keys(groups) as (keyof typeof groups)[]) {
+      const rows = groups[key];
+      const counts = detailCounts(rows, session.purchases, i => !!i.items?.length);
+      for (const row of rows) Object.assign(row, session.purchases.loaded.get(row.id!));
+      counts.item_count = rows.reduce((sum, i) => sum + (i.items?.length ?? 0), 0);
+      coverage.sources[key] = counts;
+    }
+  }
+  if (data.transactions) {
+    const tx = matchingControlTransactions(data.accounts, data.journals, data.sales, data.purchases, data.transactions, true);
+    await fetchBatch(session, session.transactions, tx.filter(t => !t.items?.length), !complete || page || limited ? 0 : detailGetLimit,
+      id => api.transactions.get(id), (header, detail) => mergeControlTransaction(header, detail) ?? "mismatch");
+    coverage.sources.transactions = detailCounts(tx, session.transactions, t => !!t.items?.length);
+    data.transactions = data.transactions.map(t => session.transactions.loaded.get(t.id!) ?? t);
+  }
+  updateStatus(coverage);
 }
 
 function form(name?: string | null): LegalForm {
@@ -109,12 +195,14 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
   date?: string): Promise<YearCheckResult> {
   const asOf = date ?? todayInTallinn();
   const { year } = input;
+  const complete = input.coverage === "complete";
+  const coverage: DetailCoverage = { mode: complete ? "complete" : "sample", status: "incomplete", sources: {} };
   let journalGap: string | undefined;
   const [accounts, rows, dimensions, clients, info, sales, purchases, transactions, banks] = await Promise.all([
     read(() => api.readonly.getAccounts()),
     // As in document-audit, use the regular list. A changed attachment may
     // not be returned by an incremental modified_since refresh.
-    read(() => api.journals.listAllWithPostings(undefined, { maxDetailReads: detailGetLimit })
+    complete ? read(() => api.journals.listAll()) : read(() => api.journals.listAllWithPostings(undefined, { maxDetailReads: detailGetLimit })
       .catch(error => {
         if (error instanceof JournalDetailLimitError) {
           journalGap = `Kanderidade lugemiseks kuluks ${error.needed} lisapäringut. Piir on ${error.limit}.`;
@@ -137,6 +225,57 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
     }
   }
   if (!chart?.length || !all) return unavailable(year, asOf, journalGap ?? "Kontoplaani või pearaamatut ei saanud täielikult lugeda.");
+  let profitAccountRule: number | undefined, profitRuleGap: string | undefined;
+  try {
+    const saved = readCurrentYearProfitAccountRule();
+    if (saved !== undefined && !chart.some(a => a.id === saved && a.is_valid !== false && a.account_type_est === "Omakapital")) {
+      profitRuleGap = "Salvestatud reegli aruandeaasta kasumi kontot ei leidnud aktiivsete omakapitali kontode hulgast.";
+    } else profitAccountRule = saved;
+  } catch {
+    profitRuleGap = "Aruandeaasta kasumi konto reeglit ei saanud lugeda.";
+  }
+  let statements, statementGap;
+  try {
+    statements = readStatementBalances("readOnly");
+  } catch {
+    statementGap = "Salvestatud pangaväljavõtete lõppsaldosid ei saanud lugeda.";
+  }
+  const invoices = ordered(purchases)?.map(i => ({ ...i })) ?? null;
+  const saved = input.vatHistory ? undefined : await savedPeriod(api, asOf, date ? new Date(date) : undefined);
+  const lists = { sales: ordered(sales), purchases: invoices, transactions: ordered(transactions),
+    dimensions: ordered(dimensions), clients: ordered(clients), bankAccounts: banks };
+  coverage.unavailable_lists = Object.entries(lists).filter(([key, value]) => value == null &&
+    (key !== "sales" || enableSales)).map(([key]) => key);
+  const source = complete ? fingerprint({ company: getBundleRecordIdentity().stableIdentity, info, asOf, year,
+    period: input.period, approved: input.approved, assetThreshold: input.assetThreshold, vatHistory: input.vatHistory,
+    saved, statements, statementGap, chart, all, enableSales, profitAccountRule, profitRuleGap, ...lists }) : "";
+  const page = !!(complete && input.coverageHandle && input.readPage);
+  const session = input.coverageHandle ? sessions.get(input.coverageHandle) : startSession(source);
+  const now = performance.now();
+  if (!session || session.expires <= now || session.fingerprint !== source) {
+    if (input.coverageHandle) sessions.delete(input.coverageHandle);
+    coverage.status = "restart_required";
+    return { ...unavailable(year, asOf, "Jätkamise aeg lõppes või lähteandmed muutusid. Alusta uut täiskontrolli."), coverage };
+  }
+  if (complete) {
+    for (const [key, value] of sessions) if (value.expires <= now) sessions.delete(key);
+    if (!input.coverageHandle) {
+      if (sessions.size >= 4) sessions.delete(sessions.keys().next().value!);
+      sessions.set(session.handle, session);
+    }
+    coverage.source_fingerprint = source;
+    coverage.coverage_handle = session.handle;
+    const required = all.filter(j => !j.is_deleted && j.effective_date <= asOf);
+    await fetchBatch(session, session.journals, required.filter(j => !j.postings?.length), page ? 0 : detailGetLimit,
+      id => api.journals.get(id), mergeJournal);
+    const counts = detailCounts(required, session.journals, j => !!j.postings?.length);
+    coverage.sources.journals = counts;
+    if (counts.pending || counts.unavailable) {
+      updateStatus(coverage);
+      return { ...unavailable(year, asOf, "Kanderidade lugemine on pooleli. Jätka sama tunnusega."), coverage };
+    }
+    for (const [i, j] of all.entries()) all[i] = session.journals.loaded.get(j.id!) ?? j;
+  }
   const openings = all.filter(j => j.operation_type === "INITIAL");
   const live = openings.filter(j => !j.is_deleted);
   const valid = live.filter(j => j.registered && j.postings?.some(p => !p.is_deleted));
@@ -156,19 +295,10 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
   const journals = throughToday.filter(j => !j.is_deleted)
     .map(j => ({ ...j, postings: (j.postings ?? []).filter(p => !p.is_deleted) }))
     .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || a.id! - b.id!);
-  let profitAccountRule: number | undefined, profitRuleGap: string | undefined;
-  try {
-    const saved = readCurrentYearProfitAccountRule();
-    if (saved !== undefined && !chart.some(a => a.id === saved && a.is_valid !== false && a.account_type_est === "Omakapital")) {
-      profitRuleGap = "Salvestatud reegli aruandeaasta kasumi kontot ei leidnud aktiivsete omakapitali kontode hulgast.";
-    } else profitAccountRule = saved;
-  } catch {
-    profitRuleGap = "Aruandeaasta kasumi konto reeglit ei saanud lugeda.";
-  }
   const closeAccounts = resolveCloseAccounts(chart, undefined, profitAccountRule);
   let period;
   try {
-    period = resolveFinancialPeriod({ year, journals, accounts: closeAccounts,
+    period = resolveReportFinancialPeriod({ year, journals, accounts: closeAccounts,
       periodStart: input.period?.from, periodEnd: input.period?.to });
   } catch {
     return unavailable(year, asOf, "Majandusaasta piire ei saanud määrata. Kontrolli algus- ja lõppkuupäeva ning lõpetamiskandeid.");
@@ -179,22 +309,17 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
     return unavailable(year, asOf, "Perioodi lõpuks puudusid kinnitatud kanded või algbilanss oli hilisem." +
       (ignored || opening ? ` Algbilansi kanne ${(ignored ?? opening)!.id}.` : ""));
   }
-  let statements, statementGap;
-  try {
-    statements = readStatementBalances("readOnly");
-  } catch {
-    statementGap = "Salvestatud pangaväljavõtete lõppsaldosid ei saanud lugeda.";
-  }
-  const invoices = ordered(purchases)?.map(i => ({ ...i })) ?? null;
-  const saved = input.vatHistory ? undefined : await savedPeriod(api, asOf, date ? new Date(date) : undefined);
   const data: YearLedger = {
     vatHistory: input.vatHistory ?? saved?.history, vatFromOwnerSetting: saved?.ownerSetting, assetThreshold: input.assetThreshold,
-    statements, statementGap, bankAccounts: banks,
+    statements, statementGap, ...lists,
     year, period, incompleteOpening, closeAccounts, profitAccountRule, profitRuleGap, asOf, end, salesDisabled: !enableSales,
     legalForm: form(info?.invoice_company_name), approved: input.approved, accounts: chart, journals,
-    sales: ordered(sales), purchases: invoices, transactions: ordered(transactions),
-    dimensions: ordered(dimensions), clients: ordered(clients),
   };
-  await purchaseDetails(api, data);
-  return runYearCheck(data);
+  await supplement(api, data, coverage, session, page);
+  const result = runYearCheck(data, coverage);
+  result.coverage = coverage;
+  if (complete && coverage.status === "complete" && result.ledger_fingerprint) result.open_balances = annualInvoiceBalances(data);
+  if (input.annualReview) attachAnnualReview(result, data, input.annualReview, info?.invoice_company_name,
+    getBundleRecordIdentity().stableIdentity);
+  return result;
 }

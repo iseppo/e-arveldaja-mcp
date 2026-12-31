@@ -57,6 +57,7 @@ import {
 } from "./lightyear-support.js";
 
 import { openingDecision, type HistoricalCloseEvidence, type OpeningCarryingValue } from "./lightyear-opening-decision.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 export type { OpeningCarryingValue } from "./lightyear-opening-decision.js";
 
 /** A first visible deposit is not proof of a first deposit. Check both the books and the dates actually read. */
@@ -280,7 +281,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
     "Preview by default. Opening records the owner's confirmed end-of-day USD balance (cash plus ICSUSSDP) and its EUR value. No journal is created. Show not_booked_by_year and the carrying value comparison before approval. If unavailable, read from the first deposit or check the balance by hand. Only movements after the start can be booked. Revalue checks expected_usd_holding against the replay and posts the difference from the ECB value on fx_account (default 8500) under LY-FX:<account>:USD:<as_of>. At zero USD the target is zero EUR. With no difference the approval is saved without a journal. A changed balance requires a fresh review. Drop withdraws a valuation without a live journal." + bundleRequirement,
     {
       mode: z.enum(["opening", "revalue", "drop"]).optional().describe("opening confirms the start. Repeat it on the same day if older broker postings changed. revalue (default) values the USD, including a zero balance with EUR left. drop withdraws a valuation without a live journal. Use no file for drop."),
-      file_path: z.string().optional().describe("AccountStatement path/base64 input. For opening best from the account's first day. Provide exactly one of file_path, file_ref or mcp_activity."),
+      file_path: z.string().optional().describe(`AccountStatement path/base64 input. ${INLINE_INPUT_LIMIT_NOTE} For opening best from the account's first day. Provide exactly one of file_path, file_ref or mcp_activity.`),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
       mcp_activity: activitySchema.optional().describe("Instead of the file. revalue: a period through as_of or later. opening: read from 2020-01-01. Requires lightyear_account."),
       as_of: z.string().describe("Opening date or reporting date (YYYY-MM-DD, end of day)."),

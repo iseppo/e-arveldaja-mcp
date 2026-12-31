@@ -1,7 +1,7 @@
 # e-arveldaja MCP Server
 
 TypeScript MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API.
-133 tools by default on the `standard` profile; opt-in `guided` / `guided-sales` expose 19 / 20 tools, and `full` exposes all 152. The prompt registry holds 17 workflow prompts (guided profiles register fewer — a prompt whose required tools are all absent is not registered) and there are 15 resources across 12 modules. Supports multiple companies/accounts.
+134 tools by default on the `standard` profile; opt-in `guided` / `guided-sales` expose 19 / 20 tools, and `full` exposes all 153. The prompt registry holds 17 workflow prompts (guided profiles register fewer — a prompt whose required tools are all absent is not registered) and there are 15 resources across 12 modules. Supports multiple companies/accounts.
 
 ## Quick Start
 
@@ -174,7 +174,11 @@ holding only this connection's records, unstamped.
 refuses `company_mismatch` when any identifier both sides have differs or none
 of equal registry code / equal tax reference number / equal name on the same
 server holds. Dry run lists per file `new | identical | differs | skipped`
-(index/log are regenerated/kept), row-level rule diffs (sandboxed) and state
+(index/log are regenerated/kept), sandboxed row-level diffs and `imported_text`
+for new or differing rules. Show these to the owner before approval. An
+incomplete preview (over 4000 characters, 200 changed rows or 200 detailed
+files) holds only the affected files as `rule_preview_incomplete` even if
+named for replacement. The dry run names these in `notes` and shows state
 record counts, issuing a `plan_handle` bound to the file digest, the args and a
 digest of the touched local files; execute re-checks both under `withBundleLock`
 (`plan_drift`). A differing rule file is replaced only when named in
@@ -291,7 +295,7 @@ Opening balances are maintained in e-arveldaja. Statement-closing snapshots
 surface is a fixed per-session token cost. Eight env flags control optional
 parts of the surface (see `getToolExposureConfig()` in `src/config.ts`):
 
-`EARVELDAJA_PROFILE` selects one of four profiles. `guided` has 19 daily bookkeeping tools. `guided-sales` adds `manage_sale_invoice` for reading, preparing, creating, updating, deleting, confirming, invalidating, sending and recurring sales invoices, including finding or creating the customer (20 tools in total). The default `standard` profile has 133 tools. `full` includes all 152 tools, including granular and setup tools and `get_workflow_page`. Any explicitly set legacy exposure flag selects `custom` and preserves the flag combination below. The profile and catalog fingerprint affect both plan and file references. Restart and obtain a fresh preview after changing them.
+`EARVELDAJA_PROFILE` selects one of four profiles. `guided` has 19 daily bookkeeping tools. `guided-sales` adds `manage_sale_invoice` for reading, preparing, creating, updating, deleting, confirming, invalidating, sending and recurring sales invoices, including finding or creating the customer (20 tools in total). The default `standard` profile has 134 tools. `full` includes all 153 tools, including granular and setup tools and `get_workflow_page`. Any explicitly set legacy exposure flag selects `custom` and preserves the flag combination below. The profile and catalog fingerprint affect both plan and file references. Restart and obtain a fresh preview after changing them.
 
 The guided surface is sized for routing clarity, not token cost (per-tool measurement shows no cost cliff at 20). The **≤ 20** figure is a target, not a hard wall: 21–24 is a deliberate-exception band (allowed only with a recorded `CHANGELOG` rationale when no existing tool can absorb the capability), and 24 is the hard backstop above which the surface must be redesigned by merging tools rather than adding. Before adding any guided tool, apply the add/don't-add criteria in [`docs/guided-tool-policy.md`](docs/guided-tool-policy.md) — prefer a new `mode` on an existing façade, a `continue_accounting_workflow` continuation, or `standard`/`full` placement (as with `get_server_status`) over growing the daily surface.
 
@@ -385,13 +389,13 @@ without changing the default:
   `DISABLE_SALES` deployment usually sets this too — but the flags are
   independent. Saves ≈1.3k tokens (7 tools).
 
-Standard exposes 133 tools including `run_accounting_report`. The legacy custom profile starts at 132 without this report tool and drops to 125 with `DISABLE_LIGHTYEAR`.
+Standard exposes 134 tools including `run_accounting_report`. The legacy custom profile starts at 133 without this report tool and drops to 126 with `DISABLE_LIGHTYEAR`.
 `EXPOSE_GRANULAR_TOOLS` adds the 10 granular tools, `EXPOSE_SETUP_TOOLS` the 3
-credential tools; enabling both (with `full`'s `get_workflow_page`) raises it to the full 152. The five opt-out
+credential tools; enabling both (with `full`'s `get_workflow_page`) raises it to the full 153. The five opt-out
 group flags trim the default further — `DISABLE_TAX_TOOLS` (−6),
 `DISABLE_REFERENCE_ADMIN` (−9), `DISABLE_ANNUAL_REPORT` (−4), `DISABLE_SALES`
 (−13), `DISABLE_PRODUCTS` (−7) — so a lean purchase-side-only deployment with
-every disable flag set (incl. Lightyear) lands at 86 tools. (The former
+every disable flag set (incl. Lightyear) lands at 87 tools. (The former
 `prepare_accounting_inbox` / `run_accounting_inbox_dry_runs` tools were
 exact aliases of `accounting_inbox` `mode="scan"` / `mode="dry_run"` and have
 been removed — use `accounting_inbox` with the matching `mode`.)
@@ -869,6 +873,10 @@ pipeline.
 - **Year-end check** — `year-end-check` calls `run_accounting_report` with `report: "year_check"` on the four named profiles. Keep `src/reporting/year-check/` pure apart from the GET-only loader. Use read-only stores, explicit dates, wrapped party names and the ledger fingerprint for paging. Show errors, gaps and deferred counts even when ten questions are shown. Only a matching owner-confirmed dated VAT setting counts as remembered. Never save historical inputs, suppress arithmetic differences or perform corrections from the report.
 
 ### D/C Balance Logic
+
+For annual report preparation start with `run_accounting_report`, `report: "year_check"`, `coverage: "complete"`, `annual_review: {}`. Keep the same confirmed period throughout. Use `coverage_handle` only for unchanged inputs, omit offset to advance reads, and start again after edits. Treat each source gap, draft and unresolved partner as independent evidence. A review checkpoint identifies changed checks, never authorises posting and does not store owner decisions. Compare approved prior figures and RIK rows in `generate_annual_report_data` using `worksheet` when available. Andmesild OK confirms a transfer only. Check the existing report in the reporting portal. Never submit twice or recreate native closings.
+
+For dated receivables and payables, use `cutoff.total_open` and `open_balances`. A null total or an unavailable control account is unknown. A verified subtotal excludes unresolved partners. Full aging includes unsent drafts for supported balances. Do not send them as part of a read-only review.
 - **D-type accounts** (assets, expenses): balance = debits - credits
 - **C-type accounts** (liabilities, equity, revenue): balance = credits - debits
 - Journal postings use `base_amount` (EUR) when available for multi-currency entries
@@ -1157,5 +1165,5 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const transport = new StdioClientTransport({ command: "node", args: ["dist/index.js"] });
 const client = new Client({ name: "test", version: "1.0.0" });
 await client.connect(transport);
-const { tools } = await client.listTools(); // 133 tools (standard profile)
+const { tools } = await client.listTools(); // 134 tools (standard profile)
 ```

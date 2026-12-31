@@ -2014,11 +2014,7 @@ describe("resolve_supplier manual-review holds", () => {
   });
 
   it("a company deleted from the business register (status K) comes back as a review hold and creates nothing", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "256" },
-      text: () => Promise.resolve(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_DELETED)),
-    }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_DELETED))));
     const create = vi.fn();
     const { handler } = setupPdfWorkflowTool("resolve_supplier", {
       clients: { listAll: vi.fn().mockResolvedValue([]), create },
@@ -2042,11 +2038,7 @@ describe("resolve_supplier manual-review holds", () => {
     ["absent", { getInvoiceInfo: undefined }],
     ["blank", { getInvoiceInfo: vi.fn().mockResolvedValue({ invoice_company_name: "  " }) }],
   ])("an own-company name that is %s refuses to create the supplier, in preview and with auto_create", async (_label, readonly) => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "512" },
-      text: () => Promise.resolve(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_TELIA)),
-    }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_TELIA))));
     const create = vi.fn();
     const { handler } = setupPdfWorkflowTool("resolve_supplier", {
       clients: { listAll: vi.fn().mockResolvedValue([]), create },
@@ -2083,11 +2075,7 @@ describe("resolve_supplier manual-review holds", () => {
   });
 
   it("a deleted-company (status K) reason reaches the caller inside a fresh sandbox", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "256" },
-      text: () => Promise.resolve(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_DELETED)),
-    }));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify(ARIREGISTER_AUTOCOMPLETE_DELETED))));
     const { handler } = setupPdfWorkflowTool("resolve_supplier", {
       clients: { listAll: vi.fn().mockResolvedValue([]), create: vi.fn() },
       readonly: { getVatInfo: vi.fn().mockResolvedValue({ vat_number: "EE123456789" }) },
@@ -2206,14 +2194,10 @@ describe("resolve_supplier external-text display matrix (P07)", () => {
   const nonceOf = (s: string): string => s.match(/^<<UNTRUSTED_OCR_START:([0-9a-f]+)>>/)![1]!;
 
   function stubRegistryFetch(companyName: string, address: string) {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "128" },
-      text: () => Promise.resolve(JSON.stringify({
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
         status: "OK",
         data: [{ ...ARIREGISTER_AUTOCOMPLETE_TELIA.data[0], reg_code: 17133416, name: companyName, legal_address: address }],
-      })),
-    });
+      })));
     vi.stubGlobal("fetch", fetchMock);
     return fetchMock;
   }
@@ -2384,13 +2368,9 @@ describe("resolve_supplier name confirmation (P2 E1)", () => {
   });
 
   it("a registry-named supplier is created under the registry name without a confirmation, as before", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
-      ok: true,
-      headers: { get: () => "128" },
-      text: () => Promise.resolve(JSON.stringify({
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
         status: "OK", data: [{ reg_code: 17133416, name: "Registry Name AS", legal_address: "Tallinn", status: "R" }],
-      })),
-    }));
+      }))));
     const { handler, create } = setup();
     const res = parseToolPayload<ResolveSupplierCreatedPayload>((await handler({
       name: "PRINT", reg_code: "17133416", auto_create: true,

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { HttpError } from "./http-client.js";
 import { parseMcpResponse } from "./mcp-json.js";
-import { MUTATION_OPERATIONS, MutationIndeterminateError } from "./mutation-outcome.js";
+import { markMutationAudited, MUTATION_OPERATIONS, MutationIndeterminateError } from "./mutation-outcome.js";
 import { toolError } from "./tool-error.js";
 import {
   auditMutationIndeterminate,
@@ -53,6 +53,16 @@ function structuralMutation(overrides: Record<string, unknown> = {}): Record<str
 }
 
 describe("M01 mutation ambiguity audit", () => {
+  it("does not duplicate a completed batch audit when the same error reaches the tool boundary", () => {
+    const error = ambiguousClientUpdate();
+    const writeAudit = vi.fn().mockReturnValue(true);
+    const opts = { toolName: "resolve_supplier", error, trackMutation: true, snapshotIndex: 0, connectionNames: ["test"], writeAudit };
+    markMutationAudited(error);
+    expect(serializeToolMutationError(opts).isError).toBe(true);
+    expect(writeAudit).not.toHaveBeenCalled();
+    serializeToolMutationError({ ...opts, error: ambiguousClientUpdate() });
+    expect(writeAudit).toHaveBeenCalledTimes(1);
+  });
   it("M01 writes the complete flattened neutral recovery entry to the original company", () => {
     const writeAudit = vi.fn().mockReturnValue(true);
     const error = ambiguousClientUpdate();

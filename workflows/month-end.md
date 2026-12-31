@@ -94,7 +94,7 @@ Inline actions per blocker type:
 **WARNINGS (review but may not block close):**
 - Overdue payables — check if payment was made but not yet recorded
 - If the month is still open, overdue is evaluated as of today (`overdue_as_of`); report `due_before_month_end_*` as invoices still payable this month, not as overdue.
-- For a past month, explain that overdue lists use current payment status. An invoice settled later may be absent. Do not present those lists as a historical balance.
+- For a past month, check open_balances first, separately from overdue invoices. Report unresolved partners and unknown totals. Only in fallback mode explain that overdue lists use current payment status. An invoice settled later may be absent. Do not present those fallback lists as a historical balance.
 
 <!-- E_ARVELDAJA_FEATURE_START:sales -->
 **Sales-side extension:**

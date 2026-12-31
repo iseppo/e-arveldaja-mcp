@@ -1,8 +1,10 @@
-import { assertInvocationMayWrite, hasWritten, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
+import { assertInvocationMayWrite, hasWritten, isShuttingDown, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
+import { createFeedbackSuggestion } from "./feedback-suggestion.js";
 import { installShutdownHandlers } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { reportOversizedStdioMessage } from "../inline-input-limit.js";
 import {
   loadDotenvFiles,
   loadAllConfigs,
@@ -358,6 +360,7 @@ export async function createMcpServer(
   const toolProfile = options.toolProfile ?? resolvedProfile.profile;
   const toolExposure = exposureForProfile(toolProfile, options.toolExposure ?? resolvedProfile.exposure);
   const exposeSetupTools = setupMode || toolExposure.exposeSetupTools;
+  const suggestFeedback = createFeedbackSuggestion(isToolVisibleForProfile("send_feedback", toolProfile));
   // Setup-mode errors name import_apikey_credentials only when it is actually
   // registered (same rule as get_setup_instructions).
   const setupCredentialTools = {
@@ -502,6 +505,13 @@ export async function createMcpServer(
       const snapshot = captureSnapshot(connectionState, { toolName, isReadOnly });
       if (!companySwitchStopApplies) delete snapshot.pendingSwitch;
       const extra = args.length >= 2 ? args[1] as any : undefined;
+      const withFeedback = (result: unknown, thrown?: unknown) => suggestFeedback(result, {
+        connection: snapshot.index,
+        setup: setupMode || feature === "setup",
+        cancelled: extra?.signal?.aborted === true || isShuttingDown(),
+        toolName,
+        thrown,
+      });
       if (guardConnection && args[0] && typeof args[0] === "object") {
         const params = args[0] as Record<string, unknown>;
         const expected = params.connection;
@@ -562,9 +572,9 @@ export async function createMcpServer(
           // after it, so the stop hides no partial or uncertain write.
           if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
           // A confirmed call too: one that only read leaves the same switch pending.
-          return snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
+          return withFeedback(snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
             ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0], snapshot.issuedPlanHandle === true)
-            : result;
+            : result);
         }));
       } catch (error) {
         if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
@@ -608,13 +618,13 @@ export async function createMcpServer(
             ...setupCredentialTools,
           }));
         }
-        return serializeToolMutationError({
+        return withFeedback(serializeToolMutationError({
           toolName,
           error,
           trackMutation,
           snapshotIndex: snapshot.index,
           connectionNames,
-        });
+        }), error);
       } finally {
         finishEdit?.();
         if (trackMutation) {
@@ -757,6 +767,7 @@ export async function createMcpServer(
   // Start server
   installShutdownHandlers();
   const transport = new StdioServerTransport();
+  reportOversizedStdioMessage(transport);
   await server.connect(transport);
 
   // Route log output through MCP logging protocol. When EARVELDAJA_LOG_FILE

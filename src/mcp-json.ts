@@ -153,6 +153,19 @@ export function mcpSerializedByteLength(payload: unknown): number {
   return Buffer.byteLength(toMcpJson(payload), "utf8");
 }
 
+/** Inspect only classification fields on an outgoing error at the server boundary.
+ * Never pass payloads, descriptions or nested error data to session counters. */
+export function outgoingErrorTags(text: string): Record<string, string | number> | undefined {
+  const parsed = parseMcpResponse(text);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+  const tags: Record<string, string | number> = {};
+  for (const key of ["category", "code", "name", "http_status", "upstream_status", "status"]) {
+    const value = (parsed as Record<string, unknown>)[key];
+    if (typeof value === "number" || (typeof value === "string" && value.length <= 64)) tags[key] = value;
+  }
+  return tags;
+}
+
 /** Parse a TOON- or JSON-encoded MCP response back into an object. For use in tests and wrappers. */
 export function parseMcpResponse(text: string): unknown {
   // toMcpJson emits TOON, or falls back to a raw JSON string when TOON would

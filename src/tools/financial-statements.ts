@@ -12,6 +12,7 @@ import { roundMoney, effectiveGross, eurGross, isSaleCreditNote } from "../money
 import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
+import { loadCutoffBooks, reconstructInvoices, type Cutoff } from "../reporting/invoice-cutoff.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
@@ -314,6 +315,8 @@ const monthRegex = /^\d{4}-\d{2}$/;
 // run_accounting_report month_end op) add their own output shape/warnings/
 // OCR-wrapping so the accounting logic can never drift between copies.
 export interface MonthEndScanInput {
+  readonly openSales?: SaleInvoice[];
+  readonly openPurchases?: PurchaseInvoice[];
   readonly journals: readonly Journal[];
   readonly transactions: readonly Transaction[];
   readonly saleInvoices: readonly SaleInvoice[];
@@ -325,6 +328,8 @@ export interface MonthEndScanInput {
 }
 
 export interface MonthEndScan {
+  balanceReviewCount?: number;
+  balanceCheckUnavailable?: boolean;
   unconfirmedJournals: Journal[];
   /** Earlier drafts, narrowed to the open books by loadMonthEndScan once the last close is known. */
   earlierUnconfirmedJournalsInYear: Journal[];
@@ -415,12 +420,11 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
 
   // An unpaid credit invoice is money owed TO the customer, not a receivable:
   // listing it as overdue would misstate what is owed to us.
-  const openSalesAll = saleInvoices.filter(inv => isOpenInvoiceThrough(inv, dateTo));
+  const openSalesAll = input.openSales ?? saleInvoices.filter(inv => isOpenInvoiceThrough(inv, dateTo));
   const openSales = openSalesAll
     .filter(inv => !isSaleCreditNote(inv))
     .map(inv => ({ inv, due: dueDateOf("sale_invoice", inv) }));
-  const openPurchases = purchaseInvoices
-    .filter(inv => isOpenInvoiceThrough(inv, dateTo))
+  const openPurchases = (input.openPurchases ?? purchaseInvoices.filter(inv => isOpenInvoiceThrough(inv, dateTo)))
     .map(inv => ({ inv, due: dueDateOf("purchase_invoice", inv) }));
 
   const overdueReceivables = openSales.filter(r => r.due < overdueAsOf).map(r => r.inv);
@@ -478,7 +482,15 @@ export async function loadMonthEndScan(
   ]);
 
   const today = todayInTallinn();
+  const needsAging = dateTo < today && [...allSales, ...allPurchases].some(inv =>
+    !inv.is_deleted && inv.status === "CONFIRMED" && inv.journal_date <= dateTo);
+  const balanceWarnings: string[] = [];
+  const books = needsAging ? await loadCutoffBooks(api, enableSales ? allSales : null, allPurchases, allTx, balanceWarnings) : undefined;
+  const ar = enableSales ? reconstructInvoices(books, allSales, true, dateTo, dateFrom, today) : undefined;
+  const ap = reconstructInvoices(books, allPurchases, false, dateTo, dateFrom, today);
   const scan = gatherMonthEndScan({
+    openSales: ar?.open,
+    openPurchases: ap?.open,
     journals: allJournals,
     transactions: allTx,
     saleInvoices: allSales,
@@ -491,7 +503,20 @@ export async function loadMonthEndScan(
     j.operation_type === "EMTA_PREPAYMENT" && j.effective_date <= dateTo);
   let emtaBlockers = 0;
   let emtaFindings: EmtaCitDoubleExpenseFinding[] = [];
-  const warnings = monthEndWarnings(scan, month, dateTo, today);
+  const warnings = monthEndWarnings(scan, month, dateTo, today, !!ap);
+  warnings.push(...balanceWarnings);
+  // A list can be empty because all its partners still require review.
+  scan.balanceReviewCount = [ap, ar].reduce((count, side) => count + (side &&
+    (side.summary.total_open == null || side.summary.status_conflicts > 0) ? 1 : 0), 0);
+  if (needsAging && !books) {
+    scan.balanceCheckUnavailable = true;
+    warnings.push("Historical open balances could not be reconstructed. Verify invoice balances at month-end before closing.");
+  }
+  if (ap?.summary.control_account_gap || ar?.summary.control_account_gap) warnings.push("Missing invoice control account. Empty overdue lists do not establish a zero balance. Review open_balances.");
+  if (ap?.summary.status_conflicts || ar?.summary.status_conflicts) warnings.push("Fully settled invoices still marked NOT_PAID need review. Check the full aging report for this date.");
+  if (ap && (ap.summary.unresolved_partners || ar?.summary.unresolved_partners)) {
+    warnings.push("Unresolved partners excluded from overdue totals. Review the full aging report for this date.");
+  }
   if (hasEmta || (scan.earlierUnconfirmedJournalsInYear.length > 0 && allJournals.some(j => j.registered && !j.is_deleted && j.effective_date <= dateTo))) {
     try {
       const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings(undefined, { reportOnly: true })]);
@@ -577,6 +602,7 @@ export async function loadMonthEndScan(
     }
   }
   const extras: MonthEndChecklistExtras = {
+    ...(ap && { open_balances: { payables: ap.summary, ...(ar && { receivables: ar.summary }) } }),
     ...(earlier.length > 0 && {
       earlier_unconfirmed_in_year: {
         count: earlier.length,
@@ -601,12 +627,14 @@ export async function loadMonthEndScan(
 }
 
 /** Month-end `summary` block (issue count + ready_to_close). */
-export function monthEndSummary(scan: MonthEndScan, reviewCount = 0): { issues_found: number; ready_to_close: boolean } {
+export function monthEndSummary(scan: MonthEndScan, reviewCount = 0): { issues_found: number; ready_to_close: boolean; balance_verification?: "not_performed" } {
+  reviewCount += scan.balanceReviewCount ?? 0;
   return {
     issues_found: reviewCount + scan.earlierUnconfirmedJournalsInYear.length + scan.unconfirmedJournals.length + scan.unconfirmedTransactions.length +
       scan.unconfirmedSales.length + scan.unconfirmedPurchases.length +
       scan.overdueReceivables.length + scan.overduePayables.length,
-    ready_to_close: reviewCount === 0 && scan.earlierUnconfirmedJournalsInYear.length === 0 && scan.unconfirmedJournals.length === 0 && scan.unconfirmedTransactions.length === 0 &&
+    ...(scan.balanceCheckUnavailable && { balance_verification: "not_performed" as const }),
+    ready_to_close: !scan.balanceCheckUnavailable && reviewCount === 0 && scan.earlierUnconfirmedJournalsInYear.length === 0 && scan.unconfirmedJournals.length === 0 && scan.unconfirmedTransactions.length === 0 &&
       scan.unconfirmedSales.length === 0 && scan.unconfirmedPurchases.length === 0,
   };
 }
@@ -649,15 +677,17 @@ export function buildMonthEndDueList(
 }
 
 /** Warnings shared by month_end_close_checklist and the run_accounting_report month_end op. */
-export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: string, today = todayInTallinn()): string[] {
+export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: string, today = todayInTallinn(), reconstructed = false): string[] {
   const warnings: string[] = [];
-  if (dateTo < today) {
+  if (reconstructed) {
+    warnings.push("Overdue totals and gross amounts show verified open balances at month-end. open_balances includes invoices not yet due.");
+  } else if (dateTo < today) {
     warnings.push(`The overdue lists use current payment status. Invoices settled after ${dateTo} may be absent, so these lists cannot establish the outstanding balance at month-end.`);
   }
-  if (scan.partiallyPaidReceivables > 0) {
+  if (!reconstructed && scan.partiallyPaidReceivables > 0) {
     warnings.push(`${scan.partiallyPaidReceivables} listed receivable(s) are PARTIALLY_PAID and shown at full invoice amount; remaining balance may be lower.`);
   }
-  if (scan.partiallyPaidPayables > 0) {
+  if (!reconstructed && scan.partiallyPaidPayables > 0) {
     warnings.push(`${scan.partiallyPaidPayables} listed payable(s) are PARTIALLY_PAID and shown at full invoice amount; remaining balance may be lower.`);
   }
   if (scan.missingTermDays.length > 0) {
@@ -694,6 +724,7 @@ export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: stri
 
 /** Fields month_end_close_checklist adds beside the shared month-end lists (present only when non-empty). */
 export interface MonthEndChecklistExtras {
+  open_balances?: { payables: Cutoff["summary"]; receivables?: Cutoff["summary"] };
   earlier_unconfirmed_in_year?: { count: number; oldest_date: string; ids: number[]; ids_truncated?: true };
   emta_cit_double_expense?: EmtaCitDoubleExpenseFinding[];
   year_end_hint?: string;

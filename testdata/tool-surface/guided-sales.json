@@ -2,12 +2,12 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 48210,
+    "toolsListBytes": 55915,
     "descriptionsBytes": 5395,
-    "inputSchemasBytes": 37945,
+    "inputSchemasBytes": 45650,
     "largestTool": {
-      "name": "process_bank_input",
-      "bytes": 10449
+      "name": "run_accounting_report",
+      "bytes": 10865
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 8931,
@@ -106,6 +106,7 @@
               "CREATED",
               "UPDATED",
               "DELETED",
+              "DOCUMENT_DELETED",
               "DEACTIVATED",
               "REACTIVATED",
               "CONFIRMED",
@@ -117,6 +118,11 @@
               "RECOVERY_RELEASED",
               "SENT",
               "DELETE_FAILED",
+              "PREPARE_FAILED",
+              "CONFIRM_FAILED",
+              "LEDGER_CHECK_FAILED",
+              "RELEASED",
+              "ACKNOWLEDGED",
               "CONNECTION_SWITCH_INTERRUPTED",
               "STOPPED",
               "MUTATION_INDETERMINATE",
@@ -149,7 +155,9 @@
               "bank_account",
               "invoice_info",
               "tool_execution",
-              "company_data"
+              "company_data",
+              "camt_journal_review",
+              "company_vat_status"
             ],
             "type": "string"
           },
@@ -584,7 +592,7 @@
             "type": "number"
           },
           "file_path": {
-            "description": "Absolute path or base64 (LHV MCP: a .json file, json:<raw JSON> or base64:json:<data>). Provide exactly one of file_ref or file_path. Never echo inline statements.",
+            "description": "Absolute path or base64 (LHV MCP: a .json file, json:<raw JSON> or base64:json:<data>). Inline max ~7 MB. Provide exactly one of file_ref or file_path. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {
@@ -975,7 +983,7 @@
             "type": "number"
           },
           "file_path": {
-            "description": "Absolute document path or base64 instead of file_ref.",
+            "description": "Absolute document path or base64 instead of file_ref. Inline max ~7 MB.",
             "type": "string"
           },
           "file_ref": {
@@ -1090,6 +1098,527 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "annual_review": {
+            "additionalProperties": false,
+            "description": "Read-only annual readiness. Pass {} first. Compare owner-supplied schedules with registered ledger amounts, never submit.",
+            "properties": {
+              "andmesild": {
+                "additionalProperties": false,
+                "description": "Owner-observed e-arveldaja transmission row. Never proves registry filing.",
+                "properties": {
+                  "from": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "enum": [
+                      "OK",
+                      "other"
+                    ],
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "transferred_on": {
+                    "type": "string"
+                  },
+                  "type": {
+                    "enum": [
+                      "ANNUAL-ACCOUNTS-MICRO",
+                      "ANNUAL-ACCOUNTS-STANDARD"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "from",
+                  "to",
+                  "type",
+                  "transferred_on",
+                  "status"
+                ],
+                "type": "object"
+              },
+              "evidence": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "accounts": {
+                      "items": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "maxItems": 30,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "as_of": {
+                      "type": "string"
+                    },
+                    "dimension_id": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "positive_side": {
+                      "description": "Positive side for a closing balance or net movement.",
+                      "enum": [
+                        "D",
+                        "C"
+                      ],
+                      "type": "string"
+                    },
+                    "reference": {
+                      "description": "Unique row number in the supplied evidence schedule.",
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "source": {
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "amount": {
+                              "maximum": 10000000000,
+                              "minimum": -10000000000,
+                              "type": "number"
+                            },
+                            "basis": {
+                              "enum": [
+                                "debit",
+                                "credit",
+                                "net"
+                              ],
+                              "type": "string"
+                            },
+                            "from": {
+                              "type": "string"
+                            },
+                            "kind": {
+                              "enum": [
+                                "KMD",
+                                "TSD",
+                                "payroll"
+                              ],
+                              "type": "string"
+                            },
+                            "to": {
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "from",
+                            "to",
+                            "basis",
+                            "amount"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "amount": {
+                              "maximum": 10000000000,
+                              "minimum": -10000000000,
+                              "type": "number"
+                            },
+                            "kind": {
+                              "enum": [
+                                "MTA",
+                                "leave",
+                                "bank",
+                                "loan",
+                                "platform",
+                                "other"
+                              ],
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "amount"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "advances": {
+                              "maximum": 10000000000,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            "closing": {
+                              "maximum": 10000000000,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            "current_accounts": {
+                              "description": "Distinct short-term principal accounts from accounts. Use [] only for all long-term. Omission requires review.",
+                              "items": {
+                                "exclusiveMinimum": 0,
+                                "maximum": 9007199254740991,
+                                "type": "integer"
+                              },
+                              "maxItems": 30,
+                              "type": "array"
+                            },
+                            "current_in_books": {
+                              "description": "Optional assertion, never used instead of the ledger split.",
+                              "maximum": 10000000000,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            "interest_due": {
+                              "maximum": 10000000000,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            "kind": {
+                              "const": "loan_schedule",
+                              "type": "string"
+                            },
+                            "opening": {
+                              "maximum": 10000000000,
+                              "minimum": 0,
+                              "type": "number"
+                            },
+                            "other_changes": {
+                              "maximum": 10000000000,
+                              "minimum": -10000000000,
+                              "type": "number"
+                            },
+                            "principal": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "amount": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "due": {
+                                    "type": "string"
+                                  }
+                                },
+                                "required": [
+                                  "due",
+                                  "amount"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 600,
+                              "type": "array"
+                            },
+                            "repayments": {
+                              "maximum": 10000000000,
+                              "minimum": 0,
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "opening",
+                            "advances",
+                            "repayments",
+                            "other_changes",
+                            "closing",
+                            "interest_due",
+                            "principal"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "cards": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "additions": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "card_id": {
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 9007199254740991,
+                                    "type": "integer"
+                                  },
+                                  "closing": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "depreciation": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "disposals_net": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "expected_depreciation": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "impairment": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "opening": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  }
+                                },
+                                "required": [
+                                  "card_id",
+                                  "opening",
+                                  "additions",
+                                  "disposals_net",
+                                  "depreciation",
+                                  "impairment",
+                                  "closing",
+                                  "expected_depreciation"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 500,
+                              "minItems": 1,
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "fixed_assets",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "cards"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "items": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "counted": {
+                                    "maximum": 1000000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "item_id": {
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 9007199254740991,
+                                    "type": "integer"
+                                  },
+                                  "recorded": {
+                                    "maximum": 1000000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "unit_cost": {
+                                    "maximum": 1000000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "write_down": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  }
+                                },
+                                "required": [
+                                  "item_id",
+                                  "counted",
+                                  "recorded",
+                                  "unit_cost",
+                                  "write_down"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 500,
+                              "minItems": 1,
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "inventory",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "items"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "kind": {
+                              "const": "investments",
+                              "type": "string"
+                            },
+                            "positions": {
+                              "items": {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "cost": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "impairment": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "isin": {
+                                    "type": "string"
+                                  },
+                                  "market_eur": {
+                                    "maximum": 10000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "method": {
+                                    "enum": [
+                                      "cost",
+                                      "fair_value"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "statement_units": {
+                                    "maximum": 1000000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "units": {
+                                    "maximum": 1000000000000,
+                                    "minimum": 0,
+                                    "type": "number"
+                                  },
+                                  "unsettled": {
+                                    "type": "boolean"
+                                  }
+                                },
+                                "required": [
+                                  "isin",
+                                  "units",
+                                  "statement_units",
+                                  "cost",
+                                  "method",
+                                  "unsettled"
+                                ],
+                                "type": "object"
+                              },
+                              "maxItems": 500,
+                              "minItems": 1,
+                              "type": "array"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "positions"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "currency": {
+                              "pattern": "^[A-Z]{3}$",
+                              "type": "string"
+                            },
+                            "eur_per_unit": {
+                              "exclusiveMinimum": 0,
+                              "maximum": 1000000,
+                              "type": "number"
+                            },
+                            "kind": {
+                              "const": "fx",
+                              "type": "string"
+                            },
+                            "rate_date": {
+                              "type": "string"
+                            },
+                            "units": {
+                              "maximum": 10000000000,
+                              "minimum": -10000000000,
+                              "type": "number"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "currency",
+                            "units",
+                            "eur_per_unit",
+                            "rate_date"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "reference",
+                    "as_of",
+                    "accounts",
+                    "positive_side",
+                    "source"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 200,
+                "type": "array"
+              },
+              "offset": {
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "previous": {
+                "additionalProperties": false,
+                "properties": {
+                  "checks": {
+                    "items": {
+                      "pattern": "^[a-f0-9]{24}$",
+                      "type": "string"
+                    },
+                    "maxItems": 15,
+                    "minItems": 15,
+                    "type": "array"
+                  },
+                  "scope": {
+                    "pattern": "^[a-f0-9]{24}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "checks"
+                ],
+                "type": "object"
+              },
+              "scope": {
+                "description": "Copy scope from the first review before supplying evidence.",
+                "pattern": "^[a-f0-9]{24}$",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
           "approved_report": {
             "additionalProperties": false,
             "description": "year_check only. Prior approved annual report figures in EUR supplied by the owner. Never infer from the ledger.",
@@ -1134,6 +1663,20 @@
             "exclusiveMinimum": 0,
             "type": "number"
           },
+          "coverage": {
+            "description": "year_check only. Default sample. Complete reads bounded batches. Reuse coverage_handle with unchanged inputs until no pending details remain.",
+            "enum": [
+              "sample",
+              "complete"
+            ],
+            "type": "string"
+          },
+          "coverage_handle": {
+            "description": "year_check complete only. Repeat coverage.coverage_handle to resume. For finding pages also pass offset. Restart without handle after web edits.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          },
           "date_from": {
             "description": "Period start (YYYY-MM-DD). Required for profit_and_loss; optional for trial_balance.",
             "type": "string"
@@ -1149,6 +1692,23 @@
               "full"
             ],
             "type": "string"
+          },
+          "evidence_finding_id": {
+            "description": "year_check only. Read one finding's complete reference list from the beginning. Pass evidence_fingerprint.",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "type": "integer"
+          },
+          "evidence_fingerprint": {
+            "description": "ledger_fingerprint from the year_check finding page.",
+            "pattern": "^[a-f0-9]{16}$",
+            "type": "string"
+          },
+          "evidence_offset": {
+            "description": "year_check evidence.next_offset, independent of finding offset.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
           },
           "fresh": {
             "description": "Clear the active connection's cached API/reference data before computing (use after web UI changes).",

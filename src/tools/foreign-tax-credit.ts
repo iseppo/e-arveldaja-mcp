@@ -34,6 +34,7 @@ import { roundMoney } from "../money.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { isStrictDate, validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 
 /** Room for the sandbox wrapper of sandboxExternalText: a value this tool returned can be passed back unchanged. */
 const WRAPPER_CHARS = 160;
@@ -253,7 +254,7 @@ export function registerForeignTaxCreditTool(server: McpServer, runtimeSafetyCon
     "Tax withheld abroad on a company's dividends (holding below 10%) and interest: ready lines for TSD lisa 7 part Ib, totals by country, what is still missing, " +
     "documents to get and a request text for the broker. Read-only: files and books nothing. Run first without payer_facts, ask the owner for what needs lists, then run again. Never guess a fact.",
     {
-      file_path: z.string().optional().describe("Lightyear AccountStatement CSV path/base64"),
+      file_path: z.string().optional().describe(`Lightyear AccountStatement CSV path/base64. ${INLINE_INPUT_LIMIT_NOTE}`),
       file_ref: z.string().optional().describe("Lightyear AccountStatement file reference"),
       rows: z.array(incomeRow).max(500).optional().describe("Payments from other brokers, one per payment. Not those already in the file."),
       payer_facts: z.array(payerFacts).max(300).optional().describe("Only facts the owner confirmed or a document shows. Entries for one payment add up."),

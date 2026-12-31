@@ -19,6 +19,7 @@ import { createCamtOperations } from "../camt/operations.js";
 import { CamtPreflightRejectedError } from "../camt/executor.js";
 import type { CamtSkipInterAccountLegs, CamtStatementMetadata, CamtTransferLegAcknowledgement } from "../camt/types.js";
 import { currentToolProfile, isGuidedProfile } from "../tool-profile.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 import {
   importPreflightFailurePayload,
   issueCamtResultHandle,
@@ -129,7 +130,7 @@ export const transferLegAcknowledgementsSchema = z.array(z.object({
 export const TRANSFER_LEG_ACKNOWLEDGEMENTS_DESCRIPTION = "Owner-confirmed only: { movement_identity, journal_id } from a camt_journal_transfer_leg_review hold's transfer_leg_acknowledgement; skips that entry (not created) only when it names the hold's one journal. Same list at dry run and execute; bound into the plan.";
 
 const STATEMENT_PERIOD_DESCRIPTION = "Required for LHV MCP only. Fetch get_account_statement with balances through yesterday in Tallinn (today alone only for provisional_row_ids). Reuse the same object at execute.";
-const FILE_PATH_DESCRIPTION = "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.";
+const FILE_PATH_DESCRIPTION = `Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). ${INLINE_INPUT_LIMIT_NOTE} Provide exactly one of file_path or file_ref. Never echo inline statements.`;
 
 interface AdapterResult {
   payload: Record<string, unknown>;

@@ -2923,6 +2923,7 @@ export function writeImportedRuleFiles(
   bundle: { dir: string; legacyFile: string },
   files: ReadonlyArray<{ rel: string; content: string }>,
   messages: string[],
+  onWritten?: (rel: string) => void,
 ): void {
   ensureBundle(bundle.dir, bundle.legacyFile);
   for (const file of files) {
@@ -2937,6 +2938,7 @@ export function writeImportedRuleFiles(
       throw new Error(`Refusing to import rule file ${file.rel}: its folder resolves outside the rules bundle.`);
     }
     writePrivateFile(target, file.content);
+    onWritten?.(file.rel);
   }
   appendBundleLog(bundle.dir, messages);
   regenerateBundleIndex(bundle.dir);

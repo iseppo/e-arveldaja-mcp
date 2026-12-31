@@ -105,6 +105,16 @@ export class WriteRefusedBeforeSendError extends Error {
  */
 export type MutationFailureClass = "definitive" | "indeterminate";
 
+// Batch handlers may catch rather than propagate a failed write. A successful
+// local audit of that same error covers the outer tool boundary once.
+const audited = new WeakSet<object>();
+export function markMutationAudited(error: unknown): void {
+  if (typeof error === "object" && error !== null) audited.add(error);
+}
+export function consumeMutationAudit(error: unknown): boolean {
+  return typeof error === "object" && error !== null && audited.delete(error);
+}
+
 export function classifyMutationFailure(error: unknown): MutationFailureClass {
   try {
     if (isMutationIndeterminate(error)) return "indeterminate";

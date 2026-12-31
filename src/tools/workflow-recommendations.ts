@@ -348,6 +348,22 @@ const WORKFLOWS: WorkflowGuide[] = [
     keywords: ["year end check", "year check", "check the financial year", "review the year's books", "aastakontroll", "aasta kontroll", "majandusaasta kontroll"],
   },
   {
+    id: "annual-report-review",
+    prompt: "year-end-check",
+    title: "Prepare and compare the annual report",
+    summary: "Check the period and reconcile the books before reviewing RIK forms. No closing entries, signing or submission.",
+    when_to_use: ["annual report preparation", "compare RIK forms"],
+    required_inputs: ["year the financial year ends in (YYYY)"],
+    primary_tools: ["run_accounting_report", "generate_annual_report_data"],
+    risk_policy: { default_mode: "read_only", interrupt_when: ["uncertain period", "missing evidence", "statement differences"] },
+    next_actions: [{
+      tool: "run_accounting_report",
+      args: { report: "year_check", year: "<YYYY>", coverage: "complete", fresh: true, annual_review: {} },
+      why: "Confirm the period. Resume incomplete reads and resolve gaps before comparing RIK forms. e-arveldaja handles its own closing entries.",
+    }],
+    keywords: [],
+  },
+  {
     // Shares the month-end prompt (its year-end section); listed under month-end-close only.
     id: "year-end-close",
     prompt: "month-end-close",
@@ -375,7 +391,7 @@ const WORKFLOWS: WorkflowGuide[] = [
       why: "Ask the owner which month the financial year ends in and check that month. This checks one month only. A preview of closing entries needs the annual report tools.",
       unless_tool: "month_end_close_checklist",
     }],
-    keywords: ["year end", "year-end", "end of year", "close year", "close the year", "year close", "annual close", "financial year", "aastalõpp", "aasta lõpp", "majandusaasta lõpp", "aasta sulgemine", "aastaaruanne"],
+    keywords: ["year end", "year-end", "end of year", "close year", "close the year", "year close", "annual close", "financial year", "aastalõpp", "aasta lõpp", "majandusaasta lõpp", "aasta sulgemine", "lõpetamiskanded", "lõpetamiskandeid"],
   },
   {
     id: "new-supplier",

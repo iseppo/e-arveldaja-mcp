@@ -37,6 +37,7 @@ import { mcpPayloadBytes, RESPONSE_BUDGETS } from "../response-budget.js";
 import { renderPortfolioTicker, sandboxResultRow } from "./lightyear-payloads.js";
 import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, outstanding, planErrorResult, readActivity, readCsvSnapshot, readSource, resolvedDimension, runOf, type LightyearToolDeps } from "./lightyear-support.js";
 import { bookingFrequencyView, registerLightyearTrades } from "./lightyear-trades.js";
+import { INLINE_INPUT_LIMIT_NOTE } from "../inline-input-limit.js";
 
 export type { LightyearToolDeps } from "./lightyear-support.js";
 export type { LightyearDistributionsPayload, LightyearTradesPayload } from "./lightyear-payloads.js";
@@ -192,7 +193,7 @@ export function registerLightyearTools(
     "Review Lightyear MCP activity supplied by the host (a closed month or a from/through window) or an original statement CSV. A window includes individual late settlements. Set include_rows=true for details.",
     {
       mcp_activity: activitySchema.optional().describe("Alternative to files and date filters. Use original listActivity pages, never invented transactions."),
-      file_path: z.string().optional().describe("CSV only. Provide file_path or file_ref. Omit both with mcp_activity."),
+      file_path: z.string().optional().describe(`CSV only. ${INLINE_INPUT_LIMIT_NOTE} Provide file_path or file_ref. Omit both with mcp_activity.`),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
       date_from: z.string().optional().describe("Only include entries from this date (YYYY-MM-DD)"),
       date_to: z.string().optional().describe("Only include entries up to this date (YYYY-MM-DD)"),
@@ -572,7 +573,7 @@ export function registerLightyearTools(
     "Parse a Lightyear Capital Gains Statement CSV, exported with FIFO or average cost. " +
     "Shows cost basis, proceeds, and realized capital gains per sale.",
     {
-      file_path: z.string().optional().describe("CapitalGainsStatement path/base64 input. Provide exactly one of file_path or file_ref."),
+      file_path: z.string().optional().describe(`CapitalGainsStatement path/base64 input. ${INLINE_INPUT_LIMIT_NOTE} Provide exactly one of file_path or file_ref.`),
       file_ref: z.string().optional().describe("Opaque Lightyear capital-gains file reference."),
     },
     { ...readOnly, openWorldHint: true, title: "Parse Lightyear Capital Gains" },
@@ -626,7 +627,7 @@ export function registerLightyearTools(
   registerTool(server, "lightyear_portfolio_summary",
     "Estimate Lightyear holdings at weighted average cost (WAC). This estimate cannot verify booked values. Use simulate_month for a read-only comparison with registered entries and optional closing balances. Use compare_cost_methods for exact FIFO and weighted average holdings and results. For sales use book_lightyear_trades with reconciled fifo or weighted_average lots, or the broker's gains CSV if applicable.",
     {
-      file_path: z.string().optional().describe("AccountStatement path/base64 input. Provide exactly one of file_path, file_ref or mcp_activity."),
+      file_path: z.string().optional().describe(`AccountStatement path/base64 input. ${INLINE_INPUT_LIMIT_NOTE} Provide exactly one of file_path, file_ref or mcp_activity.`),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
       mcp_activity: activitySchema.optional().describe("Instead of the file: the whole history from 2020-01-01, or the simulation period with simulate_month."),
       simulate_month: simulateMonthSchema.optional().describe("Read-only simulation from fresh MCP pages for one month or a from/through window within it. Supply the preceding day's opening lots and USD balances. Compares registered postings and investment cost. Add closing with full history for cash and quantities. No confirmation or booking. Omit compare_cost_methods."),

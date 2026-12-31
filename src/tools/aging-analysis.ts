@@ -10,6 +10,7 @@ import { readOnly } from "../annotations.js";
 import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { todayInTallinn } from "../local-date.js";
 import { daysPastDue } from "../date-utils.js";
+import { loadCutoffBooks, reconstructInvoices, renderCutoff, type Cutoff } from "../reporting/invoice-cutoff.js";
 
 interface AgingBucket {
   label: string;
@@ -223,14 +224,32 @@ export function computeAgingBuckets(
   };
 }
 
+/** Keep the existing unmatched face-value diagnostic outside verified buckets. */
+export function agingWithCutoff(invoices: readonly AgingInvoiceInput[], today: string, cutoff?: Cutoff) {
+  const result = computeAgingBuckets(cutoff?.open ?? invoices, today);
+  if (cutoff) {
+    const unmatched = invoices.filter(inv => inv.clients_id == null && (!inv.journal_date || inv.journal_date <= today));
+    result.unmatched = computeAgingBuckets(unmatched, today).unmatched;
+  }
+  return result;
+}
+
 /**
  * Warnings for an aging computation, shared by compute_*_aging and the
  * run_accounting_report aging op. `unmatchedAdvice` follows the
  * "N invoice(s) have no clients_id (totaling X EUR)." sentence.
  */
-export function agingComputationWarnings(c: AgingComputation, unmatchedAdvice: string): string[] {
+export function agingComputationWarnings(c: AgingComputation, unmatchedAdvice: string, cutoff?: Cutoff): string[] {
   const warnings: string[] = [];
-  if (c.partially_paid_count > 0) {
+  if (cutoff) {
+    warnings.push(cutoff.summary.control_account_gap
+      ? "No invoice control account identified. Empty lists and zero face values do not prove a zero balance. Check the chart and opening entries."
+      : "Aging amounts and total_unpaid_face_value show verified open EUR balances at cutoff, including invoices settled later.");
+    if (cutoff.summary.unresolved_partners) warnings.push("Unresolved partners excluded from aging totals. Review cutoff.partners in the full aging report before confirming balances.");
+    if (cutoff.unverified.count) warnings.push("cutoff.unverified lists face values for held invoices, including those now paid. These are not verified outstanding amounts.");
+    if (cutoff.summary.subsequent_gap_partners) warnings.push("Later activity needs review. See cutoff.partners[].subsequent_gaps in the full report.");
+    if (cutoff.summary.status_conflicts) warnings.push("Fully settled invoices still marked NOT_PAID need review. The ledger balance is retained. Confirmation drafts are withheld for those partners.");
+  } else if (c.partially_paid_count > 0) {
     warnings.push(`${c.partially_paid_count} partially paid invoice(s) shown at full face value — actual outstanding balance is lower. The API does not expose remaining balance.`);
   }
   if (c.missing_term_days_count > 0) {
@@ -258,7 +277,7 @@ interface StandaloneAgingSide {
 }
 
 async function standaloneAgingResponse(
-  loadInvoices: () => Promise<unknown[]>,
+  api: ApiContext,
   as_of_date: string | undefined,
   side: StandaloneAgingSide,
 ) {
@@ -267,20 +286,28 @@ async function standaloneAgingResponse(
   const actualToday = todayInTallinn();
   const today = as_of_date ?? actualToday;
 
-  const computed = computeAgingBuckets(await loadInvoices() as AgingInvoiceInput[], today);
+  const sales = side.party === "client" ? await api.saleInvoices.listAll() : null;
+  const purchases = sales ? null : await api.purchaseInvoices.listAll();
+  const invoices = sales ?? purchases!;
+  const readWarnings: string[] = [];
+  const books = await loadCutoffBooks(api, sales, purchases, undefined, readWarnings);
+  const cutoff = reconstructInvoices<(typeof invoices)[number]>(books, invoices, !!sales, today);
+  const computed = agingWithCutoff(invoices, today, cutoff);
   const { unmatched } = computed;
   const topParties = computed.top_parties;
 
   const warnings = agingComputationWarnings(
     computed,
-    `Reported under unmatched_${side.party}_invoices; investigate and link to a ${side.party} for accurate ${side.role} reports.`,
+    `Reported under unmatched_${side.party}_invoices; investigate and link to a ${side.party} for accurate ${side.role} reports.`, cutoff,
   );
-  warnings.push(...historicalAgingWarnings(as_of_date, actualToday));
+  warnings.push(...readWarnings);
+  if (!cutoff) warnings.push(...historicalAgingWarnings(as_of_date, actualToday));
   return {
     content: [{
       type: "text" as const,
       text: toMcpJson({
         as_of_date: today,
+        ...renderCutoff(cutoff, "compact"),
         total_unpaid_face_value: computed.total_unpaid_face_value,
         total_invoices: computed.total_invoices,
         partially_paid_count: computed.partially_paid_count,
@@ -310,7 +337,7 @@ export function registerAgingTools(
       as_of_date: z.string().optional().describe("Aging date (YYYY-MM-DD, default today)"),
     },
     { ...readOnly, title: "Receivables Aging Report" },
-    async ({ as_of_date }) => standaloneAgingResponse(() => api.saleInvoices.listAll(), as_of_date, { party: "client", role: "debtor" }),
+    async ({ as_of_date }) => standaloneAgingResponse(api, as_of_date, { party: "client", role: "debtor" }),
   );
 
   registerTool(server, "compute_payables_aging",
@@ -319,6 +346,6 @@ export function registerAgingTools(
       as_of_date: z.string().optional().describe("Aging date (YYYY-MM-DD, default today)"),
     },
     { ...readOnly, title: "Payables Aging Report" },
-    async ({ as_of_date }) => standaloneAgingResponse(() => api.purchaseInvoices.listAll(), as_of_date, { party: "supplier", role: "creditor" }),
+    async ({ as_of_date }) => standaloneAgingResponse(api, as_of_date, { party: "supplier", role: "creditor" }),
   );
 }

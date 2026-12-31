@@ -142,8 +142,34 @@ describe("year_check over MCP", () => {
       const auto = await call({ year: 2017 });
       expect(auto.isError).not.toBe(true);
       expect(calls).toContain("GET /vat_info");
+      if (toolProfile === "guided") {
+        const complete = await call({ ...inputs, coverage: "complete", annual_review: {} });
+        expect(complete.isError).not.toBe(true);
+        const result = parseToolPayload<YearCheckPayload>((complete.content as { text: string }[])[0].text);
+        expect(result.annual_review?.filing_verified).toBe(false);
+        expect(result.coverage?.status).toBe("complete");
+        const followup = await call({ ...inputs, coverage: "complete", coverage_handle: result.coverage?.coverage_handle,
+          annual_review: { scope: result.annual_review?.scope, previous: result.annual_review?.checkpoint,
+            andmesild: { from: "2017-01-01", to: "2017-12-31", transferred_on: "2018-01-09",
+              type: "ANNUAL-ACCOUNTS-MICRO", status: "OK" },
+            evidence: [{ reference: 1, as_of: "2017-12-31", positive_side: "D", accounts: [73613],
+              source: { kind: "other", amount: 1774.07 } }] } });
+        const followupText = (followup.content as { text: string }[])[0].text;
+        expect(followup.isError, followupText).not.toBe(true);
+        expect(Buffer.byteLength(followupText)).toBeLessThanOrEqual(RESPONSE_BUDGETS.normal.hard);
+        expect(parseToolPayload<YearCheckPayload>(followupText).annual_review).toMatchObject({
+          transfer_status: "transferred_per_user", filing_verified: false, changed_checks: [1,7], schedules: { agree: 1 } });
+        const args = { ...inputs, coverage: "complete", coverage_handle: result.coverage?.coverage_handle,
+          evidence_finding_id: result.findings.find(f => f.code === "aged_receivable")!.id };
+        expect((await call({ ...args, evidence_fingerprint: "0000000000000000" })).isError).toBe(true);
+        const refs = await call({ ...args, evidence_fingerprint: result.ledger_fingerprint });
+        expect(refs.isError).not.toBe(true);
+        const payload = parseToolPayload<{ evidence: { refs: unknown[] } }>((refs.content as { text: string }[])[0].text);
+        expect(payload.evidence.refs.length).toBeGreaterThan(0);
+      }
       expect(calls.every(c => c.startsWith("GET "))).toBe(true);
       expect(identify).not.toHaveBeenCalled();
+      expect((await call({ ...inputs, report: "month_end", annual_review: {} })).isError).toBe(true);
     } finally {
       await Promise.allSettled([client.close(), server.close()]);
     }

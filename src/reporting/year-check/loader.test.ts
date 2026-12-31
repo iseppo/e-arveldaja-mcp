@@ -43,6 +43,121 @@ function purchaseBatch(count: number) {
   return { d, full, get, api };
 }
 
+function completeBatch(count: number) {
+  const { d, get, api } = purchaseBatch(count);
+  d.transactions = [];
+  d.journals = d.journals.filter(j => j.operation_type !== "TRANSACTION");
+  Object.assign(api.journals, { listAll: async () => d.journals });
+  const run = (coverageHandle?: string, readPage = false) => loadYearCheck(api as unknown as ApiContext, {
+    year: d.year, period: d.period, vatHistory: d.vatHistory, assetThreshold: d.assetThreshold,
+    coverage: "complete", coverageHandle, readPage,
+  }, true, d.asOf);
+  return { d, get, api, run };
+}
+
+it("uses the owner's exact short first year only if it includes the ledger start", async () => {
+  const d = capitalLedger("clean");
+  d.journals[0].effective_date = "2032-05-04";
+  const { api } = fixture(d);
+  const run = (from: string) => loadYearCheck(api as unknown as ApiContext, {
+    year: 2032, period: { from, to: "2032-06-30" },
+  }, true, "2032-07-01");
+  expect((await run("2032-05-04")).period).toMatchObject({ from: "2032-05-04", to: "2032-06-30" });
+  expect((await run("2032-05-05")).period).toBeNull();
+});
+
+describe("resumable details", () => {
+  it.each(["ENTRY", "INITIAL"] as const)("accepts a verified empty draft %s but keeps opening warnings", async operation_type => {
+    const { d, api, run } = completeBatch(1);
+    if (operation_type === "INITIAL") d.journals = d.journals.filter(j => j.operation_type !== "INITIAL");
+    const draft = { ...d.journals[0], id: 92012, operation_type, registered: false, postings: [] };
+    d.journals.push(draft);
+    Object.assign(api.journals, { get: async () => operation_type === "INITIAL" ? draft :
+      { ...draft, postings: [{ is_deleted: true }] } });
+    const report = await run();
+    expect(report.coverage).toMatchObject({ status: "complete", sources: { journals: { fetched: 1, unavailable: 0 } } });
+    expect(report.period).not.toBeNull();
+    if (operation_type === "INITIAL") {
+      expect(report.checks.flatMap(c => c.gaps ?? [])).toContainEqual(expect.stringContaining("Algbilansi kanne 92012"));
+    }
+  });
+  it("still rejects a registered journal with no postings", async () => {
+    const { d, api, run } = completeBatch(1);
+    const empty = { ...d.journals[0], id: 92012, registered: true, postings: [] };
+    d.journals.push(empty);
+    Object.assign(api.journals, { get: async () => ({ ...empty, postings: [{ is_deleted: true }] }) });
+    expect((await run()).coverage?.sources.journals).toMatchObject({ unavailable: 1, failures: [{ id: 92012, reason: "no_lines" }] });
+  });
+  it("expires a complete review independently of the reporting date", async () => {
+    const time = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      const { run } = completeBatch(1);
+      const first = await run();
+      time.mockReturnValue(30 * 60_000);
+      expect((await run(first.coverage!.coverage_handle)).coverage?.status).toBe("restart_required");
+    } finally { time.mockRestore(); }
+  });
+  it("reads 155 headers with 162 lines exactly once and distinguishes source identity from evidence", async () => {
+    const { d, run, get } = completeBatch(155);
+    get.mockImplementation(async id => ({ ...d.purchases![id - 80100],
+      items: Array.from({ length: id < 80107 ? 2 : 1 }, () => ({ custom_title: "Paber" })) }));
+    const a = await run();
+    expect(a.coverage).toMatchObject({ status: "pending", sources: {
+      purchases_period: { required: 155, fetched: 100, pending: 55, item_count: 107 },
+    } });
+    const handle = a.coverage!.coverage_handle!;
+    expect((await run(handle, true)).ledger_fingerprint).toBe(a.ledger_fingerprint);
+    expect(get).toHaveBeenCalledTimes(100);
+    const b = await run(handle);
+    expect(b.coverage).toMatchObject({ status: "complete", source_fingerprint: a.coverage!.source_fingerprint,
+      sources: { purchases_period: { fetched: 155, pending: 0, item_count: 162 } } });
+    expect(b.ledger_fingerprint).not.toBe(a.ledger_fingerprint);
+    expect(b.purchase_details_missing).toBe(0);
+    expect(get.mock.calls.flat()).toEqual(d.purchases!.map(i => i.id));
+    d.purchases![0].gross_price = 123;
+    expect((await run(handle)).coverage?.status).toBe("restart_required");
+    d.purchases![0].gross_price = 1;
+    d.assetThreshold = 500;
+    expect((await run(handle)).coverage?.status).toBe("restart_required");
+  });
+
+  it("keeps mismatched, deleted and rate-limited invoices visible and retries without losing progress", async () => {
+    const { d, get, run } = completeBatch(8);
+    const raw = { ...d.purchases![0], items: [{ custom_title: "Paber" }] };
+    get.mockRejectedValueOnce({ status: 429 }).mockResolvedValueOnce({ ...raw, is_deleted: true })
+      .mockResolvedValueOnce({ ...raw, id: 777 });
+    const a = await run();
+    expect(a.coverage?.sources.purchases_period).toMatchObject({ pending: 3, fetched: 2, unavailable: 3,
+      failures: [{ id: 80100, reason: "rate_limited" }, { id: 80101, reason: "deleted" }, { id: 80102, reason: "mismatch" }] });
+    expect((await run(a.coverage!.coverage_handle)).coverage?.status).toBe("complete");
+    expect(get).toHaveBeenCalledTimes(11);
+  });
+
+  it("waits for all missing postings before running checks", async () => {
+    const { d, api, run } = completeBatch(101);
+    const get = vi.fn(async (id: number) => d.journals.find(j => j.id === id)!);
+    Object.assign(api.journals, { listAll: async () => d.journals.map(j => ({ ...j, postings: [] })), get });
+    const a = await run();
+    expect(a.ledger_fingerprint).toBeNull();
+    expect(a.coverage?.sources.journals).toMatchObject({ pending: d.journals.length - 100, fetched: 100 });
+    const b = await run(a.coverage!.coverage_handle);
+    expect(b.ledger_fingerprint).toBeTruthy();
+    expect(get).toHaveBeenCalledTimes(d.journals.length);
+  });
+
+  it("finds a December service described only on a January invoice line", async () => {
+    const { d, get, run } = completeBatch(1);
+    const i = d.purchases![0];
+    i.journal_date = i.create_date = "2033-01-09";
+    d.journals.find(j => j.operations_id === i.id)!.effective_date = i.journal_date;
+    get.mockResolvedValueOnce({ ...i, items: [{ custom_title: "Teenus 2032-12" }] });
+    const report = await run();
+    expect(report.coverage).toMatchObject({ cutoff_until: "2033-02-14",
+      sources: { purchases_period: { required: 0 }, purchases_followup: { required: 1, fetched: 1 } } });
+    expect(report.findings.some(f => f.code === "period_mismatch")).toBe(true);
+  });
+});
+
 describe("GET list evidence", () => {
   it("samples only the 20 largest expenses without policy and summarises the skipped invoices once", async () => {
     const { d, full, get } = purchaseBatch(130);

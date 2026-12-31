@@ -56,7 +56,7 @@ describe("tool profiles", () => {
   });
 
   it("has a unique, stable, reference-complete catalog", () => {
-    expect(TOOL_CATALOG_FINGERPRINT).toBe("eb993b9c9770e70d105a632661f1413275b1d17c2ff536744b04a3149b0a6f2b");
+    expect(TOOL_CATALOG_FINGERPRINT).toBe("ca77a4e003727196301259498c4c07f70c2bd6884e34a480a1444184feb7cf96");
     expect(new Set(TOOL_CATALOG.map(({ name }) => name)).size).toBe(TOOL_CATALOG.length);
     const names = new Set(TOOL_CATALOG.map(({ name }) => name));
     for (const entry of TOOL_CATALOG) {

@@ -1,0 +1,92 @@
+# Aastaaruande ettevalmistamine e-arveldaja MCP-ga
+
+Versioon 0.75.0. Esimene küsimus on, kas e-arveldaja on andmed juba edastanud. Ava **Aruandlus → Majandusaasta aruannete esitamine**. Kontrolli ettevõtet, perioodi, aruande tüüpi ja edastamise aega.
+
+- Kui olemasoleva perioodi real on **OK**, jätka olemasoleva aruandega aruandluskeskkonnas. Enne uut edastust selgita, mis eelmisega juhtus. Andmete ülekandmine ei kinnita registrile esitamist.
+- Kui rida puudub, kontrolli ka aruandluskeskkonnas pooleli või juba esitatud aruandeid. Mõni aruanne võib olla alustatud väljaspool e-arveldajat.
+- E-arveldaja enda aastaaruanne teeb lõpetamiskanded. Ära tee samu kandeid MCP-ga juurde.
+
+Vaata [RIKi Andmesilla juhendit](https://abiinfo.rik.ee/e-arveldaja/aruandlus/majandusaasta-aruannete-esitamine) ja [registrile esitamise samme](https://abiinfo.rik.ee/majandusaasta-aruannete-esitamine/10-aruande-esitamine-registrile).
+
+## 1. Alusta kogu aasta kontrollist
+
+Kopeeri vestlusse ja asenda kuupäevad oma ettevõtte omadega.
+
+> Aita valmistada ette majandusaasta aruanne perioodi 01.07.2025–30.06.2026 kohta. Kontrolli enne ettevõtte nime. Tee jätkatav täielik aastakontroll. Too esmalt välja tõendatud vead ja summad, siis otsust vajavad küsimused ning lõpuks asjad, mille kohta andmeid ei jätkunud. Ära tee kandeid ega saada midagi.
+
+Selleks sobib `run_accounting_report` kõigis tavaprofiilides.
+
+```json
+{"report":"year_check","year":2026,"date_from":"2025-07-01","date_to":"2026-06-30","coverage":"complete","annual_review":{},"fresh":true}
+```
+
+Aasta on perioodi lõppemise aasta. Lühikese esimese perioodi korral anna mõlemad kinnitatud kuupäevad. Avatud aasta tulemus on esialgne.
+
+| Vastuse väli | Mida teha |
+|---|---|
+| `coverage.status = pending` | Korda sama päringut, lisa `coverage.coverage_handle` väärtus sisendisse `coverage_handle`. Jätkamiseks jäta `offset` ära. |
+| `incomplete` | Vaata, millise allika andmed puuduvad. Kontrolli põhjuseid enne uuesti proovimist. |
+| `restart_required` | Alusta uue päringuga ilma jätkamistunnuseta. Nii tee ka iga paranduse järel. |
+| `complete` | Päringud on lõpetatud. Kontrolli endiselt leide, mustandeid, puudusi ja järelkontrolli ajavahemikku. |
+| `next_offset` | Järgmised leiud saad sama tunnusega, andes selle väärtuse väljale `offset`. |
+| `annual_review.checkpoint` | Anna see pärast uut täiskontrolli väljale `annual_review.previous`. `changed_checks` näitab muutunud kontrollide numbreid. Vaata ka kõiki endiselt avatud küsimusi. |
+
+Server hoiab ühes protsessis kuni nelja jätkatavat lugemist. Tunnus kehtib kuni 30 minutit. Kui muutusid ainult arveread, võib loendi päis jääda samaks. Alusta pärast muudatusi alati uut kontrolli. Väliste tõendite võrdlemiseks anna andmed uuesti kaasa. Vastuseid ei salvestata raamatupidamise reegliteks.
+
+## 2. Kontrolli bilansipäeva jääke
+
+> Näita 30.06.2026 seisuga lahtisi ostu- ja müügiarveid partnerite kaupa. Erista hiljem tasutud summad, ettemaksed, tasaarvestused ja sidumata maksed. Võrdle pearaamatuga. Koosta kontrollitud partnerite saldokinnituste kavandid, aga ära saada neid.
+
+```json
+{"report":"aging","as_of_date":"2026-06-30","detail":"full","fresh":true}
+```
+
+Kui 1000-eurosest arvest maksti juunis 300 ja juulis 700 eurot, on juuni lõpu jääk 700 eurot. Juulikuise tähtaja korral pole see juuni lõpus veel üle tähtaja. `total_open: null` tähendab teadmata summat. Vaata välju `gaps`, `unlinked`, `subsequent` ja `prepayments`. Välisvaluutas ja tõendamata seostega arved võivad vajada käsitsi kontrolli.
+
+## 3. Lisa välised tõendid
+
+> Võrdle pearaamatuga väljavõtteid ning inventuuri- ja maksuarvestuse tabeleid, mille annan. Näita iga erinevuse juures tõendi rea numbrit, mõjutatud kontot ja kandeid. Küsi puuduvat infot. Ära asenda teadmata summat nulliga.
+
+Allpool on näitlik `annual_review` väärtus. Asenda `scope` esimese vastuse tunnusega ja kontod tegelike kontodega. Üks tõendirida peab hõlmama kogu valitud kontode jääki või käivet. Ära võrdle üht vara kogu ettevõtte põhivaraga.
+
+```json
+{
+  "scope":"0123456789abcdef01234567",
+  "evidence":[
+    {"reference":1,"as_of":"2026-06-30","accounts":[1020],"positive_side":"D","source":{"kind":"bank","amount":3150.40}},
+    {"reference":2,"as_of":"2026-06-30","accounts":[1700,1701],"positive_side":"D","source":{"kind":"fixed_assets","cards":[{"card_id":1,"opening":900,"additions":0,"disposals_net":0,"depreciation":300,"expected_depreciation":300,"impairment":0,"closing":600}]}},
+    {"reference":3,"as_of":"2026-06-30","accounts":[2300,2800],"positive_side":"C","source":{"kind":"loan_schedule","opening":5000,"advances":0,"repayments":1000,"other_changes":0,"closing":4000,"interest_due":20,"current_accounts":[2300],"principal":[{"due":"2027-06-30","amount":1000},{"due":"2028-06-30","amount":3000}]}}
+  ]
+}
+```
+
+- Kasuta KMD, TSD ja palgalehe puhul õiget perioodi ning deebet-, kreedit- või netokäivet. Eralda palga tekkimine, väljamakse ja maksu tasumine.
+- Võrdle MTA ettemaksukonto, puhkusekohustise ja laenu jääki eraldi. Laenugraafiku põhiosa jaotatakse 12 kuu piiril. Anna väljale `current_accounts` lühiajalise põhiosa kontod, mis sisalduvad ka väljal `accounts`. Kui kogu laen on pikaajaline, anna tühi loend. Puuduva jaotuse või erinevuse korral vajab tulemus ülevaatust. Intressi kontrollimiseks lisa eraldi saldovõrdlus.
+- Põhivarale lisa ka akumuleeritud kulumi kontod. Varudel kontrolli loetud ja arvestuslikku kogust, ühikuhinda ja allahindlust.
+- Investeeringutel kinnita ISIN, kogus, maakleri kogus ja arvestusmeetod. Soetusmaksumuse korral anna allahindluse hinnang, õiglase väärtuse korral turuväärtus eurodes. Maakleri raha kontrolli väärtpaberitest eraldi.
+- Väliste andmete päritolu ja täielikkuse kinnitab kasutaja. Tööriist võrdleb sisestatud arve pearaamatuga. See ei laadi deklaratsioone MTA-st ega saada neid.
+
+## 4. Võrdle aruandevorme
+
+Standard- ja täisprofiilis, kui aastaaruande tööriistad on lubatud, kasuta `generate_annual_report_data`.
+
+> Koosta 01.07.2025–30.06.2026 aruande tööleht. Võrdle eelmise kinnitatud aruande ja RIKis koostatud aruande arvudega. Näita eraldi ümardust, algsaldo erinevusi, puuduvaid võrdlusarve, EMTAK-i jaotamata tulu ja juhatuse hinnangut vajavaid lisasid.
+
+```json
+{"year":2026,"period_start":"2025-07-01","period_end":"2026-06-30","fresh":true,"worksheet":{"emtak":{"coverage":"complete"}}}
+```
+
+Esimese vastuse `worksheet.rows` annab kasutatavad rea tunnused. Lisa kinnitatud arvud järgmisse päringusse. Näide ühe rea võrdluseks, ülejäänud read jäävad kontrollimata.
+
+```json
+{
+  "previous":{"company":"Näidis OÜ","from":"2024-07-01","to":"2025-06-30","source":"Kinnitatud aruanne, lk 3","unit":"EUR","confirmed":true,"approved":true,"rows":[{"id":"revenue","amount":49000}]},
+  "rik":{"company":"Näidis OÜ","from":"2025-07-01","to":"2026-06-30","source":"RIKi kasumiaruanne","unit":"EUR","confirmed":true,"taxonomy":"worksheet-v1","rows":[{"id":"revenue","amount":52000,"comparative":49000}]}
+}
+```
+
+Kasuta ettevõtte täpset nime. Töölehel on kulu negatiivne. Eelmise aasta korrigeerimisel lisa põhjus ja tõend. Vormide andmed tuleb anda tabeliridadena. PDF-ist või XBRL-ist automaatset importi pole. Toote praegune EMTAK-kood on vihje, mitte tõend ajaloolise arverea koodi kohta.
+
+## 5. Kontrolli enne esitamist
+
+Kinnita aruandekategooria ja vajalikud lisad. Vaata üle olulised hilisemad sündmused, tegevuse jätkuvus, seotud osapooled, jaotusotsus ja vajaduse korral audiitori kaasamine. Pärast viimast parandust võrdle aruannet uuesti. Tegevusaruande arvuline tekst ja kasumi jaotamise kavand vajavad juhatuse ülevaatust. Kontrolli allkirju ja esitamise lõppolekut aruandlusportaalis.

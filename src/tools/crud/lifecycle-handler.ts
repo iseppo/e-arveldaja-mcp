@@ -2,7 +2,7 @@ import { z } from "zod";
 import { classifyMutationFailure } from "../../mutation-outcome.js";
 import { toolError } from "../../tool-error.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { logAudit, type AuditEntityType } from "../../audit-log.js";
+import { logAudit, type AuditAction, type AuditEntityType } from "../../audit-log.js";
 import { toolResponse } from "../../tool-response.js";
 
 export function uncertainLifecycle(tool: string, entity: AuditEntityType, id: number, error: unknown) {
@@ -17,8 +17,12 @@ export const equityReviewParam = z.boolean().optional().describe(
   "Only after accountant review and owner approval of this reserve movement or reversal. Requires the single-use equity_exception_handle from the refusal.",
 );
 
-/** Past-tense verb of a single-record lifecycle action; its upper/lower case forms are the audit action and the response action. */
+/** Past-tense verb of a single-record lifecycle action; its lower case form is the response action. */
 export type LifecycleVerb = "Deleted" | "Confirmed" | "Invalidated" | "Deactivated" | "Reactivated";
+
+const AUDIT_ACTION_BY_VERB: Record<LifecycleVerb, AuditAction> = {
+  Deleted: "DELETED", Confirmed: "CONFIRMED", Invalidated: "INVALIDATED", Deactivated: "DEACTIVATED", Reactivated: "REACTIVATED",
+};
 
 /**
  * Handler for the plain single-record lifecycle tools (delete / confirm /
@@ -44,7 +48,7 @@ export function lifecycleHandler(
       return uncertainLifecycle(tool, entityType, id, error);
     }
     logAudit({
-      tool, action: verb.toUpperCase(), entity_type: entityType, entity_id: id,
+      tool, action: AUDIT_ACTION_BY_VERB[verb], entity_type: entityType, entity_id: id,
       summary: `${verb} ${label} ${id}`,
       details: exceptions.length ? { equity_exception: { categories: exceptions, acknowledged: true } } : {},
     });

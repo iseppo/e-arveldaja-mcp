@@ -112,8 +112,8 @@ function parsed(lines: string[], textItems: unknown[] = [{ text: lines[0], x: 5,
 function registryResponse(ok: boolean) {
   const text = JSON.stringify(ARIREGISTER_AUTOCOMPLETE_TELIA);
   return ok
-    ? { ok: true, headers: { get: () => String(text.length) }, text: () => Promise.resolve(text) }
-    : { ok: false, headers: { get: () => "0" }, text: () => Promise.resolve("") };
+    ? new Response(text)
+    : new Response("", { status: 503 });
 }
 
 /**
@@ -785,7 +785,7 @@ describe("receipt_batch when the own-company identity read fails (identity revie
     vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
       if (url.startsWith(EMTA_KMKR_ORIGIN)) return setupFetch(url, init);
       const body = JSON.stringify(url.includes(EXISTING_CODE) ? EXISTING_REGISTRY : ARIREGISTER_AUTOCOMPLETE_TELIA);
-      return Promise.resolve({ ok: true, headers: { get: () => String(body.length) }, text: () => Promise.resolve(body) });
+      return Promise.resolve(new Response(body));
     });
     vi.mocked(readdir).mockResolvedValue([
       { name: "existing.pdf", isFile: () => true },

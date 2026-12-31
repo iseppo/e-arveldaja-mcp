@@ -10,7 +10,8 @@ import {
   buildMonthEndDueList,
   monthEndSummary,
 } from "../tools/financial-statements.js";
-import { agingComputationWarnings, historicalAgingWarnings, computeAgingBuckets, type AgingInvoiceInput } from "../tools/aging-analysis.js";
+import { agingComputationWarnings, historicalAgingWarnings, agingWithCutoff, type AgingInvoiceInput } from "../tools/aging-analysis.js";
+import { loadCutoffBooks, reconstructInvoices, type Cutoff } from "./invoice-cutoff.js";
 import { computeMissingDocuments } from "../tools/document-audit.js";
 import { computeReceiptClientAlignment } from "./receipt-client-alignment.js";
 import { todayInTallinn } from "../local-date.js";
@@ -28,10 +29,12 @@ import type {
 // The bucketing math lives in ONE place (computeAgingBuckets) so the typed op
 // can never drift from the compute_*_aging granular handlers; here we only add
 // the op's own warnings and AgingSide shape.
-function computeAgingSide(invoices: readonly AgingInvoiceInput[], today: string, party: "client" | "supplier", dateWarnings: readonly string[] = []): AgingSide {
-  const c = computeAgingBuckets(invoices, today);
-  const warnings = agingComputationWarnings(c, `Investigate and link to a ${party} for accurate reports.`);
+function computeAgingSide(invoices: readonly AgingInvoiceInput[], today: string, party: "client" | "supplier",
+  dateWarnings: readonly string[], cutoff?: Cutoff): AgingSide {
+  const c = agingWithCutoff(invoices, today, cutoff);
+  const warnings = agingComputationWarnings(c, `Investigate and link to a ${party} for accurate reports.`, cutoff);
   return {
+    cutoff,
     total_unpaid_face_value: c.total_unpaid_face_value,
     total_invoices: c.total_invoices,
     partially_paid_count: c.partially_paid_count,
@@ -67,6 +70,7 @@ class ReportingOperationsImpl implements ReportingOperations {
           return fail("year_required", "year_check requires the year in which the financial year ends.");
         }
         return ok(await loadYearCheck(this.api, { year, period, approved,
+          annualReview: input.annualReview, coverage: input.coverage, coverageHandle: input.coverageHandle, readPage: input.readPage,
           assetThreshold: input.assetThreshold, vatHistory: input.vatHistory }, this.enableSales));
       }
       case "trial_balance": return this.trialBalance(input);
@@ -107,9 +111,12 @@ class ReportingOperationsImpl implements ReportingOperations {
       this.enableSales ? this.api.saleInvoices.listAll() : Promise.resolve([] as SaleInvoice[]),
       this.api.purchaseInvoices.listAll(),
     ]);
-    const dateWarnings = historicalAgingWarnings(input.asOfDate, actualToday);
-    const payables = computeAgingSide(allPurchases as AgingInvoiceInput[], today, "supplier", dateWarnings);
-    const receivables = this.enableSales ? computeAgingSide(allSales as AgingInvoiceInput[], today, "client", dateWarnings) : undefined;
+    const dateWarnings: string[] = [];
+    const books = await loadCutoffBooks(this.api, this.enableSales ? allSales : null, allPurchases, undefined, dateWarnings);
+    if (!books || today > actualToday) dateWarnings.push(...historicalAgingWarnings(input.asOfDate, actualToday));
+    const payables = computeAgingSide(allPurchases, today, "supplier", dateWarnings, reconstructInvoices(books, allPurchases, false, today));
+    const receivables = this.enableSales ? computeAgingSide(allSales, today, "client", dateWarnings,
+      reconstructInvoices(books, allSales, true, today)) : undefined;
     return ok({
       report: "aging",
       as_of_date: today,

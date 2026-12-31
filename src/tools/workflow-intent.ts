@@ -81,6 +81,14 @@ export function workflowIntent(goal: string): Route | undefined {
   }
   const statement = / (?:bank statements?|(?:panga|konto)?väljavõt\p{L}*|camt|xml) /u.test(words) ||
     (bank && words.includes(" statement "));
+  const reconcile = / (?:reconcile|match|sobita|ühilda|seosta) /.test(words);
+  const classify = / (?:classify|liigita|klassifitseeri) /.test(words);
+  const receipts = / (?:tšek\p{L}*|kviitung\p{L}*|ostuarved|ostuarveid|many invoices|receipts) /u.test(words);
+  const bankMatch = reconcile && / (?:bank|transactions?|payments?|pank|panga\p{L}*|tehing\p{L}*|makse\p{L}*|laekumi\p{L}*) /u.test(words);
+  if (!bank && !purchase && !statement && !bankMatch && !classify && !receipts &&
+      / (?:annual reports?|annual financial statements?|(?:majandus)?aasta ?aruan(?:ne\p{L}*|de\p{L}*)|andmesil[dt]\p{L}*) /u.test(words)) {
+    return { id: "annual-report-review" };
+  }
   if (prohibitBooking || (bank && reviewOnly)) return { gap: "review" };
   if (bank && (statement || connection || / (?:import|impordi\p{L}*|loe sisse) /u.test(words))) {
     if (noConnection && !file) return { gap: "source" };
@@ -88,13 +96,13 @@ export function workflowIntent(goal: string): Route | undefined {
     return { id: "import-camt" };
   }
   if (reviewOnly && (statement || purchase || invoice)) return { gap: "review" };
-  if (/ (?:reconcile|match|sobita|ühilda|seosta) /.test(words)) return { id: "reconcile-bank" };
-  if (/ (?:classify|liigita|klassifitseeri) /.test(words)) return { id: "classify-unmatched" };
+  if (reconcile) return { id: "reconcile-bank" };
+  if (classify) return { id: "classify-unmatched" };
   if (statement) return { id: "import-camt" };
   if (/ (?:csv|dividend\p{L}*) /u.test(words) && !/ (?:broker|investment|portfolio|trades|transaction history) /.test(words)) {
     return { gap: "source" };
   }
-  if (/ (?:tšek\p{L}*|kviitung\p{L}*|ostuarved|ostuarveid|many invoices|receipts) /u.test(words)) return { id: "receipt-batch" };
+  if (receipts) return { id: "receipt-batch" };
   if (purchase) return { id: "book-invoice" };
   if (invoice && !/ (?:book|kirjenda|pdf|attach|sisesta) /.test(words)) return { gap: "invoice_direction" };
   if (/ (?:kuulõpp\p{L}*|kuu lõpp|kuu sulgemine) /u.test(words) ||

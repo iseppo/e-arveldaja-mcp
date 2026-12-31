@@ -32,6 +32,10 @@ export interface RunAccountingReportInput {
   readonly approved?: ApprovedFigures;
   readonly vatHistory?: VatPeriod[];
   readonly assetThreshold?: number;
+  readonly annualReview?: import("./annual-review.js").AnnualReviewInput;
+  readonly coverage?: "sample" | "complete";
+  readonly coverageHandle?: string;
+  readonly readPage?: boolean;
   readonly period?: { from?: string; to?: string };
   /** aging only — the as-of cutoff date (YYYY-MM-DD, default today). */
   readonly asOfDate?: string;
@@ -105,6 +109,7 @@ export interface AgingNamedTotal {
   readonly oldest_days: number;
 }
 export interface AgingSide {
+  readonly cutoff?: import("./invoice-cutoff.js").Cutoff;
   readonly total_unpaid_face_value: number;
   readonly total_invoices: number;
   readonly partially_paid_count: number;
@@ -164,7 +169,7 @@ export interface MonthEndResult extends MonthEndChecklistExtras {
   /** Open month only: not yet due today, but due before month-end. */
   readonly due_before_month_end_receivables?: MonthEndDueList;
   readonly due_before_month_end_payables?: MonthEndDueList;
-  readonly summary: { issues_found: number; ready_to_close: boolean };
+  readonly summary: { issues_found: number; ready_to_close: boolean; balance_verification?: "not_performed" };
   readonly warnings: readonly string[];
 }
 

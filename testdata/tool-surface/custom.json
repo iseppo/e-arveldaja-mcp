@@ -1,13 +1,13 @@
 {
   "profile": "custom",
   "measurement": {
-    "toolCount": 86,
-    "toolsListBytes": 118789,
-    "descriptionsBytes": 17327,
-    "inputSchemasBytes": 80814,
+    "toolCount": 87,
+    "toolsListBytes": 120055,
+    "descriptionsBytes": 17567,
+    "inputSchemasBytes": 81597,
     "largestTool": {
       "name": "import_wise_transactions",
-      "bytes": 9657
+      "bytes": 9675
     },
     "serverInstructionsBytes": 1191,
     "promptMetadataBytes": 8972,
@@ -54,6 +54,57 @@
       },
       "name": "get_server_status",
       "title": "Get Server Status"
+    },
+    {
+      "annotations": {
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true,
+        "readOnlyHint": false
+      },
+      "description": "Only on user request. Prepare a private bug report, idea or message for the MCP maintainer. Never include accounting data, personal details, logs or credentials. Show exact text and recipient, then wait for separate approval before sending.",
+      "execution": {
+        "taskSupport": "forbidden"
+      },
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "bug",
+              "idea",
+              "message"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "maxLength": 2000,
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "prepare",
+              "send"
+            ],
+            "type": "string"
+          },
+          "plan_handle": {
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "type": "object"
+      },
+      "name": "send_feedback",
+      "title": "Send feedback to MCP maintainer"
     },
     {
       "annotations": {
@@ -155,6 +206,7 @@
               "CREATED",
               "UPDATED",
               "DELETED",
+              "DOCUMENT_DELETED",
               "DEACTIVATED",
               "REACTIVATED",
               "CONFIRMED",
@@ -166,6 +218,11 @@
               "RECOVERY_RELEASED",
               "SENT",
               "DELETE_FAILED",
+              "PREPARE_FAILED",
+              "CONFIRM_FAILED",
+              "LEDGER_CHECK_FAILED",
+              "RELEASED",
+              "ACKNOWLEDGED",
               "CONNECTION_SWITCH_INTERRUPTED",
               "STOPPED",
               "MUTATION_INDETERMINATE",
@@ -198,7 +255,9 @@
               "bank_account",
               "invoice_info",
               "tool_execution",
-              "company_data"
+              "company_data",
+              "camt_journal_review",
+              "company_vat_status"
             ],
             "type": "string"
           },
@@ -979,8 +1038,8 @@
     },
     {
       "annotations": {
-        "destructiveHint": false,
-        "idempotentHint": true,
+        "destructiveHint": true,
+        "idempotentHint": false,
         "openWorldHint": false,
         "readOnlyHint": false
       },
@@ -1351,8 +1410,8 @@
     },
     {
       "annotations": {
-        "destructiveHint": false,
-        "idempotentHint": true,
+        "destructiveHint": true,
+        "idempotentHint": false,
         "openWorldHint": false,
         "readOnlyHint": false
       },
@@ -1909,8 +1968,8 @@
     },
     {
       "annotations": {
-        "destructiveHint": false,
-        "idempotentHint": true,
+        "destructiveHint": true,
+        "idempotentHint": false,
         "openWorldHint": false,
         "readOnlyHint": false
       },
@@ -2332,7 +2391,7 @@
         "additionalProperties": false,
         "properties": {
           "file_path": {
-            "description": "Absolute path to the invoice document (PDF/JPG/PNG).",
+            "description": "Absolute path or base64 invoice document (PDF/JPG/PNG). Inline max ~7 MB.",
             "type": "string"
           }
         },
@@ -2595,7 +2654,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path to the source invoice document (PDF/JPG/PNG); uploaded during creation.",
+            "description": "Absolute path or base64 source invoice document (PDF/JPG/PNG) uploaded during creation. Inline max ~7 MB.",
             "type": "string"
           },
           "gross_price": {
@@ -2717,7 +2776,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path to the source document (PDF/JPG/PNG), or inline content as base64:<data> or base64:<ext>:<data>.",
+            "description": "Absolute path to the source document (PDF/JPG/PNG), or inline content as base64:<data> or base64:<ext>:<data>. Inline max ~7 MB.",
             "type": "string"
           },
           "id": {
@@ -3586,7 +3645,7 @@
             "type": "number"
           },
           "file_path": {
-            "description": "Absolute path/base64 Wise CSV input. For CSV provide exactly one of file_path or file_ref.",
+            "description": "Absolute path/base64 Wise CSV input. Inline max ~7 MB. For CSV provide exactly one of file_path or file_ref.",
             "type": "string"
           },
           "file_ref": {
@@ -3921,7 +3980,7 @@
             "type": "string"
           },
           "file_path": {
-            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Provide exactly one of file_path or file_ref. Never echo inline statements.",
+            "description": "Absolute path or base64 (CAMT XML or LHV MCP .json / json:<raw JSON> / base64:json:<data>). Inline max ~7 MB. Provide exactly one of file_path or file_ref. Never echo inline statements.",
             "type": "string"
           },
           "file_ref": {

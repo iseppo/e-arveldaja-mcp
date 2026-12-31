@@ -3,7 +3,9 @@ import { currentToolProfile, isToolVisibleForProfile } from "../tool-profile.js"
 import { z } from "zod";
 import { registerTool } from "../mcp-compat.js";
 import { capUntrustedText, toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
-import { projectYearCheck } from "../reporting/year-check/grouping.js";
+import { projectYearCheck, yearEvidence } from "../reporting/year-check/grouping.js";
+import { annualReviewSchema, type AnnualReviewInput } from "../reporting/annual-review.js";
+import { renderCutoff } from "../reporting/invoice-cutoff.js";
 import { COMPANY_VAT_STATUSES } from "../company-vat-status.js";
 import type { VatPeriod, YearCheckParty } from "../reporting/year-check/types.js";
 import { RESPONSE_BUDGETS } from "../response-budget.js";
@@ -30,7 +32,7 @@ import type {
 // granular reporters wrap (month-end journal title / tx description / invoice
 // client_name; aging client/supplier names). Chart-of-accounts balances are
 // trusted reference data and stay raw. Compact is the default. The year check
-// pages both modes, without a stored cursor, plan handle or mutation.
+// pages both modes. Complete coverage can resume a bounded read-only session.
 
 const COMPACT_ITEM_CAP = 25;
 
@@ -49,6 +51,7 @@ function cap<T>(items: readonly T[], detail: "compact" | "full"): { items: reado
 function renderAgingSide(side: AgingSide, detail: "compact" | "full") {
   const parties = cap(side.top_parties, detail);
   return {
+    ...renderCutoff(side.cutoff, detail),
     total_unpaid_face_value: side.total_unpaid_face_value,
     total_invoices: side.total_invoices,
     partially_paid_count: side.partially_paid_count,
@@ -175,6 +178,7 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full",
     case "month_end":
       return {
         report: "month_end",
+        ...(value.open_balances ? { open_balances: value.open_balances } : {}),
         earlier_unconfirmed_in_year: value.earlier_unconfirmed_in_year,
         emta_cit_double_expense: value.emta_cit_double_expense,
         year_end_hint: value.year_end_hint,
@@ -227,6 +231,12 @@ const approvedReport = z.object({
 }).strict();
 
 interface ReportArgs {
+  annual_review?: AnnualReviewInput;
+  coverage?: "sample" | "complete";
+  coverage_handle?: string;
+  evidence_finding_id?: number;
+  evidence_offset?: number;
+  evidence_fingerprint?: string;
   report?: string;
   year?: number;
   offset?: number;
@@ -257,6 +267,12 @@ export function registerRunAccountingReportTool(
       report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment", "year_check"]).describe("Which report to run."),
       year: z.number().int().min(2000).max(2200).optional().describe("Required for year_check. Year the financial year ends in. Optional date_from/date_to override its boundaries."),
       offset: z.number().int().nonnegative().optional().describe("year_check findings: pass next_offset to continue."),
+      coverage: z.enum(["sample", "complete"]).optional().describe("year_check only. Default sample. Complete reads bounded batches. Reuse coverage_handle with unchanged inputs until no pending details remain."),
+      coverage_handle: z.string().uuid().optional().describe("year_check complete only. Repeat coverage.coverage_handle to resume. For finding pages also pass offset. Restart without handle after web edits."),
+      evidence_finding_id: z.number().int().positive().optional().describe("year_check only. Read one finding's complete reference list from the beginning. Pass evidence_fingerprint."),
+      evidence_offset: z.number().int().nonnegative().optional().describe("year_check evidence.next_offset, independent of finding offset."),
+      evidence_fingerprint: z.string().regex(/^[a-f0-9]{16}$/).optional().describe("ledger_fingerprint from the year_check finding page."),
+      annual_review: annualReviewSchema.optional(),
       approved_report: approvedReport.optional().describe("year_check only. Prior approved annual report figures in EUR supplied by the owner. Never infer from the ledger."),
       vat_history: z.array(z.object({ from: z.string(), to: z.string(), status: z.enum(COMPANY_VAT_STATUSES) }).strict())
         .min(1).max(64).optional().describe("year_check only. Owner-confirmed VAT periods, inclusive YYYY-MM-DD. Include January onward for calendar thresholds. Never infer past status from a current number."),
@@ -271,6 +287,18 @@ export function registerRunAccountingReportTool(
     { ...readOnly, title: "Run Accounting Report" },
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
+      const evidence = args.evidence_finding_id !== undefined;
+      if (args.report !== "year_check" && (args.annual_review || args.coverage || args.coverage_handle ||
+        evidence || args.evidence_offset != null || args.evidence_fingerprint)) {
+        return textResult({ error: "These options require year_check.", category: "invalid_report_options" }, true);
+      }
+      if ((args.coverage_handle && args.coverage !== "complete") ||
+        (args.coverage === "complete" && (evidence || (args.offset ?? 0) > 0) && !args.coverage_handle)) {
+        return textResult({ error: "Use the same complete coverage_handle for pages.", category: "invalid_coverage" }, true);
+      }
+      if (evidence !== !!args.evidence_fingerprint || (evidence ? args.offset != null : args.evidence_offset != null)) {
+        return textResult({ error: "Use evidence_finding_id with evidence_fingerprint and optional evidence_offset only.", category: "invalid_evidence" }, true);
+      }
       const approved = args.approved_report;
       const vatHistory = args.vat_history?.slice().sort((a,b) => a.from.localeCompare(b.from));
       if (vatHistory?.some((v,i) => !isStrictDate(v.from) || !isStrictDate(v.to) || v.from > v.to ||
@@ -302,13 +330,16 @@ export function registerRunAccountingReportTool(
       }
       // Active-connection scope, like clear_cache's default: a guided user
       // refreshing one company's report must not drop the other companies' caches.
-      const activeConnectionIndex = args.fresh ? options.getActiveConnectionIndex?.() : undefined;
-      const cacheClear = args.fresh
+      const refresh = args.fresh || args.coverage === "complete";
+      const activeConnectionIndex = refresh ? options.getActiveConnectionIndex?.() : undefined;
+      const cacheClear = refresh
         ? clearRuntimeCaches(activeConnectionIndex !== undefined ? { connectionIndex: activeConnectionIndex } : {})
         : undefined;
       const outcome = await operations.run({
         report: args.report as AccountingReportResult["report"],
         year: args.year,
+        annualReview: args.annual_review, coverage: args.coverage, coverageHandle: args.coverage_handle,
+        readPage: evidence || args.offset !== undefined,
         vatHistory, assetThreshold: args.asset_threshold_eur,
         ...(approved ? { approved: {
           reportYear: Number(approved.report_end.slice(0, 4)), reportEnd: approved.report_end,
@@ -320,6 +351,15 @@ export function registerRunAccountingReportTool(
         ...(args.month !== undefined ? { month: args.month } : {}),
       });
       if (!outcome.ok) return textResult({ error: outcome.error.message, category: outcome.error.code }, true);
+      if (outcome.value.report === "year_check" && args.evidence_finding_id != null) {
+        const result = outcome.value;
+        if (result.ledger_fingerprint !== args.evidence_fingerprint) {
+          return textResult({ error: "The report changed or expired. Restart year_check.", category: "evidence_drift" }, true);
+        }
+        const page = yearEvidence(result, args.evidence_finding_id, args.evidence_offset ?? 0);
+        if (!page) return textResult({ error: "Unknown finding or offset.", category: "invalid_evidence" }, true);
+        return textResult({ report: result.report, ledger_fingerprint: result.ledger_fingerprint, evidence: page });
+      }
       return textResult({ ...renderReport(outcome.value, detail, args.offset), ...cacheClearMetadata(cacheClear) });
     },
   );

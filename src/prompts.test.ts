@@ -117,6 +117,9 @@ describe("registerPrompts", () => {
     expect(text).toContain("31.12.2026");
     expect(text).not.toContain("broneerima");
     expect(text.includes("limited_vat")).toBe(!toolProfile.startsWith("guided"));
+    expect(text.includes("generate_annual_report_data")).toBe(!toolProfile.startsWith("guided"));
+    expect(text).toContain("Never infer final submission");
+    expect(text).toContain("coverage_handle");
   });
 
   it("processes limited VAT before reading the statements used in the month-end summary (F6)", async () => {

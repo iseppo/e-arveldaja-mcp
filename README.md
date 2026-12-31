@@ -4,7 +4,7 @@ For clients without a prompt menu, call `recommend_workflow` with a goal. To rea
 
 [![npm](https://img.shields.io/npm/v/e-arveldaja-mcp)](https://www.npmjs.com/package/e-arveldaja-mcp)
 
-MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 133 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
+MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools on the standard profile, 17 workflow prompts, 15 resources. Works with any MCP client — Claude Code, Codex CLI, Gemini CLI, Cursor, Windsurf, Cline, and others.
 
 **Read account data without downloading a file.** Connect each provider’s own official MCP server separately to the same AI assistant you use for e-arveldaja. Grant read access for the company account you want to use. You still review and approve changes to e-arveldaja separately.
 
@@ -171,7 +171,7 @@ The former `import_opening_balances` tool and local opening-register support hav
 
 ### Trimming the tool surface
 
-Choose one explicit surface with `EARVELDAJA_PROFILE`: `guided` is the opt-in 19-tool daily-bookkeeping surface; `guided-sales` adds the `manage_sale_invoice` sales façade (20 tools) — reads invoices and runs the full sale-invoice lifecycle (create/update/delete/confirm/invalidate/send/recurring, plus inline resolve-or-create customer) behind the two-call prepare/execute approval gate; `standard` is the absent-variable compatibility default (132 tools); and `full` exposes all 151 tools, including granular and configured-mode credential administration. Every non-guided surface also carries `get_server_status`, a compact read-only report of the running version, active profile, and any active point-of-use release notices.
+Choose one explicit surface with `EARVELDAJA_PROFILE`: `guided` is the opt-in 19-tool daily-bookkeeping surface; `guided-sales` adds the `manage_sale_invoice` sales façade (20 tools) — reads invoices and runs the full sale-invoice lifecycle (create/update/delete/confirm/invalidate/send/recurring, plus inline resolve-or-create customer) behind the two-call prepare/execute approval gate; `standard` is the absent-variable compatibility default (134 tools); and `full` exposes all 153 tools, including granular and configured-mode credential administration. Every non-guided surface also carries `get_server_status`, a compact read-only report of the running version, active profile, and any active point-of-use release notices.
 
 The setup choices map exactly: **Daily bookkeeping** → `guided`; **Daily bookkeeping plus sales invoices** → `guided-sales`; **Bookkeeping plus investments** → `standard` with Lightyear enabled; **Full advanced toolset** → `full`. Guided profiles are opt-in in this release, not the recommended/default daily surface. After changing profiles, restart and run fresh previews; an old proposal or plan handle is never approval under the new profile.
 
@@ -186,7 +186,7 @@ The tool list is sent into the model's context on every session, so it is a fixe
 - `EARVELDAJA_DISABLE_SALES=1` — drops the sales-invoicing side: the 11 sale-invoice tools, `create_recurring_sale_invoices`, and receivables aging (`compute_receivables_aging`). Payables aging and all purchase-invoice tools stay. Use it for purchase-side-only bookkeeping.
 - `EARVELDAJA_DISABLE_PRODUCTS=1` — drops the product-catalog tools (`list/get/create/update/deactivate/reactivate/delete_product`). Products are chiefly the sale-invoice line-item catalog (purchase items key on `cl_purchase_articles_id`, though they can also carry an optional `products_id`), so a `DISABLE_SALES` deployment usually sets this too. It only removes catalog management — creating either invoice type still works — so the flags stay independent.
 
-A lean purchase-side-only custom deployment with every disable flag set (incl. Lightyear) has 86 tools instead of the standard 133. Conversely, `EARVELDAJA_PROFILE=full` exposes the complete 152-tool catalog.
+A lean purchase-side-only custom deployment with every disable flag set (incl. Lightyear) has 87 tools instead of the standard 134. Conversely, `EARVELDAJA_PROFILE=full` exposes the complete 153-tool catalog.
 
 `EARVELDAJA_DOCUMENT_READING=1` (opt-in, off by default) lets your assistant read a single invoice itself: `process_accounting_document` gains `mode='read'` and `mode='verify'`, every value is checked against the printed text, and only the questions the server cannot settle are put to you before the draft is created. It adds no tool, so the tool counts above do not change.
 
@@ -410,13 +410,46 @@ The 15 checks cover cash and bank balances, duplicates, payees, cut-off, unpaid 
 
 Call `run_accounting_report` with `{"report":"year_check","year":2032}`. Check the period returned. Use `date_from` and `date_to` for known boundaries. Pass confirmed `vat_history`, `asset_threshold_eur` or prior `approved_report` figures only where needed. A separate `limited_vat` status preview and approval can save the current company VAT status and start date. That setting affects bookkeeping. Never overwrite it for an earlier year. `answered_count` counts its reuse (0 or 1). Explicit VAT history replaces it for this run.
 
-The loader requests up to 100 journal details and 100 purchase details. It targets VAT and classification evidence first. Without a threshold it samples the 20 largest eligible purchases for assets and looks for recognised device names. Review `purchase_details_missing` and the gaps even when a check has findings. Unconfirmed rows are listed separately under `pending`, the largest first, with a count and upper limit for the rest. The status `clean_except_pending` covers confirmed entries only. Both compact and full results use `next_offset` as the next `offset`. Start again if `ledger_fingerprint` changes.
+The default quick check targets VAT and classification evidence first. Without a threshold it samples the 20 largest eligible purchases for assets. Review `purchase_details_missing`, `pending` and gaps even when there are findings. `clean_except_pending` covers confirmed entries only. Both compact and full results use `next_offset` as the next `offset`. Restart if `ledger_fingerprint` changes.
+
+### Prepare an annual report and check the RIK transfer
+
+[Eestikeelne kasutusjuhend ja näidispäringud](docs/aastaaruanne.md)
+
+Start with `run_accounting_report`. Example for an owner-confirmed November year end:
+
+```json
+{"report":"year_check","year":2026,"date_from":"2025-12-01","date_to":"2026-11-30","coverage":"complete","annual_review":{},"fresh":true}
+```
+
+1. While `coverage.status` is `pending`, repeat with the returned `coverage.coverage_handle` as `coverage_handle`, omitting offset. Each call limits new detail reads per source. Review coverage counts for the period, earlier background and up to 45 days of follow-up. Stop on repeated failures. An expired or changed snapshot requires a new run. Sessions are held in memory for up to 30 minutes, four at a time. Start without a handle after **any** edits, including detail-only changes that the lists cannot reveal. A complete read can still have missing evidence or disabled sales.
+2. Keep the handle to page results. To see references beyond a finding's first ten, send its `evidence_finding_id` and `evidence_fingerprint` equal to `ledger_fingerprint`. Omit offset and page with `evidence_offset`. Use `annual_review.previous` with a prior `checkpoint` to identify checks whose reported results changed. A checkpoint does not approve any correction.
+3. Use `report: "aging"`, `as_of_date` equal to the period end and `detail: "full"` for partner movements and unsent `cutoff.confirmation_drafts`. Compare `cutoff.total_open` with the ledger. Null means unresolved. Check FX, advances, manual postings, later settlements and missing links separately.
+4. Compare external schedules as described below. Then on standard/full with annual tools enabled run `generate_annual_report_data` using the same year, `period_start`, `period_end`, `fresh: true` and `worksheet: {}`. Confirm the category, account mappings and evidence for the notes. Category and audit screens cover ordinary standalone Estonian OÜs, EFS schema 1 and supported 2025–26 dates. Review exceptions and legislation separately.
+5. In **Aruandlus → Majandusaasta aruannete esitamine**, check any existing transfer before starting a report. [Andmesild](https://abiinfo.rik.ee/e-arveldaja/aruandlus/majandusaasta-aruannete-esitamine) sends data to the reporting portal. An OK transfer is not proof of registry submission. Check forms, approval, signatures and [final submission](https://abiinfo.rik.ee/majandusaasta-aruannete-esitamine/10-aruande-esitamine-registrile) there. The MCP does not sign, resend or file.
+
+**External comparisons.** Copy the returned scope into `annual_review.scope` for the same company and period. The following example is the value of `annual_review`. Replace the illustrative scope and account IDs with actual values. A transfer is optional and user-observed. Use the actual transfer type, `ANNUAL-ACCOUNTS-MICRO` or `ANNUAL-ACCOUNTS-STANDARD`.
+
+```json
+{
+  "scope":"0123456789abcdef01234567",
+  "andmesild":{"from":"2025-12-01","to":"2026-11-30","type":"ANNUAL-ACCOUNTS-MICRO","transferred_on":"2026-12-10","status":"OK"},
+  "evidence":[
+    {"reference":1,"as_of":"2026-11-30","accounts":[1020],"positive_side":"D","source":{"kind":"bank","amount":450.15}},
+    {"reference":2,"as_of":"2026-11-30","accounts":[5000],"positive_side":"D","source":{"kind":"payroll","from":"2026-11-01","to":"2026-11-30","basis":"debit","amount":1000}}
+  ]
+}
+```
+
+Use unique schedule references and EUR amounts. Each row compares a complete account set or one account dimension. Supply KMD, TSD or payroll amounts on matching posting bases (debit, credit, net) and dates. Distinguish the accrual month and payment month. Closing amounts can cover MTA, leave, loans, bank, platforms and other balances. FX needs units and a dated EUR-per-unit rate. For fixed assets include the cost and accumulated depreciation accounts together. Compare card roll-forwards, counted stock and ISIN positions using an owner-confirmed valuation method. Inputs are structured figures, not direct access to MTA or broker records. Use `annual_review.offset` to page comparisons. A match only covers the supplied scope.
+
+**Worksheet.** Use returned row IDs and signed EUR amounts (expenses negative). Supply the approved preceding report via `worksheet.previous` and current whole-euro form rows via `worksheet.rik`. Both require the exact invoice company name, dates, source, unit EUR and confirmation. Prior corrections need reasons and evidence. Use `taxonomy: "worksheet-v1"` in the RIK input for already normalised row IDs or supply versioned `worksheet.taxonomy` mappings. Compare gaps, ledger issues, unrounded differences and rounding separately. The worksheet accepts structured rows, not raw PDFs or XBRL. Use `worksheet.emtak: {"coverage":"complete"}` for all sales details, or a bounded sample. Current product codes are hints. Historical Andmesild line classifiers are not returned by the REST API. Activity and profit allocation drafts require management review.
 
 ### Year-end close
 
 > "Prepare the 2025 year-end close"
 
-The assistant proposes RIK's two closing entries (31 Dec result to 2970, 1 Jan transfer to retained earnings 2960, optionally part to reserve capital), shows what already exists, and books only what is missing after your approval. The fiscal year is the calendar year.
+The preview identifies the financial period and existing closing entries. Confirm non-calendar boundaries. e-arveldaja's own annual report handles closing entries. For an outside report only, a separate owner-approved fallback can create missing drafts after period end, never alongside a native close. Registration is separate.
 
 ### Estonian tax: dividends and owner expenses
 
@@ -529,7 +562,7 @@ Once both checks pass, publish the GitHub release notes for the existing tag usi
 - **Debug log file.** Set `EARVELDAJA_LOG_FILE=/path/to/mcp.err.log` to tee everything the server writes to stderr (warnings, fatal errors, and — once the MCP transport is up — the structured logger output) into the given file in append mode. Off by default. Cross-platform (Linux, macOS, Windows). Useful when the MCP host swallows stderr; example: `EARVELDAJA_LOG_FILE=/tmp/mcp.err.log`.
 - **Rate-limit diagnostics.** Set `EARVELDAJA_RATE_LIMIT_DIAGNOSTICS=true` to find out how many requests the e-arveldaja API accepts before it answers "too many requests" (HTTP 429). Each such answer adds one line to `rate-limit-log.jsonl` in the global config directory (`~/.config/e-arveldaja-mcp` on Linux, or `EARVELDAJA_CONFIG_DIR`): the time, the kind of request, how many requests this server sent shortly before, and the response headers about the limit. It holds no keys, company names, amounts or document contents, and it is never sent anywhere; it stops growing at about 5 MB. While it is on, the server also sends requests more slowly for a few minutes after such an answer. Off by default.
 - **OCR text is sandboxed.** Raw OCR output from PDFs and images (`raw_text`, receipt-line `description`) is wrapped in per-call nonce delimiters (`<<UNTRUSTED_OCR_START:{nonce}>>` / `<<UNTRUSTED_OCR_END:{nonce}>>`) before being returned to the LLM, so a scanned receipt cannot smuggle tool-call instructions into your agent's context.
-- **Cross-system file input.** When the MCP server runs on a different host from your client (e.g. Claude desktop, Cowork, Cursor, or a remote container), file-reading tools also accept a `file_path` of the form `base64:<b64data>` (for PDF / PNG / JPEG / CAMT XML) or `base64:<ext>:<b64data>` (e.g. `base64:csv:QSxCLEMK...`) so files on the client side no longer need to exist on the server's filesystem.
+- **Cross-system file input.** When the MCP server runs on a different host from your client (e.g. Claude desktop, Cowork, Cursor, or a remote container), file-reading tools also accept a `file_path` of the form `base64:<b64data>` (for PDF / PNG / JPEG / CAMT XML) or `base64:<ext>:<b64data>` (e.g. `base64:csv:QSxCLEMK...`) so files on the client side no longer need to exist on the server's filesystem. Keep inline content under about 7 MB: a larger message exceeds the 10 MiB stdio limit and stops the server. Give larger files as an absolute path on the server.
 
 ## Non-goals (handled natively by e-arveldaja)
 
@@ -547,9 +580,19 @@ Document parsing (PDF, JPG, PNG) uses LiteParse OCR locally by default. If you s
 
 ## Feedback and Bug Reports
 
-Feature requests, bug reports, and invoices that don't parse correctly are welcome on the [GitHub Issues page](https://github.com/iseppo/e-arveldaja-mcp/issues).
+After three technical failures on the same connection in ten minutes, the server asks the assistant to offer feedback once per server session. It adds a separate note to the error response. Clients that only display the first content block may omit the note. Validation, approval prompts and cancellations do not count. The suggestion sends nothing. Even if you agree to draft a report, you can still edit or decline it before sending.
 
-If you'd rather not upload your invoice publicly, email it directly to indrek.seppo@gmail.com.
+Ask your assistant to send feedback directly to the maintainer. For example, “Koosta arendajale veateade. Pärast teise lehe valimist näen uuesti esimest lehte. Näita mulle teksti enne saatmist.”
+
+`send_feedback` is available on standard, full and legacy custom profiles, even without accounting credentials. The guided profiles can use the [web form](https://tagasiside.seppo.ai/). Public, anonymized reports can also go to [GitHub Issues](https://github.com/iseppo/e-arveldaja-mcp/issues).
+
+1. Prepare locally with `{"mode":"prepare","kind":"bug","message":"Selecting page two shows page one again."}`. Choose `bug`, `idea` or `message`. Keep it under 2,000 characters. Omit customer details, company data, documents, logs and keys. Automated checks catch only some sensitive text.
+2. Show the exact text, kind and destination to the user. After separate explicit approval, use `{"mode":"send","plan_handle":"<latest handle>","confirmed":true}`. Each preview supersedes the last and expires in 10 minutes. A plan handle alone is never permission.
+3. Only the approved text, kind and random receipt ID go to `https://tagasiside.seppo.ai/mcp`. Cloudflare processes network metadata for rate limiting. The private inbox stores the submission time and channel and purges messages older than 30 days daily. No automatic replies. Report success only with the matching receipt. If delivery is unknown, avoid duplicate submissions.
+
+## What should always require approval?
+
+Hosts should never auto-approve external sends, writes, imports, invoice or ledger state changes, file replacements, credential changes or log removal. Show the owner exact effects first. Invalidation removes an entry from registered books and is marked destructive even when it can later be registered again. Clearing a session log retains a deletion marker and does not silently archive private entries. Copy the log first if it must be retained. Inspect each imported rule’s text, account and conditions before applying it. Incomplete previews hold those files.
 
 ## License
 

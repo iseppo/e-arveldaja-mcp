@@ -70,6 +70,25 @@ function run(sales: SaleInvoice[], extra: Partial<YearLedger> = {}) {
 }
 
 describe("year check – invoices and control accounts", () => {
+  it("uses a dated settlement without hiding an independent control account mismatch", () => {
+    const inv = sale(951, { payment_status: "PAID", settlements: [819] });
+    const offset = entry(9641, cash, ar, 63.18, { operation_type: "SETTLEMENT", operations_id: 819 });
+    const journals = [issued(inv), offset];
+    expect(run([inv], { journals })).toEqual({ findings: [] });
+    const stray = entry(9642, ar, cash, 100);
+    for (const settlements of [undefined, [819]]) {
+      expect(run([{ ...inv, settlements }], { journals: [...journals, stray] }).findings).toMatchObject([
+        { code: "invoice_balance_mismatch", amounts: { ledger: 100, invoices: 0, difference: 100 } },
+      ]);
+    }
+    const other = sale(952, { settlements: [819] });
+    expect(run([inv, other], { journals: [...journals, issued(other)] }).gaps?.length).toBeGreaterThan(0);
+  });
+  it("applies a subsequent offset only to the current position", () => {
+    const inv = purchase(954, { payment_status: "PAID", settlements: [819] });
+    const offset = entry(9643, ap, cash, 71.19, { operation_type: "SETTLEMENT", operations_id: 819, effective_date: later });
+    expect(run([], { purchases: [inv], journals: [issued(inv), offset] })).toEqual({ findings: [] });
+  });
   describe("list rows without invoice backlinks or transaction items", () => {
     function listed(sales: SaleInvoice[], tx: Transaction[], extra: Journal[] = []) {
       return run(sales, { transactions: tx, journals: [...sales.map(issued), ...tx.map(received), ...extra] });

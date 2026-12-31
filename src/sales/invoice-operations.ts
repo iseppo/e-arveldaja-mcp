@@ -17,7 +17,7 @@ import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { validateSaleInvoiceItemDimensions } from "../account-validation.js";
 import { totalWithAbsoluteDiscount, parseSaleInvoiceItems, prepareSaleInvoiceItemsForHeaderUpdate, saleInvoiceItemTitleErrors, tagNotes, validateUpdateFields } from "../tools/crud/shared.js";
 import { bankRefChange, isSaleInvoiceNotConfirmedError, readBackSaleInvoice, saleInvoiceVatCheck } from "../tools/crud/sale-invoices.js";
-import { logAudit } from "../audit-log.js";
+import { logAudit, type AuditAction } from "../audit-log.js";
 import { classifyMutationFailure, WriteRefusedBeforeSendError } from "../mutation-outcome.js";
 import { completeDeliveryRequest, deliveryChannelRequired } from "../api/sale-invoices.api.js";
 import {
@@ -45,6 +45,7 @@ import {
 } from "./invoice-types.js";
 
 const MUTATION_ACTIONS = new Set<SaleInvoiceMutationAction>(["create", "update", "delete", "confirm", "invalidate", "send", "recurring"]);
+const SIMPLE_AUDIT_ACTIONS = { delete: "DELETED", confirm: "CONFIRMED", invalidate: "INVALIDATED" } as const satisfies Record<string, AuditAction>;
 
 /** Bind all invoice contents without storing line items in the bounded plan. */
 function invoiceSnapshotDigest(invoice: SaleInvoice): string {
@@ -1110,14 +1111,14 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   }
 
   private async executeSimple(
-    action: "delete" | "confirm" | "invalidate",
+    action: keyof typeof SIMPLE_AUDIT_ACTIONS,
     id: number,
     call: () => Promise<unknown>,
   ): Promise<OperationOutcome<SaleInvoiceOperationResult>> {
     let result;
     try { result = await call(); } catch (error) { return this.uncertain(action, id, error); }
     logAudit({
-      tool: "manage_sale_invoice", action: action.toUpperCase(), entity_type: "sale_invoice", entity_id: id,
+      tool: "manage_sale_invoice", action: SIMPLE_AUDIT_ACTIONS[action], entity_type: "sale_invoice", entity_id: id,
       summary: `${action} sale invoice ${id}`, details: {},
     });
     return ok({ mode: "execute", action, id, result });
