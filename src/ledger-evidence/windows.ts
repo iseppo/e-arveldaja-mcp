@@ -57,7 +57,7 @@ export const EVIDENCE_POLICIES = {
     question: "When reconcile looks for a journal on the other leg's date of a wide pair, how many days around that date does it look?",
   },
   confirm_transaction_lane_b_gap: {
-    value: 1, unit: "calendar_days",
+    value: 3, unit: "calendar_days",
     question: "Around a bank row's date, where does confirm_transaction look for an existing own-transfer journal that makes it refuse the confirm?",
   },
   wise_lane_b_gap: {

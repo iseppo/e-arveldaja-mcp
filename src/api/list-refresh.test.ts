@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMockToolServer, getRegisteredToolHandler } from "../__fixtures__/accounting-workflow.js";
 import { FakeRikLedger } from "../__fixtures__/fake-rik-ledger.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { executeExactConfirm, prepareExactConfirm } from "../banking/reconciliation/executor.js";
 import { clearConnectionCaches, clearRuntimeCaches } from "../cache-control.js";
 import { HttpError } from "../http-client.js";
+import { registerTransactionTools } from "../tools/crud/transactions.js";
 import { computeTrialBalanceReport } from "../tools/financial-statements.js";
 import { log } from "../logger.js";
 import type { PaginatedResponse } from "../types/api.js";
@@ -124,6 +126,19 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
       { path: "/journals", modified_since: "2026-12-21T10:00:00", page: 1 }, { path: "/journals", page: 4 },
       { path: "/transactions", modified_since: "2026-12-21T10:00:00", page: 1 }, { path: "/transactions", page: 3 },
     ]);
+  });
+
+  it("still refreshes after an own transfer was confirmed: the confirm's own check reads live days and keeps the saved lists", async () => {
+    const { ledger, gets, report } = await walked();
+    const row = (await ledger.client.post<{ created_object_id: number }>("/transactions", { ...bankRow(), clients_id: ledger.companyClientId, date: "2026-12-20" })).created_object_id;
+    const server = createMockToolServer();
+    registerTransactionTools(server, ledger.api, createTestRuntimeSafetyContext());
+    await getRegisteredToolHandler(server, "confirm_transaction")({
+      id: row, distributions: [{ related_table: "accounts", related_id: 1020, related_sub_id: OTHER_BANK, amount: 7 }],
+    });
+    expect(ledger.transactions.get(row)!.status).toBe("CONFIRMED");
+    expect(gets.filter(get => get.path === "/journals" || get.path === "/transactions").every(get => "start_date" in get)).toBe(true);
+    expect([await report("/journals"), await report("/transactions")]).toEqual([2, 2]);
   });
 
   it("shows every change made elsewhere; a deletion costs a full walk", async () => {

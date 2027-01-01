@@ -24,7 +24,8 @@ import {
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
 import {
-  feeDifferingTransferJournals, journalNamesAnotherRowOf, journalRegistersRowOn, journalsBookingTransfer, nearbyTransferJournals,
+  exchangeDifferingTransferJournals, feeDifferingTransferJournals, journalNamesAnotherRowOf, journalRegistersRowOn, journalsBookingTransfer,
+  journalsClaimingTransferReference, nearbyTransferJournals,
 } from "../../banking/reconciliation/inter-account-matcher.js";
 import { comparableTransactionAmount } from "../../banking/reconciliation/match-score.js";
 import { roundMoney } from "../../money.js";
@@ -338,18 +339,23 @@ export function buildTransactionMetadataUpdate(
 /** Refusal of a confirm whose own transfer `journalIds` already book: the transfer's second bank row. */
 function ownTransferAlreadyBooked(id: number, journalIds: readonly number[], directionProven: boolean, warnings: readonly string[]) {
   const ids = journalIds.join(", ");
-  const unproven = directionProven ? "" : " The row does not prove whether money came in or went out: check that on the statement first. A transfer back is another transfer.";
+  const several = journalIds.length > 1;
+  const journals = `${several ? "Journals" : "Journal"} ${ids}`;
+  const kanded = `${several ? "kanded" : "kanne"} ${ids}`;
+  const separate = `If the statements show a separate transfer and the owner approves booking it, retry with acknowledged_duplicate_journal_ids: [${ids}].`;
   return {
-    error: `This transfer between your own accounts is already booked (journal ${ids}). Nothing was confirmed.`,
+    error: `A transfer of this amount between the same two bank accounts is already booked (${journals.toLowerCase()}). Nothing was confirmed.`,
     category: "possible_duplicate_posting",
     conflicting_journal_ids: journalIds,
     ...(warnings.length > 0 ? { warnings } : {}),
     register_attempted: false, mutation_occurred: false, automatic_retry_forbidden: true,
-    next_action: `Journal ${ids} already moves this amount between the same two bank accounts. One journal covers both bank rows, so confirming transaction ${id} would book the transfer twice. ` +
-      `Compare the journal with both bank statements.${unproven} If it is the same transfer, leave transaction ${id} unconfirmed, or delete it after the owner approves. ` +
-      `If the statements show another transfer and the owner approves booking it separately, retry with acknowledged_duplicate_journal_ids: [${ids}].`,
-    owner_sentence_et: `See ülekanne sinu enda kontode vahel on juba kirjendatud (kanne ${ids}). Kui kinnitada ka see pangarida, läheb sama raha kirja kaks korda. ` +
-      "Kas see on sama ülekanne, mille rea võib kustutada, või on see väljavõtete järgi eraldi ülekanne?",
+    next_action: `${journals} already ${several ? "move" : "moves"} this amount between the same two bank accounts. One journal covers both bank rows, so if this is the same transfer, confirming transaction ${id} would book it twice. ` +
+      (directionProven
+        ? `Compare the ${several ? "journals" : "journal"} with both bank statements. If it is the same transfer, leave transaction ${id} unconfirmed, or delete it after the owner approves. ${separate}`
+        : `The row does not show whether money came in or went out: check the bank statement first. A transfer back is a separate transfer. Until the statement settles it, keep transaction ${id} as it is. ${separate}`),
+    owner_sentence_et: `Sama summaga ülekanne nende kahe konto vahel on juba kirjendatud (${kanded}). ` + (directionProven
+      ? "Kui see on sama ülekanne, läheks raha selle pangarea kinnitamisel kirja kaks korda. Kas see on sama ülekanne või väljavõtete järgi eraldi ülekanne? Sama ülekande korral võib selle rea sinu nõusolekul kustutada."
+      : "Pangarealt ei selgu, kas raha tuli või läks, seega vaata enne väljavõtet. Tagasi kantud raha on eraldi ülekanne. Kas see on sama ülekanne või eraldi ülekanne?"),
   };
 }
 
@@ -760,11 +766,20 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     let feeJournalIds: number[] = [];
     // Journals that book this very transfer, released by acknowledged_duplicate_journal_ids.
     let releasedJournalIds: number[] = [];
+    // Journals that move a close EUR amount where one side is in another currency: a warning.
+    let exchangeJournalIds: number[] = [];
     const manualDuplicateAdvice = "Check the listed journals against both statements. Resolve any overlap manually in e-arveldaja. The CAMT review digest cannot override a duplicate.";
     const scanUnavailable = () => toolError({
       category: "duplicate_scan_unavailable", error: "Cannot rule out an existing inter-account booking.",
-      register_attempted: false, mutation_occurred: false, automatic_retry_forbidden: true,
-      next_action: "Read the bank dimensions and journals again. Check both statements for duplicates before a new review.",
+      register_attempted: false, mutation_occurred: false,
+      ...(camt_review_digest ? {
+        automatic_retry_forbidden: true,
+        next_action: "Read the bank dimensions and journals again. Check both statements for duplicates before a new review.",
+      } : {
+        ...(interAccountWarnings.length > 0 ? { warnings: interAccountWarnings } : {}),
+        next_action: "Nothing was confirmed: the bank accounts or journals could not be read, so a journal that already books this transfer could be missed. Send the same confirm again later, when e-arveldaja answers.",
+        owner_sentence_et: "Pangarida jäi kinnitamata, sest e-arveldajast ei saanud kontrollida, kas see ülekanne on juba kirjendatud. Proovi hiljem uuesti.",
+      }),
     });
     const checkInterAccount = async () => {
       if (!dist?.some(d => d.related_table === "accounts")) return;
@@ -809,6 +824,10 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       if (!bankDims.scanAvailable) {
         if (camt_review_digest) return scanUnavailable();
         interAccountWarnings.push(bankDims.scanNote ?? "Duplicate scan unavailable.");
+        // Any of these may be a bank. A cost, income or equity account never is.
+        if (interAccountRows.some(row => !["Kulud", "Tulud", "Omakapital"].includes(accounts.find(account => account.id === row.related_id)?.account_type_est ?? ""))) {
+          return scanUnavailable();
+        }
       } else if (transferRows.length > 0) {
         repeatedTarget = new Set(transferRows.map(row => row.related_sub_id)).size !== transferRows.length;
         if (camt_review_digest && repeatedTarget) {
@@ -824,13 +843,16 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         let bookedJournalIds: number[] = [];
         let directionProven = true;
         let needsCamtReview = false;
+        let readFailed = false;
         try {
-          // Inside the try: a failed read degrades this advisory to a warning
-          // (the confirm below does its own required transaction read).
           // The check gates the confirm: read live, not a cached snapshot, but only the days it compares.
-          api.transactions.invalidateListCache();
-          api.journals.invalidateListCache();
+          // No read below is an unfiltered report read, so none of them uses the saved lists kept for reports.
+          api.transactions.invalidateListCache({ forPreview: true });
+          api.journals.invalidateListCache({ forPreview: true });
           const tx = await api.transactions.get(id);
+          directionProven = bankTransactionDirection(tx) !== "unknown";
+          // Registration refuses such a row without a digest, and a digest never overrides a duplicate.
+          needsCamtReview = snapshotBankTransaction(tx).invalid.some(issue => issue.reason === "unverified_camt_marker");
           const source = camtBankMap.find(d => d.dimensionId === tx.accounts_dimensions_id);
           if (!source || (tx.bank_accounts_id != null && source.bankId !== tx.bank_accounts_id) ||
               (tx.accounts_id != null && source.accountId !== tx.accounts_id)) incomplete = true;
@@ -877,7 +899,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
                 readBankRows,
               );
               if (!scan.scan_available) {
-                incomplete = true;
+                incomplete = readFailed = true;
                 interAccountWarnings.push(scan.scan_note ?? "Duplicate scan unavailable.");
               } else if (scan.suspects.length > 0) {
                 suspects.push(...scan.suspects);
@@ -900,8 +922,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             return journalsBookingTransfer(guard.journals, tx, targetDim,
               [...amounts, roundMoney(amounts.reduce((sum, amount) => sum + amount, 0)), comparableTransactionAmount(tx)], CONFIRM_TRANSACTION_LANE_B_GAP_DAYS, booksOther);
           });
+          const exchangeCandidates = (isForeign: (journal: Journal) => boolean, registersOwnRow: (journal: Journal) => boolean) => transferRows.flatMap(row =>
+            exchangeDifferingTransferJournals(guard.journals, tx, row.related_sub_id!, isForeign, registersOwnRow));
           // The bank rows are read only when a journal is in question.
-          if (feeCandidates(() => false).length + ownAmountCandidates(() => false).length + bookedCandidates(() => false).length > 0) {
+          if (feeCandidates(() => false).length + ownAmountCandidates(() => false).length + bookedCandidates(() => false).length +
+              exchangeCandidates(() => true, () => false).length > 0) {
             // A bank row can only show that a journal books another movement: unread rows release nothing.
             const bankRows = await readBankRows().catch(() => {
               incomplete = true;
@@ -912,19 +937,23 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             const namesAnotherRow = journalNamesAnotherRowOf(tx, bankRows);
             const ownReference = transactionSourceReferenceIdentity(tx);
             const otherWiseId = (journal: Journal) => differentSourceReference(ownReference, journalSourceReferenceIdentity(journal.document_number, tx.accounts_dimensions_id));
-            bookedJournalIds = [...new Set(bookedCandidates(journal => registersOwnRow(journal) || namesAnotherRow(journal) || otherWiseId(journal)))].sort((a, b) => a - b);
-            directionProven = bankTransactionDirection(tx) !== "unknown";
-            // Registration refuses such a row without a digest, and a digest never overrides a duplicate.
-            needsCamtReview = snapshotBankTransaction(tx).invalid.some(issue => issue.reason === "unverified_camt_marker");
+            // A fee row or a second copy can share this row's reference: a label that is also this row's own releases nothing.
+            const namesThisRow = (journal: Journal) => journalsClaimingTransferReference([tx], [journal]).length > 0;
+            bookedJournalIds = [...new Set(bookedCandidates(journal => registersOwnRow(journal) ||
+              (!namesThisRow(journal) && (namesAnotherRow(journal) || otherWiseId(journal)))))].sort((a, b) => a - b);
             feeJournalIds = [...new Set(feeCandidates(registersOwnRow))].sort((a, b) => a - b);
             const listed = new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)]);
             nearbyJournalIds = [...new Set(ownAmountCandidates(registersOwnRow))].filter(id => !listed.has(id));
+            const inForeignCurrency = (journal: Journal) => journal.operation_type === "TRANSACTION" &&
+              (bankRows.find(row => row.id === journal.operations_id)?.cl_currencies_id ?? "EUR").toUpperCase() !== "EUR";
+            exchangeJournalIds = [...new Set(exchangeCandidates(inForeignCurrency, registersOwnRow))]
+              .filter(id => !listed.has(id) && !bookedJournalIds.includes(id) && !feeJournalIds.includes(id));
           }
         } catch {
-          incomplete = true;
+          incomplete = readFailed = true;
           interAccountWarnings.push("Inter-account duplicate check unavailable: the transaction or journal snapshot could not be read.");
         }
-        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...nearbyJournalIds, ...bookedJournalIds, ...(block_on_duplicate === true ? feeJournalIds : [])])];
+        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...nearbyJournalIds, ...bookedJournalIds, ...(block_on_duplicate === true ? [...feeJournalIds, ...exchangeJournalIds] : [])])];
         if ((block_on_duplicate === true || camt_review_digest) && conflictingJournalIds.length > 0) {
           return toolError({
             error: "Possible duplicate inter-account booking",
@@ -937,7 +966,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
                 (bookedJournalIds.length > 0 ? ` Then also pass acknowledged_duplicate_journal_ids: [${bookedJournalIds.join(", ")}].` : ""),
           });
         }
-        if (camt_review_digest && incomplete) return scanUnavailable();
+        if (camt_review_digest ? incomplete : readFailed && !needsCamtReview) return scanUnavailable();
         if (bookedJournalIds.length > 0 && !needsCamtReview) {
           const acknowledged = new Set(acknowledged_duplicate_journal_ids);
           if (bookedJournalIds.some(journalId => !acknowledged.has(journalId))) {
@@ -950,7 +979,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountExtra.existing_inter_account_journal_ids = existingJournalIds;
           interAccountWarnings.push(
             `POSSIBLE duplicate: an inter-account journal between these bank accounts for this amount already exists ` +
-            `(journal(s) ${existingJournalIds.join(", ")}, ±1 day). Confirming may book the transfer twice.`,
+            `(journal(s) ${existingJournalIds.join(", ")}, ±${CONFIRM_TRANSACTION_LANE_B_GAP_DAYS} days). Confirming may book the transfer twice.`,
           );
         }
         if (nearbyJournalIds.length > 0) {
@@ -964,6 +993,13 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountWarnings.push(
             `POSSIBLE duplicate: journal(s) ${feeJournalIds.join(", ")} already move a slightly different amount between these bank accounts, ` +
             "as when a fee is taken on the way. If this is the same transfer, confirming books it twice.",
+          );
+        }
+        if (exchangeJournalIds.length > 0) {
+          interAccountExtra.exchange_differing_journal_ids = exchangeJournalIds;
+          interAccountWarnings.push(
+            `POSSIBLE duplicate: journal(s) ${exchangeJournalIds.join(", ")} already move a close EUR amount between these bank accounts, ` +
+            "and one side is in another currency, so the two banks can state different EUR values. If this is the same transfer, it is now booked twice: compare both statements, and invalidate this transaction after the owner approves.",
           );
         }
         if (suspects.length > 0) {

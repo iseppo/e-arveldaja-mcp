@@ -12,6 +12,7 @@ import { REF_NUMBER_MAX_LENGTH } from "../../ref-number.js";
 import { normalizeReference } from "../../tools/inter-account-utils.js";
 import { comparableTransactionAmount, sameAmountToTheCent } from "./match-score.js";
 import { resolveOneSidedTransferAmount } from "./amount-resolution.js";
+import { fxLineLimitCents } from "./fx-settlement.js";
 import {
   extractCamtDescriptionMetadata,
   isCamtCounterpartyIbanOmitted,
@@ -554,6 +555,34 @@ export function journalsBookingTransfer(
   const sameWay = journals.filter(journal => direction === "unknown" ||
     (journalEurNetCents(journal, tx.accounts_dimensions_id) ?? 0) * (direction === "incoming" ? 1 : -1) > 0);
   return [...new Set(amountsEur.flatMap(amount => nearbyTransferJournals(sameWay, tx, targetDim, amount, booksOther, maxGap)))];
+}
+
+/**
+ * The live registered journals within the duplicate scan's 7 days that move a
+ * close EUR amount the way this row would, between the same two accounts: one
+ * side was in another currency, so each bank states its own EUR value (92.50
+ * left LHV, the 100 USD that reached Wise are worth 92.41). "Close" is the limit
+ * reconciliation uses for such a difference (`fxLineLimitCents`, max(1 EUR, 3 %),
+ * the provider's fee included). `isForeign`: whether a journal's own bank row is
+ * in another currency, asked only for a EUR row. Warning only.
+ */
+export function exchangeDifferingTransferJournals(
+  journals: readonly Journal[], tx: Transaction, targetDim: number, isForeign: (journal: Journal) => boolean, booksOther: (journal: Journal) => boolean,
+): number[] {
+  const direction = bankTransactionDirection(tx);
+  const rowCents = Math.round(Math.abs(comparableTransactionAmount(tx)) * 100);
+  const foreignRow = (tx.cl_currencies_id ?? "EUR").toUpperCase() !== "EUR";
+  return journals.flatMap(journal => {
+    if (journal.id == null || journal.is_deleted || journal.registered !== true) return [];
+    const own = journalEurNetCents(journal, tx.accounts_dimensions_id);
+    const target = journalEurNetCents(journal, targetDim);
+    if (!own || !target || own * target > 0) return [];
+    if (direction !== "unknown" && direction !== (own > 0 ? "incoming" : "outgoing")) return [];
+    const difference = Math.abs(Math.abs(own) - rowCents);
+    return difference > 0 && difference <= fxLineLimitCents(rowCents / 100) &&
+      Math.abs(toUtcDay(journal.effective_date) - toUtcDay(tx.date)) / 86_400_000 <= DUPLICATE_SCAN_WINDOW_DAYS &&
+      (foreignRow || isForeign(journal)) && !booksOther(journal) ? [journal.id] : [];
+  });
 }
 
 /** One side of an own transfer, as {@link feeDifferingTransferJournals} looks for its booking. */

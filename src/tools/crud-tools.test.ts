@@ -4540,7 +4540,7 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     } finally { resolver.mockRestore(); }
   });
 
-  it("warns (Lane B, ±1 day) and confirms once the owner named the journal as another transfer", async () => {
+  it("warns (Lane B, ±3 days) and confirms once the owner named the journal as another transfer", async () => {
     const { api, handler } = interAccountHarness([bookedTransfer]);
     const payload = parseMcpResponse(((await handler({ ...args, acknowledged_duplicate_journal_ids: [9] })) as { content: Array<{ text: string }> }).content[0]!.text) as any;
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
@@ -4565,14 +4565,14 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     expect(api.transactions.update).not.toHaveBeenCalled();
   });
 
-  it("degrades a failed advisory transaction read to a warning and still confirms", async () => {
+  it("confirms nothing when the transaction cannot be read for the check", async () => {
     const { api, handler } = interAccountHarness([bookedTransfer]);
     api.transactions.get.mockRejectedValueOnce(new Error("network"));
     const result = await handler(args) as { isError?: boolean; content: Array<{ text: string }> };
-    expect(result.isError).toBeFalsy();
     const payload = parseMcpResponse(result.content[0]!.text) as any;
-    expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
-    expect((payload.warnings as string[]).some(w => /Inter-account duplicate check unavailable/.test(w))).toBe(true);
+    expect(payload).toMatchObject({ category: "duplicate_scan_unavailable", register_attempted: false, mutation_occurred: false });
+    expect(payload.next_action).toContain("Send the same confirm again later");
+    expect(api.transactions.confirm).not.toHaveBeenCalled();
   });
 
   it("confirms silently when no transfer is booked yet, even with block_on_duplicate", async () => {
@@ -4620,8 +4620,8 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
   });
 
   // Another LHV statement row (transaction 40, bank reference LHV-REF-1) was
-  // confirmed against SEB three days later: outside Lane B's ±1 day, inside the
-  // ±7 day posting scan. This row carries LHV-REF-2.
+  // confirmed against SEB three days later: the journal registers that row, so it
+  // does not refuse, but it stays a suspect of the ±7 day posting scan. This row carries LHV-REF-2.
   const otherLhvRegistration = {
     id: 14, registered: true, is_deleted: false, effective_date: "2026-03-24", title: "LHV to SEB", document_number: null,
     operation_type: "TRANSACTION", operations_id: 40,

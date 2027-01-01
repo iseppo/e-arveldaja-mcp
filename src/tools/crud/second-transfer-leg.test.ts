@@ -19,6 +19,8 @@ const LHV = 100;
 const SEB = 200;
 const WISE = 300;
 const EXPENSE = 5000;
+const FEES = 8610;
+const FEES_LHV = 9;
 
 interface Answer {
   category?: string;
@@ -31,17 +33,18 @@ interface Answer {
   automatic_retry_forbidden?: boolean;
   existing_inter_account_journal_ids?: number[];
   fee_differing_journal_ids?: number[];
+  exchange_differing_journal_ids?: number[];
   acknowledged_duplicate_journal_ids?: number[];
   warnings?: string[];
 }
-type Target = { dim: number; amount: number } | { account: number; amount: number };
+type Target = { dim: number; amount: number } | { account: number; sub?: number; amount: number };
 
 function world() {
   const bank = (dimensionId: number, iban: string, name: string) => ({ dimensionId, accountsId: 1020, iban, name });
   const ledger = new FakeRikLedger({
     companyName: "Näidis OÜ", omitJournalPostings: true,
     bankAccounts: [bank(LHV, "EE997700000000000001", "LHV"), bank(SEB, "EE551010000000000002", "SEB"), bank(WISE, "BE08905767222113", "Wise")],
-    accounts: [{ id: EXPENSE, name: "Muud kulud" }],
+    accounts: [{ id: EXPENSE, name: "Muud kulud" }, { id: FEES, name: "Pangatasud", type: "Kulud", dimensions: [{ id: FEES_LHV, title: "LHV" }] }],
   });
   const server = createMockToolServer();
   registerTransactionTools(server, ledger.api, createTestRuntimeSafetyContext());
@@ -53,18 +56,21 @@ function world() {
     return realGet(path, params);
   }) as typeof ledger.client.get;
 
+  let serial = 0;
   /** A PROJECT bank row: negative = money out. `signed: false` leaves the importer's direction marker off. */
-  const row = async (dim: number, amount: number, date = DAY, { signed = true, type = undefined as "C" | "D" | undefined, ref = undefined as string | undefined } = {}) => {
+  const row = async (dim: number, amount: number, date = DAY, { signed = true, type = undefined as "C" | "D" | undefined, ref = undefined as string | undefined, usdRate = undefined as number | undefined } = {}) => {
     const created = await ledger.client.post<{ created_object_id: number }>("/transactions", {
-      accounts_dimensions_id: dim, type: type ?? (amount > 0 ? "D" : "C"), amount: Math.abs(amount), cl_currencies_id: "EUR", date,
-      description: "Oma kontode vaheline ülekanne" + (signed ? ` [source_direction=${amount > 0 ? "IN" : "OUT"}]` : ""),
+      accounts_dimensions_id: dim, type: type ?? (amount > 0 ? "D" : "C"), amount: Math.abs(amount), date,
+      cl_currencies_id: usdRate ? "USD" : "EUR", ...(usdRate ? { currency_rate: usdRate } : {}),
+      // The direction marker counts only behind a Wise tag.
+      description: signed ? `WISE:T${++serial} Oma kontode vaheline ülekanne [source_direction=${amount > 0 ? "IN" : "OUT"}]` : "Oma kontode vaheline ülekanne",
       clients_id: ledger.companyClientId, ...(ref ? { ref_number: ref } : {}),
     });
     return created.created_object_id!;
   };
   const distributionOf = (target: Target) => "dim" in target
     ? { related_table: "accounts", related_id: 1020, related_sub_id: target.dim, amount: target.amount }
-    : { related_table: "accounts", related_id: target.account, amount: target.amount };
+    : { related_table: "accounts", related_id: target.account, ...(target.sub ? { related_sub_id: target.sub } : {}), amount: target.amount };
   const confirm = async (id: number, targets: Target[], extra: Record<string, unknown> = {}): Promise<Answer> => {
     const response = await confirmTool({ id, distributions: targets.map(distributionOf), ...extra });
     return parseMcpResponse(response.content[0]!.text) as Answer;
@@ -102,7 +108,7 @@ describe("the second bank row of an own transfer", () => {
   });
 
   it.each([
-    [0, true], [-1, true], [1, true], [-2, false], [2, false],
+    [0, true], [-1, true], [1, true], [-3, true], [3, true], [-4, false], [4, false], [7, false],
   ])("the other bank's row %i day(s) apart: refused %s, beyond the window only a warning", async (gap, refused) => {
     const w = world();
     const out = await w.row(LHV, -500);
@@ -143,8 +149,9 @@ describe("the second bank row of an own transfer", () => {
     expect(refused.next_action).toContain(`Journal ${journal} already moves this amount`);
     expect(refused.next_action).toContain(`leave transaction ${inn} unconfirmed, or delete it after the owner approves`);
     expect(refused.next_action).toContain(`acknowledged_duplicate_journal_ids: [${journal}]`);
-    expect(refused.next_action).not.toContain("does not prove");
+    expect(refused.next_action).not.toContain("does not show");
     expect(refused.owner_sentence_et).toContain(`juba kirjendatud (kanne ${journal})`);
+    expect(refused.message ?? "").not.toContain("journals");
     expect(refused.owner_sentence_et).not.toMatch(/broneeri/i);
   });
 });
@@ -165,13 +172,23 @@ describe("what still passes", () => {
     expect(w2.booked()).toEqual([0, 0]);
   });
 
+  it("a real transfer back the same day, signed as money out", async () => {
+    const w = world();
+    await w.confirm(await w.row(LHV, -500), [{ dim: SEB, amount: 500 }]);
+    expect((await w.confirm(await w.row(SEB, -500), [{ dim: LHV, amount: 500 }])).category).toBeUndefined();
+    expect(w.booked()).toEqual([0, 0]);
+  });
+
   it("an unsigned row stored as money out is refused for either direction, and the text says the direction is unproven", async () => {
     const w = world();
     await w.confirm(await w.row(LHV, -500), [{ dim: SEB, amount: 500 }]);
     const unsigned = await w.row(SEB, -500, DAY, { signed: false });
     const refused = await w.confirm(unsigned, [{ dim: LHV, amount: 500 }]);
     expect(refused.category).toBe("possible_duplicate_posting");
-    expect(refused.next_action).toContain("does not prove whether money came in or went out");
+    expect(refused.next_action).toContain("does not show whether money came in or went out: check the bank statement first. A transfer back is a separate transfer");
+    expect(refused.owner_sentence_et).toContain("Pangarealt ei selgu, kas raha tuli või läks");
+    expect(refused.owner_sentence_et).toContain("Tagasi kantud raha on eraldi ülekanne");
+    expect(refused.owner_sentence_et + refused.next_action!).not.toMatch(/kustuta|delete/i);
     expect((await w.confirm(unsigned, [{ dim: LHV, amount: 500 }], { acknowledged_duplicate_journal_ids: refused.conflicting_journal_ids })).category).toBeUndefined();
     expect(w.booked()).toEqual([0, 0]);
   });
@@ -206,6 +223,18 @@ describe("what still passes", () => {
     expect(w.booked()).toEqual([-500, 500]);
   });
 
+  it.each([
+    ["a fee row with the same bank reference", -1], ["a second copy of the row", -500],
+  ])("not a hand-made journal labelled with this row's own reference, beside %s", async (_label, otherAmount) => {
+    const w = world();
+    const row = await w.row(LHV, -500, DAY, { ref: "REF-ONE" });
+    await w.row(LHV, otherAmount, DAY, { ref: "REF-ONE" });
+    for (const stored of w.ledger.transactions.values()) Object.assign(stored, { bank_ref_number: stored.ref_number });
+    const journal = w.byHand(LHV, SEB, 500, DAY, "BANK:REF-ONE");
+    expect((await w.confirm(row, [{ dim: SEB, amount: 500 }])).conflicting_journal_ids).toEqual([journal]);
+    expect(w.booked()).toEqual([-500, 500]);
+  });
+
   it("a fee difference is a warning as before", async () => {
     const w = world();
     await w.confirm(await w.row(LHV, -500), [{ dim: SEB, amount: 500 }]);
@@ -228,6 +257,63 @@ describe("what still passes", () => {
   });
 });
 
+describe("one side in another currency", () => {
+  /** 92.50 EUR left LHV and is booked; 100 USD reached Wise. */
+  const usdLeg = async (rate: number, lhv = -92.5, gap = 0) => {
+    const w = world();
+    const out = await w.row(LHV, lhv);
+    await w.confirm(out, [{ dim: WISE, amount: -lhv }]);
+    const usd = await w.row(WISE, 100, addDays(DAY, gap), { usdRate: rate });
+    const eur = Number(w.ledger.transactions.get(usd)!.base_amount);
+    return { w, usd, eur, journal: w.journalOf(out)! };
+  };
+
+  it.each([1.0821, 1.0817, 1.0776])("warns when the bank's EUR amount is close (rate %d)", async rate => {
+    const { w, usd, eur, journal } = await usdLeg(rate);
+    const answer = await w.confirm(usd, [{ dim: LHV, amount: eur }]);
+    expect(answer.category).toBeUndefined();
+    expect(answer.exchange_differing_journal_ids).toEqual([journal]);
+    expect(answer.warnings?.join(" ")).toContain(`journal(s) ${journal} already move a close EUR amount`);
+  });
+
+  it("warns on the EUR row too when the USD row was booked first", async () => {
+    const w = world();
+    const usd = await w.row(WISE, 100, DAY, { usdRate: 1.0821 });
+    await w.confirm(usd, [{ dim: LHV, amount: 92.41 }]);
+    const answer = await w.confirm(await w.row(LHV, -92.45), [{ dim: WISE, amount: 92.45 }]);
+    expect(answer.exchange_differing_journal_ids).toEqual([w.journalOf(usd)]);
+  });
+
+  it("names nothing beyond 3 %, for a transfer back, beyond 7 days or between two EUR rows", async () => {
+    // 3 % of 92.41 is 2.77: a booked 89.64 is at the limit, 89.63 beyond it. (A booked amount above the row's is named as a fee.)
+    const at = await usdLeg(1.0821, -89.64);
+    expect((await at.w.confirm(at.usd, [{ dim: LHV, amount: at.eur }])).exchange_differing_journal_ids).toEqual([at.journal]);
+    for (const far of [await usdLeg(1.0821, -89.63), await usdLeg(1.0821, -92.5, 8)]) {
+      expect((await far.w.confirm(far.usd, [{ dim: LHV, amount: far.eur }])).exchange_differing_journal_ids).toBeUndefined();
+    }
+    const back = await usdLeg(1.0821);
+    const returned = await back.w.row(WISE, -100, DAY, { usdRate: 1.0821 });
+    expect((await back.w.confirm(returned, [{ dim: LHV, amount: back.eur }])).exchange_differing_journal_ids).toBeUndefined();
+    const euro = world();
+    await euro.confirm(await euro.row(LHV, -92.5), [{ dim: WISE, amount: 92.5 }]);
+    expect((await euro.confirm(await euro.row(WISE, 92.45), [{ dim: LHV, amount: 92.45 }])).exchange_differing_journal_ids).toBeUndefined();
+  });
+
+  it("does not name the journal of another row of this account", async () => {
+    const { w, usd, eur } = await usdLeg(1.0821);
+    const first = await w.confirm(usd, [{ dim: LHV, amount: eur }]);
+    const again = await w.row(WISE, 100, DAY, { usdRate: 1.0818 });
+    const answer = await w.confirm(again, [{ dim: LHV, amount: Number(w.ledger.transactions.get(again)!.base_amount) }]);
+    expect(answer.exchange_differing_journal_ids).toEqual(first.exchange_differing_journal_ids);
+  });
+
+  it("block_on_duplicate refuses it, as every weaker match", async () => {
+    const { w, usd, eur, journal } = await usdLeg(1.0821);
+    expect(await w.confirm(usd, [{ dim: LHV, amount: eur }], { block_on_duplicate: true }))
+      .toMatchObject({ category: "possible_duplicate_posting", conflicting_journal_ids: [journal] });
+  });
+});
+
 describe("the owner's exception", () => {
   /** Two real transfers, both booked from LHV; their two SEB rows and a third, unbooked one are left. */
   async function twoBookedFromLhv() {
@@ -246,6 +332,10 @@ describe("the owner's exception", () => {
   it("each remaining second row is refused; the third transfer needs every journal named", async () => {
     const w = await twoBookedFromLhv();
     for (const id of w.rest) expect((await w.confirm(id, TO_LHV)).conflicting_journal_ids).toEqual(w.journals);
+    const plural = await w.confirm(w.rest[0]!, TO_LHV);
+    expect(plural.next_action).toContain(`Journals ${w.journals.join(", ")} already move this amount`);
+    expect(plural.next_action).toContain("Compare the journals with");
+    expect(plural.owner_sentence_et).toContain(`(kanded ${w.journals.join(", ")})`);
     const third = w.rest[2]!;
     expect((await w.confirm(third, TO_LHV, { acknowledged_duplicate_journal_ids: [w.journals[0]] })).category).toBe("possible_duplicate_posting");
     expect(w.booked()).toEqual([-1000, 1000]);
@@ -349,7 +439,7 @@ describe("the check reads the books live", () => {
     expect(w.booked()).toEqual([-500, 500]);
   });
 
-  it("only warns when the journals cannot be read, and refuses when only the bank rows cannot", async () => {
+  it("confirms nothing when the journals cannot be read, and refuses on the journal when only the bank rows cannot", async () => {
     const w = world();
     const out = await w.row(LHV, -500);
     const inn = await w.row(SEB, 500);
@@ -360,8 +450,23 @@ describe("the check reads the books live", () => {
     expect(refused.warnings?.join(" ")).toContain("The bank rows could not be read");
     w.ledger.faults.push({ method: "GET", path: "/journals", status: "timeout" });
     const answer = await w.confirm(inn, [{ dim: LHV, amount: 500 }]);
-    expect(answer.category).toBeUndefined();
-    expect(answer.warnings?.join(" ")).toContain("Inter-account duplicate check unavailable");
+    expect(answer).toMatchObject({ category: "duplicate_scan_unavailable", mutation_occurred: false });
+    expect(answer.next_action).toContain("Send the same confirm again later");
+    expect(w.status(inn)).toBe("PROJECT");
+    expect(w.booked()).toEqual([-500, 500]);
+  });
+
+  it("confirms nothing to an account that may be a bank when the bank accounts cannot be read, and a cost as usual", async () => {
+    const w = world();
+    const failing = () => w.ledger.faults.push({ method: "GET", path: "/bank_accounts", status: "timeout" });
+    failing();
+    const out = await w.row(LHV, -500);
+    expect((await w.confirm(out, [{ dim: SEB, amount: 500 }])).category).toBe("duplicate_scan_unavailable");
+    expect(w.status(out)).toBe("PROJECT");
+    failing();
+    const fee = await w.row(LHV, -20);
+    expect((await w.confirm(fee, [{ account: FEES, sub: FEES_LHV, amount: 20 }])).category).toBeUndefined();
+    expect(w.status(fee)).toBe("CONFIRMED");
   });
 });
 

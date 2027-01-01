@@ -21,7 +21,7 @@ describe("evidence window table", () => {
       reconcile_default_max_date_gap: "1 calendar_days",
       reconcile_max_date_gap_cap: "31 calendar_days",
       reconcile_wide_leg_exact_date: "0 calendar_days",
-      confirm_transaction_lane_b_gap: "1 calendar_days",
+      confirm_transaction_lane_b_gap: "3 calendar_days",
       wise_lane_b_gap: "1 calendar_days",
       camt_lane_b: "1 calendar_days",
       camt_own_transfer_settlement: "3 calendar_days",

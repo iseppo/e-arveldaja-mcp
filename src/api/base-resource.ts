@@ -86,8 +86,10 @@ export class BaseResource<T> {
    * whether the ambiguous journal actually committed.
    *
    * It also drops the base of incremental refreshes, so whatever reads the list
-   * next walks every page. `forPreview` keeps the base: for a preview that must
-   * see changes made elsewhere and reads with `reportOnly`. Never before a write.
+   * next walks every page. `forPreview` keeps the base. Use it for a preview that
+   * must see changes made elsewhere and reads with `reportOnly`, or before a write
+   * whose every list read names a date range or leaves `reportOnly` out: `listAll`
+   * uses the base only for an unfiltered `reportOnly` read, so those stay live.
    */
   invalidateListCache(options: { forPreview?: boolean } = {}): void {
     this.invalidateCache();

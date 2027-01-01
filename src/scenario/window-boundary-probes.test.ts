@@ -283,7 +283,7 @@ describe("S8 module-level boundary probes", () => {
     return { world, draft, journal };
   }
 
-  it("confirm_transaction_lane_b_gap: confirm_transaction finds an inter-account journal within ±1 day (block_on_duplicate)", async () => {
+  it("confirm_transaction_lane_b_gap: confirm_transaction finds an inter-account journal within ±3 days (block_on_duplicate)", async () => {
     const lanes = (gap: number) => async () => {
       const { world, draft, journal } = await draftBesideJournal(gap);
       const server = createMockToolServer();
@@ -293,9 +293,9 @@ describe("S8 module-level boundary probes", () => {
       const payload = payloadOf(response) as { existing_inter_account_journal_ids?: number[] };
       return (payload.existing_inter_account_journal_ids ?? []).map(id => id === journal ? "the hand-booked journal" : id);
     };
-    expect(await lanes(1)()).toEqual(["the hand-booked journal"]);
-    expect(await lanes(2)()).toEqual([]);
-    both(await reached("confirm_transaction_lane_b_gap", [at("widen", "journal +2", lanes(2)), at("narrow", "journal +1", lanes(1))]));
+    expect(await lanes(3)()).toEqual(["the hand-booked journal"]);
+    expect(await lanes(4)()).toEqual([]);
+    both(await reached("confirm_transaction_lane_b_gap", [at("widen", "journal +4", lanes(4)), at("narrow", "journal +3", lanes(3))]));
   });
 
   it("unconfirmed_duplicate: analyze_unconfirmed_transactions flags a bank-side journal within ±1 day of a payment as a likely duplicate", async () => {
