@@ -28,6 +28,22 @@ export async function readRunJournals(journals: JournalReader): Promise<RunJourn
 }
 
 /**
+ * The same for a run of several writes that reads only this list: the first call reads it whole, each later one
+ * reads the days around `dates` again. The caller invalidates the list cache first and stops when `reads.disagree`.
+ */
+export async function recheckRunJournals(
+  journals: JournalReader, reads: RunJournalReads, dates: readonly string[], ownTransactionIds: ReadonlySet<number>,
+): Promise<Journal[]> {
+  const days = [...dates].sort();
+  if (reads.whole.listAllWithPostings) {
+    return recheckedJournals(journals, reads, days[0]!, ownTransactionIds, days.at(-1)).listAllWithPostings();
+  }
+  const whole = await journals.listAllWithPostings();
+  reads.whole.listAllWithPostings = whole;
+  return whole;
+}
+
+/**
  * P4: the journals for the duplicate scans right before a receipt's create. Within ±CAMT_RECHECK_MARGIN_DAYS of the
  * invoice date they are read again; the rest is the run's whole read. Accepted (as in the CAMT import): a journal
  * someone else enters during the run, dated outside that window, is not seen. The caller invalidates the list cache
@@ -38,8 +54,9 @@ export function recheckedJournals(
   reads: RunJournalReads,
   invoiceDate: string,
   ownTransactionIds: ReadonlySet<number>,
+  lastDate = invoiceDate,
 ): Record<ListName, () => Promise<Journal[]>> {
-  const window = { start_date: addUtcDays(invoiceDate, -CAMT_RECHECK_MARGIN_DAYS), end_date: addUtcDays(invoiceDate, CAMT_RECHECK_MARGIN_DAYS) };
+  const window = { start_date: addUtcDays(invoiceDate, -CAMT_RECHECK_MARGIN_DAYS), end_date: addUtcDays(lastDate, CAMT_RECHECK_MARGIN_DAYS) };
   const inWindow = (journal: Journal) => journal.effective_date >= window.start_date && journal.effective_date <= window.end_date;
   const read = async (name: ListName): Promise<Journal[]> => {
     const whole = reads.whole[name];

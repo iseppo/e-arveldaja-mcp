@@ -1,4 +1,5 @@
 import { stopBeforeNextItem } from "../invocation-stop.js";
+import { recheckRunJournals, type RunJournalReads } from "./journal-recheck.js";
 import { vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { retainedEarningsAccounts, shareCapitalAccountsTouched } from "../equity-journal-guard.js";
 import { AccountingRulesInvalidError } from "../accounting-rules.js";
@@ -313,10 +314,10 @@ function invoiceLedgerAccountIds(purchases: readonly PurchaseInvoice[], sales: r
   return ids;
 }
 
-async function loadLedgerContext(api: ApiContext): Promise<LedgerContext | undefined> {
+async function loadLedgerContext(api: ApiContext, readJournals = () => api.journals.listAllWithPostings()): Promise<LedgerContext | undefined> {
   try {
     const [journals, bankAccounts, accountDimensions, invoiceInfo] = await Promise.all([
-      api.journals.listAllWithPostings(),
+      readJournals(),
       api.readonly.getBankAccounts(),
       api.readonly.getAccountDimensions(),
       api.readonly.getInvoiceInfo(),
@@ -1662,6 +1663,9 @@ class ClassificationOperationsImpl implements ClassificationOperations {
     }
 
     const results: ApplyClassificationGroupResult[] = [];
+    // One whole journal read for this run, then the days around each payment again.
+    const runJournals: RunJournalReads = { whole: {} };
+    const ownConfirmed = new Set<number>();
 
     for (let index = 0; index < groups.length; index++) {
       const group = groups[index]!;
@@ -1959,7 +1963,12 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             }
             api.journals.invalidateListCache();
             api.transactions.invalidateListCache();
-            const ledger = await loadLedgerContext(api);
+            const ledger = await loadLedgerContext(api, () =>
+              recheckRunJournals(api.journals, runJournals, [transaction.date], ownConfirmed));
+            if (runJournals.disagree) {
+              notes.push(`Transaction ${transaction.id} held: two journal reads of this run show the same journal in different states (registered or deleted).`);
+              return undefined;
+            }
             const ledgerRows = ledger ? await api.transactions.listAll() : undefined;
             if (!ledger || !ledgerRows || typeof transaction.accounts_dimensions_id !== "number") {
               notes.push(`Transaction ${transaction.id} held: fresh ledger scan unavailable after waiting.`);
@@ -2093,6 +2102,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             if (freshInvoice.status !== "CONFIRMED" || registeredMaterialFingerprint(freshInvoice) !== registeredMaterial) {
               throw new TransactionMaterialDriftError(transaction.id!, ["purchase_invoice_material"]);
             }
+            ownConfirmed.add(transaction.id!);
             await api.transactions.confirm(transaction.id!, [{
               related_table: "purchase_invoices",
               related_id: invoiceId,

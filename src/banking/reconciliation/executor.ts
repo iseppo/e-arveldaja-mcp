@@ -1,4 +1,5 @@
 import { MAX_INTER_ACCOUNT_DATE_GAP_DAYS, RECONCILE_DEFAULT_MAX_DATE_GAP_DAYS, RECONCILE_WIDE_LEG_EXACT_DATE_GAP_DAYS } from "../../ledger-evidence/windows.js";
+import { recheckRunJournals, type RunJournalReads } from "../../receipts/journal-recheck.js";
 import type { ApiContext } from "../../tools/crud/shared.js";
 import { isLiveClient } from "../../api/clients.api.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, DIRECTION_TYPE_CONFLICT_NEXT_ACTION, DIRECTION_TYPE_CONFLICT_REASON, invoiceDirectionConflictText, saleCreditNoteNextAction, PARTLY_SETTLED_NEXT_ACTION, TransactionMaterialDriftError } from "../transaction-material-snapshot.js";
@@ -1063,7 +1064,8 @@ async function runPostConfirmLedgerChecks(
 
   let journals;
   try {
-    journals = await api.journals.listAllWithPostings();
+    // No write depends on this check, so an incremental refresh is enough.
+    journals = await api.journals.listAllWithPostings(undefined, { reportOnly: true });
   } catch {
     return {
       checked: 0,
@@ -2867,6 +2869,15 @@ export async function executeInterAccount(
   }
 
   const commands: ReconciliationExecutionCommand[] = [];
+  // The first recheck of this run reads the whole ledger, each later one the
+  // days around its pair again (accepted as in the CAMT and receipt imports).
+  const runJournals: RunJournalReads = { whole: {} };
+  const ownConfirmed = new Set<number>();
+  const recheckJournals = async (rows: readonly Transaction[]): Promise<Journal[] | undefined> => {
+    api.journals.invalidateListCache();
+    const journals = await recheckRunJournals(api.journals, runJournals, rows.map(row => row.date), ownConfirmed);
+    return runJournals.disagree ? undefined : journals;
+  };
   for (const action of match.confirmActions) {
     const needsClientUpdate = action.confirmedClientsId == null && companyClientsId != null;
     let clientWritten = false;
@@ -2971,8 +2982,9 @@ export async function executeInterAccount(
         const fresh = await api.transactions.get(action.confirmedTxId);
         if (!fresh || !isProjectTransaction(fresh)) return { outcome: "drift", error_code: "transaction_not_project" };
         const mirror = action.deleteTxId != null ? await api.transactions.get(action.deleteTxId) : undefined;
-        api.journals.invalidateListCache();
-        if (transferJournalClaimed(mirror ? [fresh, mirror] : [fresh], await api.journals.listAllWithPostings())) return {outcome: "drift", error_code: "transfer_journal_claimed"};
+        const ledger = await recheckJournals(mirror ? [fresh, mirror] : [fresh]);
+        if (!ledger) return {outcome: "drift", error_code: "ledger_reads_disagree"};
+        if (transferJournalClaimed(mirror ? [fresh, mirror] : [fresh], ledger)) return {outcome: "drift", error_code: "transfer_journal_claimed"};
         if (!(await verifyTransferMaterial(fresh))) return {outcome: "drift", error_code: "transaction_material_drift"};
         if (!fresh || !isProjectTransaction(fresh)) return { outcome: "drift", error_code: "transaction_not_project" };
         if (roundMoney(fresh.amount) !== roundMoney(action.confirmedNominalAmount)) return { outcome: "drift", error_code: "amount_changed" };
@@ -2989,6 +3001,7 @@ export async function executeInterAccount(
         try {
           await api.transactions.confirm(action.confirmedTxId, [distribution], { autoFixClientsId: false, expectedTransaction: sourceExpected(), expectedLinkedInvoices: {} });
           sourceConfirmed = true;
+          ownConfirmed.add(action.confirmedTxId);
           logAudit({
             tool: "reconcile_inter_account_transfers", action: "CONFIRMED", entity_type: "transaction",
             entity_id: action.confirmedTxId,
@@ -3029,8 +3042,8 @@ export async function executeInterAccount(
           if (!expected || source.status !== "CONFIRMED" || source.is_deleted || !compareBankTransactionMaterial(expected, {...source, status: expected.status!, items: []}).ok || expected.items.length) return {outcome: "drift", error_code: "confirmed_source_material_drift"};
           const [bankAccounts, accountDimensions] = await Promise.all([api.readonly.getBankAccounts({fresh:true}), api.readonly.getAccountDimensions({fresh:true})]);
           if (action.mappingMaterial !== transferMappingMaterial(bankAccounts, accountDimensions) || !verifyPairEvidence(source, fresh, bankAccounts, accountDimensions)) return {outcome: "drift", error_code: "bank_mapping_drift"};
-          api.journals.invalidateListCache();
-          const allJournals = await api.journals.listAllWithPostings();
+          const allJournals = await recheckJournals([source, fresh]);
+          if (!allJournals) return {outcome: "drift", error_code: "ledger_reads_disagree"};
           const journals = findRegistrationJournal(allJournals, action.confirmedTxId);
           if (journals.length !== 1) return {outcome: "drift", error_code: "registration_journal_unproven"};
           let journal = journals[0]!;

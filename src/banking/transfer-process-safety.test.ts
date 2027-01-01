@@ -17,7 +17,7 @@ function nativeGetSetup(itemPatch:Record<string,unknown>={},journalMode="valid")
   const item={id:14310640,accounts_id:1020,accounts_dimensions_id:12762251,relation_table:"accounts",relation_id:102012762251,
     amount:.03,base_amount:.03,is_deleted:false,clients_id:2025557,client_name:null,item_type:"accounts",item_subtype:null,
     item_number:null,item_date:null,item_sum:.03,item_currency:"EUR",journals_title:"Arvelduskontod",...itemPatch};
-  const journal:any={id:29608400,operation_type:"TRANSACTION",operations_id:14318149,registered:true,is_deleted:false,cl_currencies_id:"EUR",currency_rate:1,clients_id:2025557,postings:[
+  const journal:any={id:29608400,effective_date:"2026-10-18",operation_type:"TRANSACTION",operations_id:14318149,registered:true,is_deleted:false,cl_currencies_id:"EUR",currency_rate:1,clients_id:2025557,postings:[
     {accounts_id:1020,accounts_dimensions_id:12637392,type:"C",amount:.03,base_amount:.03,cl_currencies_id:"EUR"},
     {accounts_id:1020,accounts_dimensions_id:12762251,type:"D",amount:.03,base_amount:.03,cl_currencies_id:"EUR"},
   ]};
@@ -77,7 +77,7 @@ function setup(kind: "signed" | "native" | "fx" | "one_in" | "one_out" = "signed
   mirror=withSignedCamtMarker(mirror,"CRDT");
   let bankAccounts = [{accounts_dimensions_id:100,iban_code:"EE123456789012345678"},{accounts_dimensions_id:200,iban_code:"BE08905767222113"}];
   const dimensions=[{id:100,accounts_id:1020},{id:200,accounts_id:1020}];
-  const journal: any={id:811,operation_type:"TRANSACTION",operations_id:1,registered:true,is_deleted:false,postings:[
+  const journal: any={id:811,effective_date:"2026-10-01",operation_type:"TRANSACTION",operations_id:1,registered:true,is_deleted:false,postings:[
     {accounts_id:1020,accounts_dimensions_id:100,type:incoming?"D":"C",amount:100},
     {accounts_id:1020,accounts_dimensions_id:200,type:incoming?"C":"D",amount:100},
   ]};
