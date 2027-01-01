@@ -116,9 +116,10 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
     for (const row of purchaseOffsets) Object.assign(row, session.purchases.loaded.get(row.id!));
   }
   const tx = matchingControlTransactions(data.accounts, data.journals, data.sales, data.purchases, data.transactions ?? [], true);
-  // Month-end and aging verify the same payments in the same way.
+  // Month-end and aging verify the same payments in the same way. Not for a
+  // page: its lists may come from the cache, so it must not complete the check.
   const evidence = paymentEvidence(getBundleRecordIdentity().stableIdentity, data.journals);
-  const proofs = new Map(complete ? tx.map(t => [t.id!, evidence(t)] as const) : []);
+  const proofs = new Map(complete && !page ? tx.map(t => [t.id!, evidence(t)] as const) : []);
   for (const t of proofs.size ? tx : []) {
     if (t.items?.length || session.transactions.loaded.has(t.id!)) continue;
     const items = recallDetail<NonNullable<Transaction["items"]>>(api.transactions, paymentKey(t), proofs.get(t.id!));

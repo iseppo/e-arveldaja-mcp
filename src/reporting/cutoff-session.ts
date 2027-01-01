@@ -9,6 +9,8 @@ export interface BalanceRead {
   handle?: string;
   progress?: BalanceProgress;
   documentSource?: string;
+  /** The lists may come from the cache, so this call must not finish the check. */
+  interim?: boolean;
   retainForDocuments?: (source: string) => void;
 }
 export interface BalanceProgress {
@@ -51,9 +53,10 @@ function currentKey(handle: string) {
 /** Detail reads per call. */
 export const balanceBatch = 100;
 
-/** True when this continuation cannot finish the check, so its answer is only
- * progress. The lists may then come from the cache: the last call reads them
- * all again and refuses to finish when anything differs. */
+/** True when this continuation has more to read than one call may. Its lists
+ * may then come from the cache. Decide this once per call and pass it on as
+ * `BalanceRead.interim`: details remembered from another report can fill in the
+ * rest, and only a call that refreshed the lists may finish the check. */
 export function isInterimBalanceRead(handle: string | undefined): boolean {
   const session = handle === undefined ? undefined : sessions.get(currentKey(handle));
   return session !== undefined && session.expires > performance.now() && counts(session).remaining > balanceBatch;

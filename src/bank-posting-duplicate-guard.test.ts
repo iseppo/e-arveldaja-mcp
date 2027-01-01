@@ -197,12 +197,14 @@ describe("findDuplicatePostingsInJournals", () => {
 });
 
 describe("findDuplicateBankPostings", () => {
-  it("reads only the matching window before a write, and the reusable whole list for a preview", async () => {
+  it("reads only the matching window for a single entry, and otherwise one reusable whole list", async () => {
     const listAllWithPostings = vi.fn().mockResolvedValue([]);
     const api = { journals: { listAllWithPostings } };
-    await findDuplicateBankPostings(api, { ...baseCandidate, date: "2026-03-01" }, { windowDays: 3 });
+    await findDuplicateBankPostings(api, { ...baseCandidate, date: "2026-03-01" }, { windowDays: 3, windowOnly: true });
     expect(listAllWithPostings).toHaveBeenLastCalledWith({ start_date: "2026-02-26", end_date: "2026-03-04" });
-    await findDuplicateBankPostings(api, baseCandidate, { reportOnly: true });
+    await findDuplicateBankPostings(api, baseCandidate);
+    expect(listAllWithPostings).toHaveBeenLastCalledWith(undefined, { reportOnly: false });
+    await findDuplicateBankPostings(api, baseCandidate, { reportOnly: true, windowOnly: true });
     expect(listAllWithPostings).toHaveBeenLastCalledWith(undefined, { reportOnly: true });
   });
 

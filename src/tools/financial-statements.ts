@@ -13,7 +13,6 @@ import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalanceProgress, type Cutoff } from "../reporting/invoice-cutoff.js";
-import { isInterimBalanceRead } from "../reporting/cutoff-session.js";
 import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
 import { reviewDocuments, type DocumentReview } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
@@ -493,6 +492,7 @@ export async function loadMonthEndScan(
   hintMode: "standard" | "guided" | "off" = "standard",
   balanceHandle?: string,
   page: { offset?: number; source?: string } = {},
+  interimBalance = false,
 ): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; payrollRoutes: Map<number, PayrollRemainderRoute> }> {
   const dateFrom = `${month}-01`;
   const lastDay = getMonthLastDay(month);
@@ -502,7 +502,7 @@ export async function loadMonthEndScan(
   // answer that reviews documents reads full lists, as the direct attachment
   // audit does. A continuation that only reports progress may reuse them.
   const resumable = hintMode === "guided";
-  if (resumable && !isInterimBalanceRead(balanceHandle)) {
+  if (resumable && !interimBalance) {
     api.journals.invalidateListCache?.();
     api.transactions.invalidateListCache?.();
   }
@@ -524,7 +524,7 @@ export async function loadMonthEndScan(
     j.registered && !j.is_deleted && mayAffectCutoff(j.effective_date)));
   const balanceWarnings: string[] = [];
   const read: BalanceRead | undefined = hintMode === "guided"
-    ? { scope: `month_end|${dateTo}|${enableSales}`, handle: balanceHandle,
+    ? { scope: `month_end|${dateTo}|${enableSales}`, handle: balanceHandle, interim: interimBalance,
       documentSource: page.offset ? page.source : undefined } : undefined;
   if (!needsAging && read?.handle) {
     // The target or source lists changed since the pending read.

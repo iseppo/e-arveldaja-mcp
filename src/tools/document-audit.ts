@@ -53,11 +53,7 @@ export async function computeMissingDocuments(
 ): Promise<MissingDocumentsCore> {
   // Never `reportOnly`: whether `modified_since` returns a row whose document changed was not checked live.
   // Journals without documents
-  // Checked live 2027-01-01: for journals and transactions the API's date range
-  // returns exactly the rows the filters below keep. Invoices may not: these
-  // filters use create_date.
-  const range = { ...(date_from && { start_date: date_from }), ...(date_to && { end_date: date_to }) };
-  const allJournals = await api.journals.listAll(range);
+  const allJournals = await api.journals.listAll();
   const journalsWithout = allJournals.filter(j => {
     if (j.is_deleted) return false;
     if (date_from && j.effective_date < date_from) return false;
@@ -71,7 +67,7 @@ export async function computeMissingDocuments(
   });
 
   // Transactions without documents
-  const allTx = await api.transactions.listAll(range);
+  const allTx = await api.transactions.listAll();
   const txWithout = allTx.filter(tx => {
     if (tx.is_deleted) return false;
     if (date_from && tx.date < date_from) return false;

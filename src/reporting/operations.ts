@@ -112,7 +112,7 @@ class ReportingOperationsImpl implements ReportingOperations {
       this.api.purchaseInvoices.listAll(),
     ]);
     const dateWarnings: string[] = [];
-    const read: BalanceRead = { scope: `aging|${today}|${this.enableSales}`, handle: input.balanceHandle };
+    const read: BalanceRead = { scope: `aging|${today}|${this.enableSales}`, handle: input.balanceHandle, interim: input.interimBalance };
     const books = await loadCutoffBooks(this.api, this.enableSales ? allSales : null, allPurchases, undefined, dateWarnings, read);
     if (!read.progress && (!books || today > actualToday)) dateWarnings.push(...historicalAgingWarnings(input.asOfDate, actualToday));
     const payables = computeAgingSide(allPurchases, today, "supplier", dateWarnings, reconstructInvoices(books, allPurchases, false, today));
@@ -134,7 +134,7 @@ class ReportingOperationsImpl implements ReportingOperations {
     }
     const { scan, extras, warnings, dividendShaped, payrollRoutes } = await loadMonthEndScan(
       this.api, month, this.enableSales, "guided", input.balanceHandle,
-      { offset: input.documentOffset, source: input.documentSource });
+      { offset: input.documentOffset, source: input.documentSource }, input.interimBalance);
     const {
       unconfirmedJournals,
       unconfirmedTransactions: unconfirmedTx,

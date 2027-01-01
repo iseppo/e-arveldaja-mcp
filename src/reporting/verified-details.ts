@@ -12,7 +12,7 @@ import type { Journal, Transaction } from "../types/api.js";
 // again keeps the journal ID and number but always creates new posting IDs.
 // Without posting IDs there is no such proof and nothing is remembered.
 const maxBytes = 16 * 1024 * 1024;
-interface Memory { bytes: number; rows: Map<string, { evidence: string; json: string }> }
+interface Memory { bytes: number; rows: Map<string, { evidence: string; json: string; bytes: number }> }
 let memories = new WeakMap<ApiContext["transactions"], Memory>();
 
 /** For clear_cache and an explicit `fresh`: read every detail again. */
@@ -53,6 +53,6 @@ export function rememberDetail(connection: ApiContext["transactions"], key: stri
   const json = JSON.stringify(value);
   const bytes = Buffer.byteLength(json) + key.length + 128;
   if (!memory || memory.bytes + bytes > maxBytes) memories.set(connection, memory = { bytes: 0, rows: new Map() });
-  memory.bytes += bytes;
-  memory.rows.set(key, { evidence, json });
+  memory.bytes += bytes - (memory.rows.get(key)?.bytes ?? 0);
+  memory.rows.set(key, { evidence, json, bytes });
 }

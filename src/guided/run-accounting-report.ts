@@ -369,8 +369,9 @@ export function registerRunAccountingReportTool(
       // refreshing one company's report must not drop the other companies' caches.
       // A continuation that only reports progress keeps the lists it has just
       // read. The one that finishes the check refreshes them and compares.
+      const interimBalance = balanceRead && !args.fresh && isInterimBalanceRead(args.balance_handle);
       const refresh = args.fresh || (args.coverage === "complete" &&
-        !isYearCheckPage({ coverage: args.coverage, coverageHandle: args.coverage_handle, readPage: !!evidence || args.offset !== undefined })) || (balanceRead && !isInterimBalanceRead(args.balance_handle));
+        !isYearCheckPage({ coverage: args.coverage, coverageHandle: args.coverage_handle, readPage: !!evidence || args.offset !== undefined })) || (balanceRead && !interimBalance);
       if (args.fresh) forgetVerifiedDetails();
       const activeConnectionIndex = refresh ? options.getActiveConnectionIndex?.() : undefined;
       const cacheClear = refresh
@@ -378,7 +379,7 @@ export function registerRunAccountingReportTool(
         : undefined;
       const outcome = await operations.run({
         report: args.report as AccountingReportResult["report"],
-        balanceHandle: args.balance_handle,
+        balanceHandle: args.balance_handle, interimBalance,
         documentOffset: args.document_offset, documentSource: args.document_source,
         year: args.year,
         annualReview: args.annual_review, coverage: args.coverage, coverageHandle: args.coverage_handle,

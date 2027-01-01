@@ -350,16 +350,16 @@ export async function annotateDistinctSourceReferences(
 export async function findDuplicateBankPostings(
   api: { journals: { listAllWithPostings(range?: { start_date: string; end_date: string }, options?: { reportOnly?: boolean }): Promise<Journal[]> } },
   candidate: DuplicatePostingCandidate,
-  opts?: { windowDays?: number; amountTolerance?: number; preloadedJournals?: Journal[]; reportOnly?: boolean },
+  opts?: { windowDays?: number; amountTolerance?: number; preloadedJournals?: Journal[]; reportOnly?: boolean; windowOnly?: boolean },
 ): Promise<DuplicatePostingScanResult> {
   const windowDays = opts?.windowDays ?? DUPLICATE_SCAN_WINDOW_DAYS;
   try {
-    // The matcher looks only inside this window, so read no more than that. A
-    // preview keeps the whole list: the next previewed entry can reuse it.
+    // `windowOnly` is for a single entry: the matcher looks only inside this
+    // window. A caller that checks several entries shares one whole list.
     const window = { start_date: shiftIsoDate(candidate.date, -windowDays), end_date: shiftIsoDate(candidate.date, windowDays) };
-    const journals = opts?.preloadedJournals ?? await (opts?.reportOnly
-      ? api.journals.listAllWithPostings(undefined, { reportOnly: true })
-      : api.journals.listAllWithPostings(window));
+    const journals = opts?.preloadedJournals ?? await (opts?.windowOnly && !opts.reportOnly
+      ? api.journals.listAllWithPostings(window)
+      : api.journals.listAllWithPostings(undefined, { reportOnly: opts?.reportOnly === true }));
     const suspects = findDuplicatePostingsInJournals(journals, candidate, opts);
     return { scan_available: true, window_days: windowDays, suspects };
   } catch (err) {

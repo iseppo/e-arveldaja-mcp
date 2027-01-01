@@ -219,7 +219,7 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
     if (sizeLimit) break;
   }
   const unverifiedDetails = total - items.size - links.size;
-  if (session && read && unverifiedDetails > failures.size) {
+  if (session && read && (read.interim || unverifiedDetails > failures.size)) {
     pauseBalance(session, read, priorVerified, warnings, limited, sizeLimit);
     return;
   }

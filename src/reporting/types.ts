@@ -37,6 +37,8 @@ export interface RunAccountingReportInput {
   readonly coverage?: "sample" | "complete";
   readonly coverageHandle?: string;
   readonly balanceHandle?: string;
+  /** See `BalanceRead.interim`. */
+  readonly interimBalance?: boolean;
   readonly coverageBatchSize?: number;
   readonly readPage?: boolean;
   readonly period?: { from?: string; to?: string };

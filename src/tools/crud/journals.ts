@@ -354,7 +354,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
               suspects: [],
             }
           : await annotateDistinctSourceReferences(
-              await findDuplicateBankPostings(api, candidate),
+              await findDuplicateBankPostings(api, candidate, { windowOnly: true }),
               () => journalSourceReferenceIdentity(params.document_number, dim.dimensionId),
               () => api.transactions.listAll(),
             );

@@ -296,6 +296,45 @@ describe("run_accounting_report façade", () => {
         expect(last.value.balance_progress).toBeUndefined();
       } finally { await s.close(); }
     });
+    it.each([[may, june], [{ report: "aging", as_of_date: "2022-05-31" }, { report: "aging", as_of_date: "2022-06-30" }]])(
+      "never finishes from cached lists when another report verified the rest ($report)", async (args, other) => {
+        const s = await connect();
+        try {
+          const first = await s.call(args);
+          await s.finish(other);
+          s.lists["/purchase_invoices"].push({ ...s.lists["/purchase_invoices"][0], id: 2, number: "P2", status: "PROJECT" });
+          s.headers.push({ ...s.headers[0], id: 99001, status: "PROJECT" });
+          const next = await s.call({ ...args, balance_handle: first.value.balance_progress.balance_handle });
+          expect(next).toMatchObject({ lists: 0, details: [], value: { balance_progress: { status: "pending", remaining: 0 } } });
+          const last = await s.call({ ...args, balance_handle: next.value.balance_progress.balance_handle });
+          expect(last.lists).toBeGreaterThanOrEqual(3);
+          expect(last.value.balance_progress).toMatchObject({ status: "restart_required" });
+        } finally { await s.close(); }
+      });
+    it("finishes with one refreshing call when nothing changed", async () => {
+      const s = await connect();
+      try {
+        const first = await s.call(may);
+        await s.finish(june);
+        const next = await s.call({ ...may, balance_handle: first.value.balance_progress.balance_handle });
+        const last = await s.call({ ...may, balance_handle: next.value.balance_progress.balance_handle });
+        expect(last.value.balance_progress).toBeUndefined();
+        expect(open(last)).toBe(0);
+      } finally { await s.close(); }
+    });
+    it("does not complete a year check from a page, even when month_end verified the rest", async () => {
+      const s = await connect();
+      try {
+        const args = { report: "year_check", year: 2022, coverage: "complete" };
+        const first = await s.call(args);
+        const { coverage_handle, sources } = first.value.coverage;
+        expect(sources.transactions.pending).toBeGreaterThan(0);
+        await s.finish(may);
+        const page = await s.call({ ...args, coverage_handle, offset: 0 });
+        expect(page.value.coverage.status).not.toBe("complete");
+        expect(page.value.coverage.sources.transactions.pending).toBe(sources.transactions.pending);
+      } finally { await s.close(); }
+    });
     it("uses the verified payments in the year check and reads its pages without new full lists", async () => {
       const s = await connect();
       try {

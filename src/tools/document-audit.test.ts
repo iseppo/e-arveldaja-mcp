@@ -70,16 +70,6 @@ describe("find_missing_documents (extraction behavior-preserving)", () => {
     });
   });
 
-  it("asks the API for the dates only where its date filter means the same as ours", async () => {
-    const api = makeMissingApi();
-    await computeMissingDocuments(api, { date_from: "2026-03-01", date_to: "2026-03-31" });
-    const range = { start_date: "2026-03-01", end_date: "2026-03-31" };
-    expect(api.journals.listAll).toHaveBeenCalledWith(range);
-    expect(api.transactions.listAll).toHaveBeenCalledWith(range);
-    expect(api.purchaseInvoices.listAll).toHaveBeenCalledWith();
-    expect(api.saleInvoices.listAll).toHaveBeenCalledWith();
-  });
-
   it("computeMissingDocuments returns the UNWRAPPED core the tool wraps", async () => {
     const core = await computeMissingDocuments(makeMissingApi(), {});
     // Core is raw/unwrapped — no sandbox markers.
