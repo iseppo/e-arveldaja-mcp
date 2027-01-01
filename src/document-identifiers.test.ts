@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
-import { composeIBAN, getCountrySpecifications } from "ibantools";
+import { composeIBAN, countrySpecs, getCountrySpecifications } from "ibantools";
 import {
   extractRegistryCode,
   extractVatNumber,
@@ -212,16 +212,18 @@ describe("extractIban", () => {
   });
 
   it("extracts an IBAN of every country the IBAN validator knows, at that country's length", () => {
-    // Countries with national check digits reject this synthetic BBAN in the validator itself;
-    // they are covered by the real IBANs above. Every sample the validator accepts must be extracted.
+    // Countries with national check digits reject this synthetic BBAN in the validator itself
+    // (composeIBAN returns null); they are covered by the real IBANs above. Every other country
+    // must give a sample, and every sample the validator accepts must be extracted.
     const missed: string[] = [];
     let checked = 0;
     for (const [country, spec] of Object.entries(getCountrySpecifications())) {
       if (!spec.chars || !spec.bban_regexp) continue;
       // Smallest BBAN the country's format accepts: digits where it allows them, else letters.
-      const bban = spec.bban_regexp.replace(/^\^|\$$/g, "").replace(/\[([^\]]+)\]\{(\d+)\}/g, (_, cls: string, n: string) =>
+      const bban = spec.bban_regexp.replace(/^\^|\$$/g, "").replace(/\[([^\]]+)\](?:\{(\d+)\})?/g, (_, cls: string, n = "1") =>
         (cls.includes("0-9") ? "1" : "A").repeat(Number(n)));
       const iban = composeIBAN({ countryCode: country, bban });
+      if (iban === null && countrySpecs[country]?.bban_validation_func) continue;
       if (iban === null || iban.length !== spec.chars) missed.push(`${country}: no sample`);
       else if (isValidIban(iban)) {
         checked += 1;
@@ -230,6 +232,12 @@ describe("extractIban", () => {
     }
     expect(missed).toEqual([]);
     expect(checked).toBeGreaterThan(100);
+  });
+
+  it("extracts an Italian IBAN only when its check letter is right", () => {
+    expect(extractIban("IBAN IT60 X054 2811 1010 0000 0123 456")).toBe("IT60X0542811101000000123456");
+    // Y for X, with IBAN check digits that fit: only the check letter gives it away.
+    expect(extractIban("IBAN IT64 Y054 2811 1010 0000 0123 456")).toBeUndefined();
   });
 
   it("extracts an IBAN of a territory that uses its own country code (Åland, Réunion)", () => {
