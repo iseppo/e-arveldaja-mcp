@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, readFileSync, rmSync } from "fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import type { AccountDimension, Journal, Posting } from "../types/api.js";
@@ -103,6 +103,16 @@ describe("CAMT journal-review acknowledgements in the projection (#10b)", () => 
       skip_code: "camt_review_acknowledged", movement_identity: camtMovementIdentity(e),
       acknowledged_review: { review_code: "camt_journal_posting_review", journal_ids: [901] },
     }]);
+  });
+
+  it("sees acknowledgements that another server process saved after the first read", () => {
+    const refless = entry({ bank_reference: undefined });
+    camtReviewAcknowledgementStore.upsert([ackOf(refless, [901])]);
+    expect(camtReviewAcknowledgementStore.read()).toHaveLength(1);
+    const path = join(process.env.EARVELDAJA_RULES_DIR!, "camt-review-acknowledgements.json");
+    const [own] = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify([{ ...own, journal_ids: [902] }]));
+    expect(camtReviewAcknowledgementStore.read()).toMatchObject([{ journal_ids: [902] }]);
   });
 
   it("§3.8: a stored acknowledgement never skips an LHV MCP entry of the same movement", async () => {

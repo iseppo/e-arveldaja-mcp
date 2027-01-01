@@ -51,19 +51,22 @@ export interface ConditionalConnectionScopedBundleStore<T> extends ConnectionSco
 type Persisted<T> = T & { connectionIdentity?: string };
 
 /**
- * True when the store file exists; false only for genuine absence (ENOENT,
- * also a missing parent dir). Any other error (EACCES, ENOTDIR, …) throws:
+ * Which version of the store file is on disk; undefined only for genuine absence
+ * (ENOENT, also a missing parent dir). Any other error (EACCES, ENOTDIR, …) throws:
  * an inaccessible store is not an empty one (`existsSync` would say false).
+ * Every write replaces the file, so another process's write changes it too.
  */
-function storeFileExists(path: string): boolean {
+export function storeFileRevision(path: string): string | undefined {
   try {
-    statSync(path);
-    return true;
+    const { ino, mtimeNs, size } = statSync(path, { bigint: true });
+    return `${ino}:${mtimeNs}:${size}`;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
 }
+
+const storeFileExists = (path: string): boolean => storeFileRevision(path) !== undefined;
 
 export function createConnectionScopedBundleStore<T extends object>(options: {
   fileName: string;
@@ -148,9 +151,11 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     read() {
       const path = resolveBundleStorePath(options.fileName, "normal", options.besideRulesFile);
       if (!path) return null;
-      const key = `${path}\n${bundleRecordIdentityCacheKey()}`;
+      // Another server process can write the same file: a cached read must be of the file as it is now.
+      const revision = storeFileRevision(path);
+      const key = `${path}\n${bundleRecordIdentityCacheKey()}\n${revision ?? ""}`;
       if (cache && cache.key === key) return cache.value;
-      const value = storeFileExists(path) ? strip(readPersisted(path)) : [];
+      const value = revision !== undefined ? strip(readPersisted(path)) : [];
       cache = { key, value };
       return value;
     },
