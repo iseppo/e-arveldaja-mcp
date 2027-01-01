@@ -24,6 +24,7 @@ export interface YearCheckOptions {
   annualReview?: AnnualReviewInput;
   coverage?: "sample" | "complete";
   coverageHandle?: string;
+  coverageBatchSize?: number;
   readPage?: boolean;
   year: number;
   period?: { from?: string; to?: string };
@@ -54,7 +55,9 @@ function startSession(source: string): ReadSession {
 }
 
 async function fetchBatch<T extends { id?: number }>(session: ReadSession, state: DetailRows<T>, rows: T[],
-  limit: number, get: (id: number) => Promise<T>, merge: (header: T, detail: T) => T | DetailFailure) {
+  reads: DetailCoverage["detail_reads"], limit: number, get: (id: number) => Promise<T>,
+  merge: (header: T, detail: T) => T | DetailFailure) {
+  if (reads) limit = Math.min(limit, reads.total_limit - reads.attempted);
   // Give unattempted rows priority. A broken invoice cannot starve the next page.
   const unread = rows.filter(r => !state.loaded.has(r.id!));
   const pending = [...unread.filter(r => !state.failed.has(r.id!)),
@@ -64,6 +67,7 @@ async function fetchBatch<T extends { id?: number }>(session: ReadSession, state
     await Promise.all(pending.slice(n, n + 5).map(async row => {
       const id = row.id!;
       try {
+        if (reads) reads.attempted++;
         const detail = await get(id);
         const value = detail ? merge(row, detail) : "unavailable";
         if (typeof value === "string") { state.failed.set(id, value); return; }
@@ -96,7 +100,8 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
   // Count both requirements, but fetch each invoice at most once per pass.
   const candidates = complete ? [...new Set([...needItems, ...needOffsets])]
     : purchaseDetailPlan(data, purchaseDetailLimit);
-  let limited = await fetchBatch(session, session.purchases, candidates, page ? 0 : purchaseDetailLimit,
+  const reads = coverage.detail_reads;
+  let limited = await fetchBatch(session, session.purchases, candidates, reads, page ? 0 : reads?.per_source_limit ?? purchaseDetailLimit,
     id => api.purchaseInvoices.get(id), (header, detail) => {
       if (!needOffsets.has(header)) return mergePurchase(header, detail);
       if (detail.is_deleted) return "deleted";
@@ -109,9 +114,15 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
     coverage.sources.purchase_offsets = detailCounts(purchaseOffsets, session.purchases, i => Array.isArray(i.settlements));
     for (const row of purchaseOffsets) Object.assign(row, session.purchases.loaded.get(row.id!));
   }
+  const tx = matchingControlTransactions(data.accounts, data.journals, data.sales, data.purchases, data.transactions ?? [], true);
+  const missingTx = tx.filter(t => !t.items?.length && !session.transactions.loaded.has(t.id!));
   if (saleOffsets.length) {
-    const salesLimited = await fetchBatch(session, session.sales, saleOffsets.filter(i => i.settlements == null),
-      page || limited ? 0 : detailGetLimit, id => api.saleInvoices.get(id), (header, detail) => {
+    // Reserve room for transactions so repeated invoice failures cannot
+    // consume the entire call budget on every continuation.
+    const salesLimit = reads ? Math.min(reads.per_source_limit,
+      Math.max(0, reads.total_limit - reads.attempted - Math.min(missingTx.length, detailGetLimit))) : detailGetLimit;
+    const salesLimited = await fetchBatch(session, session.sales, saleOffsets.filter(i => i.settlements == null), reads,
+      page || limited ? 0 : salesLimit, id => api.saleInvoices.get(id), (header, detail) => {
         if (detail.is_deleted) return "deleted";
         const settlements = verifiedOffsets(header, detail);
         return settlements ? { ...header, settlements } : "mismatch";
@@ -130,8 +141,8 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
     }
   }
   if (data.transactions) {
-    const tx = matchingControlTransactions(data.accounts, data.journals, data.sales, data.purchases, data.transactions, true);
-    await fetchBatch(session, session.transactions, tx.filter(t => !t.items?.length), !complete || page || limited ? 0 : detailGetLimit,
+    await fetchBatch(session, session.transactions, missingTx, reads,
+      !complete || page || limited ? 0 : reads?.per_source_limit ?? detailGetLimit,
       id => api.transactions.get(id), (header, detail) => mergeControlTransaction(header, detail) ?? "mismatch");
     coverage.sources.transactions = detailCounts(tx, session.transactions, t => !!t.items?.length);
     data.transactions = data.transactions.map(t => session.transactions.loaded.get(t.id!) ?? t);
@@ -265,14 +276,20 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
     }
     coverage.source_fingerprint = source;
     coverage.coverage_handle = session.handle;
+    // Larger detail batches amortise the full header/rules check. Its scope
+    // and the worst-case call budget (four sources × 100) stay unchanged.
+    const size = input.coverageBatchSize;
+    const limit = size != null && Number.isInteger(size) && size >= detailGetLimit && size <= 200 ? size : detailGetLimit;
+    coverage.detail_reads = { per_source_limit: limit, total_limit: 4 * detailGetLimit, attempted: 0 };
     const required = all.filter(j => !j.is_deleted && j.effective_date <= asOf);
-    await fetchBatch(session, session.journals, required.filter(j => !j.postings?.length), page ? 0 : detailGetLimit,
+    await fetchBatch(session, session.journals, required.filter(j => !j.postings?.length), coverage.detail_reads, page ? 0 : limit,
       id => api.journals.get(id), mergeJournal);
     const counts = detailCounts(required, session.journals, j => !!j.postings?.length);
     coverage.sources.journals = counts;
     if (counts.pending || counts.unavailable) {
       updateStatus(coverage);
-      return { ...unavailable(year, asOf, "Kanderidade lugemine on pooleli. Jätka sama tunnusega."), coverage };
+      return { ...unavailable(year, asOf, "Kanderidade lugemine on pooleli. Jätka sama tunnusega."), coverage,
+        detail_get_limit: limit, purchase_detail_get_limit: limit };
     }
     for (const [i, j] of all.entries()) all[i] = session.journals.loaded.get(j.id!) ?? j;
   }
@@ -318,6 +335,7 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
   await supplement(api, data, coverage, session, page);
   const result = runYearCheck(data, coverage);
   result.coverage = coverage;
+  if (coverage.detail_reads) result.detail_get_limit = result.purchase_detail_get_limit = coverage.detail_reads.per_source_limit;
   if (complete && coverage.status === "complete" && result.ledger_fingerprint) result.open_balances = annualInvoiceBalances(data);
   if (input.annualReview) attachAnnualReview(result, data, input.annualReview, info?.invoice_company_name,
     getBundleRecordIdentity().stableIdentity);

@@ -71,6 +71,7 @@ class ReportingOperationsImpl implements ReportingOperations {
         }
         return ok(await loadYearCheck(this.api, { year, period, approved,
           annualReview: input.annualReview, coverage: input.coverage, coverageHandle: input.coverageHandle, readPage: input.readPage,
+          coverageBatchSize: input.coverageBatchSize,
           assetThreshold: input.assetThreshold, vatHistory: input.vatHistory }, this.enableSales));
       }
       case "trial_balance": return this.trialBalance(input);

@@ -20,6 +20,7 @@ import type { CheckResult, YearLedger } from "./types.js";
 export interface CheckDefinition {
   id: number;
   name: string;
+  nextEvidence: string;
   run: (data: YearLedger) => CheckResult;
   codes: Record<string, { priority: number; found: boolean }>;
   sources: (keyof YearLedger)[];
@@ -52,12 +53,14 @@ function periodReads(resolve: (data: YearLedger) => Set<number>, priorDays = 0):
 export const yearChecks: CheckDefinition[] = [
   {
     id: 1, name: "Pank ja kassa", run: checkBank,
+    nextEvidence: "Panga lõppsaldo väljavõttel ja kassa inventuuriakt.",
     sources: [...ledger, "transactions", "dimensions", "statements", "bankAccounts"],
     reads: data => ({ accounts: bankAccountIds(data), opening: true }),
     codes: { bank_balance: issue(3), unposted_bank_rows: issue(4), negative_cash: issue(3) },
   },
   {
     id: 2, name: "Topeltkirjendused", run: checkDuplicates,
+    nextEvidence: "Panga tehingutunnused, algdokumendid ja seotud kanded.",
     sources: [...ledger, "transactions", "purchases", "sales", "statements", "dimensions"],
     reads(data) {
       const accounts = duplicateAccountIds(data);
@@ -68,6 +71,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 3, name: "Makse saaja ja otstarve", run: checkPayments,
+    nextEvidence: "Maksekorraldus, saaja konto ja arve.",
     sources: [...ledger, "transactions", "dimensions", "clients", "purchases"],
     reads(data, active) {
       const accounts = paymentAccountIds(data);
@@ -79,11 +83,13 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 4, name: "Tulude ja kulude periood", run: checkCutoff,
+    nextEvidence: "Arveread ja üleandmise kuupäev või teenuse periood.",
     sources: [...ledger, "transactions", "purchases", "sales"], reads: periodReads(cutoffAccountIds, 45),
     codes: { period_mismatch: issue(3) },
   },
   {
     id: 5, name: "Tasumata arved", run: checkInvoices,
+    nextEvidence: "Saldokinnitused, tasaarvestused ja hilisemad maksed.",
     sources: [...ledger, "clients", "sales", "purchases", "transactions"],
     reads(data) {
       const accounts = invoiceAccountIds(data);
@@ -93,6 +99,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 6, name: "Käibemaks", run: checkVat,
+    nextEvidence: "KM-kohustuse ajalugu, ostu- ja müügiarved ning KMD-d.",
     sources: [...ledger, "sales", "purchases", "transactions", "clients", "vatHistory"],
     reads(data) {
       const accounts = vatAccountIds(data);
@@ -104,6 +111,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 7, name: "Majandusaasta lõpetamine", run: checkClosing,
+    nextEvidence: "Algbilanss, käibeandmik ja olemasolevad lõpetamiskanded.",
     sources: [...ledger, "dimensions", "profitAccountRule", "closeAccounts"],
     reads: (data, active) => ({
       accounts: new Set(data.accounts.map(a => a.id)), opening: true,
@@ -118,11 +126,13 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 8, name: "Kulude alusdokumendid", run: checkDocuments,
+    nextEvidence: "Kuludokument ja seos ettevõtlusega.",
     sources: [...ledger, "transactions", "purchases"], reads: periodReads(documentAccountIds),
     codes: { expense_document_review: issue(2) },
   },
   {
     id: 9, name: "Dividendid", run: checkDividends,
+    nextEvidence: "Kinnitatud aruanne, jaotamisotsus, maksed ja TSD.",
     sources: [...ledger, "legalForm", "approved", "profitAccountRule"],
     reads(data) {
       const accounts = dividendAccountIds(data, data.end);
@@ -141,6 +151,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 10, name: "Laenud ja ettemaksed", run: checkLoans,
+    nextEvidence: "Leping, maksegraafik ja saldo kinnitus.",
     sources: [...ledger, "dimensions", "clients", "legalForm"],
     reads(data, active) {
       const accounts = loanAccountIds(data);
@@ -151,6 +162,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 11, name: "Omakapital", run: checkEquity,
+    nextEvidence: "Registri kapitaliandmed, sissemaksed ja osanike otsused.",
     sources: [...ledger, "legalForm"],
     reads(data, active) {
       const accounts = equityAccountIds(data, data.end);
@@ -162,6 +174,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 12, name: "Põhivara", run: checkAssets,
+    nextEvidence: "Arvelevõtu alampiir, põhivarakaardid ja kulumiarvestus.",
     sources: [...ledger, "transactions", "purchases", "assetThreshold"],
     reads(data) {
       const accounts = assetAccountIds(data);
@@ -172,6 +185,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 13, name: "Töötasu ja maksud", run: checkPayroll, sources: ledger,
+    nextEvidence: "Palgaarvestus, TSD-d ja maksukonto saldo.",
     reads(data) {
       const accounts = payrollAccountIds(data);
       return { accounts, opening: true, valuation: (_,a) => accounts.has(a.id) };
@@ -180,6 +194,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 14, name: "Varud", run: checkStock, sources: ledger,
+    nextEvidence: "Inventuurileht, omahind ja allahindluste põhjendus.",
     reads(data) {
       const accounts = stockAccountIds(data);
       return { accounts, opening: true, valuation: (_,a) => accounts.has(a.id) };
@@ -188,6 +203,7 @@ export const yearChecks: CheckDefinition[] = [
   },
   {
     id: 15, name: "Sarnaste ostude kulukontod", run: checkClassification,
+    nextEvidence: "Võrreldavate ostude arveread ja kontode kasutamise reeglid.",
     sources: [...ledger, "purchases", "transactions"], reads: periodReads(classificationAccountIds),
     codes: { purchase_classification: issue(-1) },
   },

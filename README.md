@@ -14,6 +14,8 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 | [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) | Current balances and up to 90 days of activity. A full import requires the Wise **Transactions** CSV. |
 | [Lightyear](https://lightyear.com/docs/mcp/connect) | Account activity for trades, income and USD holdings. If you use Lightyear’s cost figures for sales, you also need its **Capital Gains** CSV. |
 
+> **Annual report review (0.77.0).** Compare a preview, transferred figures or filed rows, follow one difference through subtotals and check closing balances against documents. [Annual checklist](#annual-checklist) · [Lightyear annual review](#lightyear-annual-review).
+
 > **Continue FIFO after a period already booked (0.76.0).** Match the original Account Statement to fresh Lightyear activity and registered purchases. Review old differences and other holdings on a shared account before saving a starting point. [How to check the opening](#review-a-period-already-in-the-books).
 
 > **Review Lightyear income before confirming your opening balance (0.66.0).** Filter transactions by year or type, find related journal entries and check fees and withheld tax. If you’re upgrading from 0.64.x or earlier, confirm the opening balance for each Lightyear account before booking new transactions. Only transactions after the confirmed date can be booked by these tools. See the [changelog](CHANGELOG.md#0660---2026-12-27).
@@ -51,6 +53,33 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 > **Opening balances (algbilanss).** Balances and reports use the API's `INITIAL` journals automatically, with their original dates, clients and dimensions. No local import is needed. Draft, deleted or empty API openings are disclosed; multiple active openings require review. See the [changelog](CHANGELOG.md) for details.
 >
 > **Active development.** This package is under active development and has not seen extensive real-world testing yet. If you encounter a bug or unexpected behaviour, please let me know via [GitHub Issues](https://github.com/iseppo/e-arveldaja-mcp/issues) or email at indrek.seppo@gmail.com.
+
+### Annual checklist
+
+1. Use `year-end-check` with the actual financial period. For `run_accounting_report` use `report: "year_check"`, `coverage: "complete"`, `annual_review: {}` and follow the handle. Optional `coverage_batch_size` (100–200 per source, 100 by default, 400 total per call) trades longer calls for fewer list reloads. Restart after edits. Read `coverage_summary`, each check's gaps and `next_evidence` even when all data was read.
+2. Request `generate_annual_report_data` with `fresh: true` and `worksheet: {}`. Review `worksheet.preparation`. Inventory includes accounts with a nonzero opening or closing position in the listed balance sections. Check the year's result and omitted accounts separately. For evidence use the example below, replacing all values with owner-confirmed data. Signed amounts use worksheet signs. The difference is supplied minus ledger. A mismatch suppresses the distribution wording. Equal amounts cannot authenticate documents.
+
+```json
+{
+  "year": 2026,
+  "period_start": "2026-01-01",
+  "period_end": "2026-12-31",
+  "worksheet": {
+    "preparation": {
+      "company": "Example OÜ", "from": "2026-01-01", "to": "2026-12-31", "confirmed": true,
+      "balances": [{"account_id": 1020, "closing_eur": 150.25, "evidence": "December statement"}],
+      "management": {"operations": "Software maintenance"}
+    }
+  }
+}
+```
+
+3. Check `followup` against the bank and both subledgers. The 45-day review lists invoices currently unpaid or of unknown status and visible later links, up to five per invoice. Paid invoices without visible later links are omitted. Use `preparation.followup_offset` with `next_offset` for more. Restart after any change. Review missing transaction details in the complete year check. Today's status alone cannot establish the balance at year end.
+4. Review the financial summary, management facts, unanswered notes and the proposed allocation. Supply the actual document as normalized rows in `worksheet.rik`, including `stage` (draft, transferred or filed) and optional `emtak` entries with code and whole EUR amount. Review raw differences alongside `comparison.explanation`. A shared amount suggests a possible reclassification. Verify transactions and rounding before accepting it. Verify the filed document separately after transfer. This workflow never closes, signs or submits.
+
+### Lightyear annual review
+
+Pass `simulate_year` to `lightyear_portfolio_summary` with the same options as the monthly review. Use complete activity for the exact financial year, the preceding day's opening lots and USD balances and one cost method. A reviewed opening later than the required start prevents replay. The optional closing check needs full history from 2020. Compare debit and credit turnover and net cents in `reconciliation.financial_result` before revaluation. Check standalone entries, fair value, other providers and taxes separately. This is read-only.
 
 ## Disclaimer
 

@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.77.0] - 2027-01-01
+
+- **Trace annual report differences.** Compare a draft, transferred figures or a filed report. See source accounts, possible shifts between revenue and other income, EMTAK amounts, offsetting differences and linked subtotals. Keep raw differences visible.
+- **Review the closing file.** Compare balances with independent evidence, follow up on sales and purchases, list missing documents and management facts, and review the activity and distribution drafts. A balance discrepancy withholds the proposal text.
+- **Separate complete reads from completed checks.** See gaps, pending items, follow-up dates and the next evidence needed across the 15 checks. Larger optional batches reduce repeated list reads.
+- **Compare a full Lightyear financial year.** Check registered turnover, investment cost and financial results against a read-only replay before revaluation.
+
 ## [0.76.0] - 2027-01-01
 
 - **Start FIFO after a period already booked in e-arveldaja.** Compare complete Lightyear activity and the original Account Statement with registered purchases, sales and supporting records. The review shows unresolved history and requires an explanation for every difference, including amounts that cancel out. You can inspect the figures before deciding. Saving the approved opening leaves the old journals unchanged. The [Estonian guide](docs/lightyear-uleminek.md) is included in the package.

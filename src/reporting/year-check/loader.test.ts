@@ -8,6 +8,7 @@ import type { YearLedger } from "./types.js";
 import type { ApiContext } from "../../tools/crud-tools.js";
 import { ConnectionSwitchInterruptedError } from "../../connection-safety.js";
 import { loadYearCheck } from "./loader.js";
+import { projectYearCheck } from "./grouping.js";
 import { JournalDetailLimitError } from "../../api/journals.api.js";
 
 function fixture(data: YearLedger = capitalLedger("planted")) {
@@ -43,14 +44,14 @@ function purchaseBatch(count: number) {
   return { d, full, get, api };
 }
 
-function completeBatch(count: number) {
+function completeBatch(count: number, coverageBatchSize?: number) {
   const { d, get, api } = purchaseBatch(count);
   d.transactions = [];
   d.journals = d.journals.filter(j => j.operation_type !== "TRANSACTION");
   Object.assign(api.journals, { listAll: async () => d.journals });
   const run = (coverageHandle?: string, readPage = false) => loadYearCheck(api as unknown as ApiContext, {
     year: d.year, period: d.period, vatHistory: d.vatHistory, assetThreshold: d.assetThreshold,
-    coverage: "complete", coverageHandle, readPage,
+    coverage: "complete", coverageHandle, readPage, coverageBatchSize,
   }, true, d.asOf);
   return { d, get, api, run };
 }
@@ -67,6 +68,69 @@ it("uses the owner's exact short first year only if it includes the ledger start
 });
 
 describe("resumable details", () => {
+  it("halves eight list reads without changing final evidence or bypassing drift checks", async () => {
+    async function readAll(size: number) {
+      const { run, api, get, d } = completeBatch(701, size);
+      let result = await run();
+      for (let n = 1; n < 8 && result.coverage?.status === "pending"; n++) {
+        expect(result.coverage.detail_reads?.attempted).toBe(size);
+        result = await run(result.coverage.coverage_handle);
+      }
+      expect(result.coverage?.status).toBe("complete");
+      expect(api.saleInvoices.listAll).toHaveBeenCalledTimes(Math.ceil(701 / size));
+      expect(get).toHaveBeenCalledTimes(701);
+      expect(new Set(get.mock.calls.flat()).size).toBe(701);
+      return { result, run, d, get };
+    }
+    const normal = (await readAll(100)).result;
+    const { result, run, d, get } = await readAll(200);
+    expect(result.ledger_fingerprint).toBe(normal.ledger_fingerprint);
+    expect(result.checks).toEqual(normal.checks);
+    expect(result.findings).toEqual(normal.findings);
+    expect(result.open_balances).toEqual(normal.open_balances);
+    const handle = result.coverage!.coverage_handle!;
+    expect((await run(handle, true)).coverage?.detail_reads?.attempted).toBe(0);
+    d.journals[0].title = "Muudatus";
+    expect((await run(handle, true)).coverage?.status).toBe("restart_required");
+    expect(get).toHaveBeenCalledTimes(701);
+  });
+
+  it("bounds larger batches across all sources and resumes an outstanding sale offset", async () => {
+    const { d, api, run } = completeBatch(200, 200);
+    d.journals.push({ ...d.journals[0], id: 92200, operation_type: "SETTLEMENT",
+      effective_date: "2032-12-30", clients_id: d.sales![0].clients_id });
+    Object.assign(api.journals, { listAll: async () => d.journals.map((j, i) => i < 200 ? { ...j, postings: [] } : j),
+      get: async (id: number) => d.journals.find(j => j.id === id)! });
+    const saleGet = vi.fn(async () => ({ ...d.sales![0], settlements: [] }));
+    Object.assign(api.saleInvoices, { get: saleGet });
+    const a = await run();
+    expect(a.coverage).toMatchObject({ status: "pending", detail_reads: { attempted: 400, total_limit: 400 },
+      sources: { sales_offsets: { pending: 1 } } });
+    expect(saleGet).not.toHaveBeenCalled();
+    const b = await run(a.coverage!.coverage_handle);
+    expect(b.coverage).toMatchObject({ status: "complete", detail_reads: { attempted: 1 } });
+    expect(saleGet).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows gaps alongside findings and the remaining follow-up window after all details are read", async () => {
+    const { d, run } = completeBatch(1);
+    d.asOf = "2033-01-03";
+    d.vatHistory = undefined;
+    d.sales![0].gross_price = 987;
+    d.clients = null;
+    const partial = projectYearCheck(await run(), "compact", 0);
+    expect(partial.coverage_summary.read_status).toBe("incomplete");
+    d.clients = [];
+    const page = projectYearCheck(await run(), "compact", 0);
+    expect(page.checks).toHaveLength(15);
+    expect(Object.values(page.coverage_summary.check_counts).reduce((a,b) => a+b)).toBe(15);
+    expect(page.coverage_summary).toMatchObject({ read_mode: "complete", read_status: "complete",
+      followup_until: "2033-02-14", followup_through: "2033-01-03", followup_open: true });
+    expect(page.coverage_summary.gap_checks).toContain(6);
+    expect(page.checks.find(c => c.id === 6)?.next_evidence).toContain("KMD");
+    expect(page.checks.some(c => c.status === "found" && c.next_evidence)).toBe(true);
+  });
+
   it.each(["ENTRY", "INITIAL"] as const)("accepts a verified empty draft %s but keeps opening warnings", async operation_type => {
     const { d, api, run } = completeBatch(1);
     if (operation_type === "INITIAL") d.journals = d.journals.filter(j => j.operation_type !== "INITIAL");

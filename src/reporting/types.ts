@@ -35,6 +35,7 @@ export interface RunAccountingReportInput {
   readonly annualReview?: import("./annual-review.js").AnnualReviewInput;
   readonly coverage?: "sample" | "complete";
   readonly coverageHandle?: string;
+  readonly coverageBatchSize?: number;
   readonly readPage?: boolean;
   readonly period?: { from?: string; to?: string };
   /** aging only — the as-of cutoff date (YYYY-MM-DD, default today). */

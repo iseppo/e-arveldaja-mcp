@@ -10,7 +10,7 @@ import { savePeriods } from "../lightyear/cost-method-periods.js";
 import { reviewedLedgerDigest } from "../lightyear/coverage.js";
 import { parseActivity, type ActivityInput } from "../lightyear/mcp-activity.js";
 import { monthReference } from "../lightyear/movement-key.js";
-import { withDigest } from "../lightyear/numbers.js";
+import { baseNumber, withDigest } from "../lightyear/numbers.js";
 import { positionsDigest } from "../lightyear/positions.js";
 import type { Journal } from "../types/api.js";
 import type { LightyearMonthSimulationPayload, LightyearTradesPayload } from "./lightyear-investments.js";
@@ -106,6 +106,92 @@ beforeEach(() => {
   vi.setSystemTime(new Date(today + "T12:00:00Z"));
 });
 afterEach(forgetBooks);
+
+describe("Lightyear annual reconciliation", () => {
+  const as_of = "2025-12-31", date = "2026-12-31";
+  const prior = [twinDeposit("2025-12-01T10:00:00Z", 500),
+    twinConversion("2025-12-02T10:00:00Z", "EUR", 100, 125),
+    twinOrder("2025-12-03T10:00:00Z", "Buy", "SAP", 1, 10),
+    twinOrder("2025-12-04T10:00:00Z", "Buy", "SAP", 1, 30)];
+  const simulate_year = { ...args, as_of, lots: args.lots.map(lot => ({ ...lot, acquired_on: "2025-12-0" + (lot.reference === "A0" ? 3 : 4) })),
+    closing: { account_id, date, cash: cash(478, 135), holdings: [], savings: [] } };
+  const mcp_activity = { ...activity([sale, secondSale, income], prior), from: "2026-01-01", through: date, booked_through: "2027-01-12" };
+  const withChart = (j: Journal) => ({ ...j,
+    document_number: withDigest(baseNumber(j.document_number!), j.effective_date, j.postings, id => id < 2000) });
+  const annual = async () => {
+    vi.setSystemTime(new Date(mcp_activity.booked_through + "T12:00:00Z"));
+    const tool = setupPoolTool<LightyearMonthSimulationPayload>("lightyear_portfolio_summary",
+      { file_path: undefined, simulate_year, mcp_activity }, { fetch: rateFetch("1.25"), journals: [
+        { ...opening, effective_date: as_of }, withChart(saleGroup), withChart(receipt),
+      ] });
+    for (const account of await tool.api.readonly.getAccounts()) {
+      if (!account.account_type_est) account.account_type_est = account.id < 2000 ? "Varad"
+        : [8335, 8610].includes(account.id) ? "Kulud" : "Tulud";
+    }
+    return tool;
+  };
+  it("reconciles an October group, gross income and shared expense roles once across the year", async () => {
+    const tool = await annual(), before = tool.store.read();
+    const { payload } = await tool.run();
+    expect(payload).toMatchObject({ financial_year: { source: "calendar" }, reconciliation: {
+      status: "matches", entries: { matches: 3 }, investment_balance: { registered_cents: 0 }, broker_balance: { registered_cents: 58600 },
+      financial_result: { status: "matches", expected_net_cents: 8600, registered_net_cents: 8600, difference_cents: 0,
+        accounts: expect.arrayContaining([expect.objectContaining({ accounts_id: 8320, registered: { credit_cents: 1000, debit_cents: 0 } })]) },
+    } });
+    expect(tool.create).not.toHaveBeenCalled();
+    expect(tool.store.read()).toEqual(before);
+    expect(payload).not.toHaveProperty("plan_handle");
+    tool.ledger.set(3, { ...withChart(receipt), registered: false });
+    expect((await tool.run()).payload.reconciliation).toMatchObject({ status: "needs_review",
+      financial_result: { status: "needs_review", registered_net_cents: 7800, difference_cents: -800 } });
+  });
+  it("keeps a tax receivable out of net income and refuses to net an asset used as income", async () => {
+    const tool = await annual(), tax_account = 1390;
+    tool.ledger.set(3, withChart(posted(hand(3, "2026-10-07", posting(1120, 8), posting(tax_account, 2), posting(8320, -10)),
+      "IN-20261007T100000-DIVIDEND-USD-AMD")));
+    const options = { ...simulate_year, accounts: { ...accounts, tax_account } };
+    const { payload } = await tool.run({ simulate_year: options });
+    expect(payload.reconciliation.financial_result).toMatchObject({
+      status: "matches", expected_net_cents: 8800, registered_net_cents: 8800, difference_cents: 0,
+      accounts: expect.arrayContaining([expect.objectContaining({ accounts_id: tax_account, profit_and_loss: false,
+        registered: { credit_cents: 0, debit_cents: 200 } })]),
+    });
+    for (const account of await tool.api.readonly.getAccounts()) if (account.id === 8320) account.account_type_est = "Varad";
+    const changed = (await tool.run({ simulate_year: options })).payload;
+    expect(changed.reconciliation.financial_result).toMatchObject({ status: "unverified", check_accounts: [8320] });
+    expect(changed.reconciliation.financial_result).not.toHaveProperty("registered_net_cents");
+  });
+  it("retains offsetting result turnover and excludes an independent journal on the same income account", async () => {
+    const tool = await annual();
+    tool.ledger.set(7, hand(7, "2026-06-15", posting(1550, 0.01), posting(8330, -0.01)));
+    tool.ledger.set(8, hand(8, "2026-11-15", posting(1550, -0.01), posting(8330, 0.01)));
+    tool.ledger.set(9, hand(9, "2026-11-15", posting(1020, 250), posting(8330, -250)));
+    expect((await tool.run()).payload.reconciliation).toMatchObject({ status: "needs_review", financial_result: {
+      status: "needs_review", difference_cents: 0, accounts: expect.arrayContaining([expect.objectContaining({
+        accounts_id: 8330, matches: false, registered: { debit_cents: 1, credit_cents: 8001 },
+      })]),
+    } });
+  });
+  it("rejects partial, conflicting and mixed-method simulations", async () => {
+    const tool = await annual();
+    const refused = { category: "lightyear_simulation_refused" };
+    expect((await tool.run({ mcp_activity: { ...mcp_activity, through: "2026-11-30" },
+      simulate_year: { ...simulate_year, closing: undefined } })).payload).toMatchObject(refused);
+    expect((await tool.run({ simulate_month: args })).payload).toMatchObject(refused);
+    savePeriods([{ method: "weighted_average", from: null }], new Date().toISOString());
+    expect((await tool.run()).payload).toMatchObject(refused);
+  });
+  it("uses a native non-calendar close instead of a calendar approximation", async () => {
+    const tool = await annual(), from = "2026-02-01", to = "2027-01-31", booked_through = "2027-02-12";
+    vi.setSystemTime(new Date(booked_through + "T12:00:00Z"));
+    tool.ledger.set(7, { ...hand(7, to, posting(9000, 86), posting(2970, -86)),
+      operation_type: "YEAR_CLOSING", title: "Tulemus (periood: 01.02.2026-31.01.2027)" });
+    const { payload } = await tool.run({ mcp_activity: { ...mcp_activity, from, through: to, booked_through },
+      simulate_year: { ...simulate_year, as_of: "2026-01-31", closing: { ...simulate_year.closing, date: to } } });
+    expect(payload).toMatchObject({ financial_year: { from, to, source: "native_close" },
+      reconciliation: { status: "matches", financial_result: { registered_net_cents: 8600 } } });
+  });
+});
 
 describe("Lightyear registered close comparison", () => {
   it("checks EUR and USD cash and savings, exact quantities and FIFO costs against independent postings", async () => {

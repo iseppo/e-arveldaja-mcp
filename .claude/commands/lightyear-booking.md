@@ -29,7 +29,7 @@ Canonical workflow source: workflows/lightyear-booking.md
 ## Read-only Lightyear review
 
 Verify company, account and period. Ask if ambiguous.
-- Connected: use authorised listAccounts. Check balances by currency or page through listActivity. For ledger comparison use `lightyear_portfolio_summary` with `simulate_month` and verified opening figures and accounts. For a reviewed shared balance read from 2020-01-01. Supply only independent later bank entries for other holdings in `simulate_month.unrelated_journal_ids`. Report any deficit as `needs_review` with the raw balance. If disconnected, offer [Lightyear’s setup guide](https://lightyear.com/docs/mcp/connect). The owner connects Lightyear’s official MCP separately and grants read access.
+- Connected: use authorised listAccounts, balances by currency and paged listActivity. Compare via `lightyear_portfolio_summary` with verified opening figures and accounts. Use `simulate_month` or `simulate_year` (full fiscal year, prior-day lots and USD balances, one method, before revaluation). For reviewed shared balances read from 2020-01-01. Only independent later bank entries for other holdings belong in `simulate_month.unrelated_journal_ids`. Show deficits as `needs_review` with raw balance. If disconnected, offer [Lightyear’s setup guide](https://lightyear.com/docs/mcp/connect). Owner grants read access separately.
 - CSV: offline, read only the authorised local file. Otherwise `parse_lightyear_statement` may query ECB and ledger.
 
 Report coverage and gaps. No closed month or ledger required. Never place orders or change the account. Stop before booking.

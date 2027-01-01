@@ -143,11 +143,16 @@ describe("year_check over MCP", () => {
       expect(auto.isError).not.toBe(true);
       expect(calls).toContain("GET /vat_info");
       if (toolProfile === "guided") {
-        const complete = await call({ ...inputs, coverage: "complete", annual_review: {} });
+        expect((await call({ ...inputs, coverage_batch_size: 200 })).isError).toBe(true);
+        expect((await call({ ...inputs, coverage: "complete", coverage_batch_size: 201 })).isError).toBe(true);
+        const complete = await call({ ...inputs, coverage: "complete", coverage_batch_size: 200, annual_review: {} });
         expect(complete.isError).not.toBe(true);
         const result = parseToolPayload<YearCheckPayload>((complete.content as { text: string }[])[0].text);
         expect(result.annual_review?.filing_verified).toBe(false);
         expect(result.coverage?.status).toBe("complete");
+        expect(result.coverage?.detail_reads?.per_source_limit).toBe(200);
+        expect(result.coverage_summary).toMatchObject({ read_status: "complete", followup_open: false });
+        expect(result.checks.find(c => c.id === 5)?.next_evidence).toContain("Saldokinnitused");
         const followup = await call({ ...inputs, coverage: "complete", coverage_handle: result.coverage?.coverage_handle,
           annual_review: { scope: result.annual_review?.scope, previous: result.annual_review?.checkpoint,
             andmesild: { from: "2017-01-01", to: "2017-12-31", transferred_on: "2018-01-09",

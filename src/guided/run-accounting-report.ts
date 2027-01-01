@@ -234,6 +234,7 @@ interface ReportArgs {
   annual_review?: AnnualReviewInput;
   coverage?: "sample" | "complete";
   coverage_handle?: string;
+  coverage_batch_size?: number;
   evidence_finding_id?: number;
   evidence_offset?: number;
   evidence_fingerprint?: string;
@@ -269,6 +270,7 @@ export function registerRunAccountingReportTool(
       offset: z.number().int().nonnegative().optional().describe("year_check findings: pass next_offset to continue."),
       coverage: z.enum(["sample", "complete"]).optional().describe("year_check only. Default sample. Complete reads bounded batches. Reuse coverage_handle with unchanged inputs until no pending details remain."),
       coverage_handle: z.string().uuid().optional().describe("year_check complete only. Repeat coverage.coverage_handle to resume. For finding pages also pass offset. Restart without handle after web edits."),
+      coverage_batch_size: z.number().int().min(100).max(200).optional().describe("year_check complete only. Detail GETs per source per call (default 100, up to 400 total). Larger batches reduce list reloads but take longer per call."),
       evidence_finding_id: z.number().int().positive().optional().describe("year_check only. Read one finding's complete reference list from the beginning. Pass evidence_fingerprint."),
       evidence_offset: z.number().int().nonnegative().optional().describe("year_check evidence.next_offset, independent of finding offset."),
       evidence_fingerprint: z.string().regex(/^[a-f0-9]{16}$/).optional().describe("ledger_fingerprint from the year_check finding page."),
@@ -288,9 +290,12 @@ export function registerRunAccountingReportTool(
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
       const evidence = args.evidence_finding_id !== undefined;
-      if (args.report !== "year_check" && (args.annual_review || args.coverage || args.coverage_handle ||
+      if (args.report !== "year_check" && (args.annual_review || args.coverage || args.coverage_handle || args.coverage_batch_size != null ||
         evidence || args.evidence_offset != null || args.evidence_fingerprint)) {
         return textResult({ error: "These options require year_check.", category: "invalid_report_options" }, true);
+      }
+      if (args.coverage_batch_size != null && args.coverage !== "complete") {
+        return textResult({ error: "coverage_batch_size requires complete coverage.", category: "invalid_coverage" }, true);
       }
       if ((args.coverage_handle && args.coverage !== "complete") ||
         (args.coverage === "complete" && (evidence || (args.offset ?? 0) > 0) && !args.coverage_handle)) {
@@ -339,7 +344,7 @@ export function registerRunAccountingReportTool(
         report: args.report as AccountingReportResult["report"],
         year: args.year,
         annualReview: args.annual_review, coverage: args.coverage, coverageHandle: args.coverage_handle,
-        readPage: evidence || args.offset !== undefined,
+        readPage: evidence || args.offset !== undefined, coverageBatchSize: args.coverage_batch_size,
         vatHistory, assetThreshold: args.asset_threshold_eur,
         ...(approved ? { approved: {
           reportYear: Number(approved.report_end.slice(0, 4)), reportEnd: approved.report_end,

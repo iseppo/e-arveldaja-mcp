@@ -2,12 +2,12 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 55915,
+    "toolsListBytes": 56151,
     "descriptionsBytes": 5395,
-    "inputSchemasBytes": 45650,
+    "inputSchemasBytes": 45886,
     "largestTool": {
       "name": "run_accounting_report",
-      "bytes": 10865
+      "bytes": 11101
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 8931,
@@ -1670,6 +1670,12 @@
               "complete"
             ],
             "type": "string"
+          },
+          "coverage_batch_size": {
+            "description": "year_check complete only. Detail GETs per source per call (default 100, up to 400 total). Larger batches reduce list reloads but take longer per call.",
+            "maximum": 200,
+            "minimum": 100,
+            "type": "integer"
           },
           "coverage_handle": {
             "description": "year_check complete only. Repeat coverage.coverage_handle to resume. For finding pages also pass offset. Restart without handle after web edits.",

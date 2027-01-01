@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { isIsoCalendarDate } from "../financial-period.js";
+import { preparationSchema } from "./annual-preparation-input.js";
 
 const text = z.string().trim().min(1).max(240);
 const date = z.string().refine(isIsoCalendarDate);
@@ -16,6 +17,7 @@ const note = z.enum(["policies", "employees", "related_parties", "guarantees", "
   "going_concern", "management_pay", "loans", "commitments", "share_capital", "inventory", "fixed_assets"]);
 const code = z.string().regex(/^\d{4,5}$/);
 export const worksheetSchema = z.object({
+  preparation: preparationSchema.optional(),
   profile: z.object({
     legal_form: z.enum(["OU", "other"]).optional(),
     standard: z.enum(["EFS", "other"]).optional(),
@@ -34,6 +36,9 @@ export const worksheetSchema = z.object({
     rows: z.array(z.object({ id: identifier, amount: money, correction: correction.optional() }).strict()).min(1).max(400),
   }).strict().optional(),
   rik: z.object({ ...source, taxonomy: identifier,
+    stage: z.enum(["draft", "transferred", "filed"]).optional().describe("Owner-identified version: preview, transferred to RIK, or filed report. Never infer filing from a transfer."),
+    emtak: z.array(z.object({ code, amount: z.number().int().min(-1e12).max(1e12) }).strict()).min(1).max(400)
+      .optional().describe("Sales by EMTAK from this same document, one signed whole EUR amount per code."),
     rows: z.array(z.object({ id: identifier, amount: z.number().int().min(-1e12).max(1e12),
       comparative: z.number().int().min(-1e12).max(1e12).optional() }).strict()).min(1).max(400),
   }).strict().optional(),

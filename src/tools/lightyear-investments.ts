@@ -625,28 +625,32 @@ export function registerLightyearTools(
   registerLightyearFxRevaluation(server, context);
 
   registerTool(server, "lightyear_portfolio_summary",
-    "Estimate Lightyear holdings at weighted average cost (WAC). This estimate cannot verify booked values. Use simulate_month for a read-only comparison with registered entries and optional closing balances. Use compare_cost_methods for exact FIFO and weighted average holdings and results. For sales use book_lightyear_trades with reconciled fifo or weighted_average lots, or the broker's gains CSV if applicable.",
+    "Estimate Lightyear holdings at weighted average cost (WAC). This estimate cannot verify booked values. Use simulate_month or simulate_year for a read-only comparison with registered entries and optional closing balances. Use compare_cost_methods for exact FIFO and weighted average holdings and results. For sales use book_lightyear_trades with reconciled fifo or weighted_average lots, or the broker's gains CSV if applicable.",
     {
       file_path: z.string().optional().describe(`AccountStatement path/base64 input. ${INLINE_INPUT_LIMIT_NOTE} Provide exactly one of file_path, file_ref or mcp_activity.`),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
-      mcp_activity: activitySchema.optional().describe("Instead of the file: the whole history from 2020-01-01, or the simulation period with simulate_month."),
+      mcp_activity: activitySchema.optional().describe("Instead of the file: the whole history from 2020-01-01, or the simulation period with simulate_month or simulate_year."),
+      simulate_year: simulateMonthSchema.optional().describe("Read-only annual comparison of entries, financial results and investment cost before revaluation. Set mcp_activity.from and through to the full financial year, booked_through to today UTC. Supply the preceding day's opening lots and USD balances. Add closing with full history for cash and quantities. Omit simulate_month and compare_cost_methods."),
       simulate_month: simulateMonthSchema.optional().describe("Read-only simulation from fresh MCP pages for one month or a from/through window within it. Supply the preceding day's opening lots and USD balances. Compares registered postings and investment cost. Add closing with full history for cash and quantities. No confirmation or booking. Omit compare_cost_methods."),
       compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete history from the first purchase. Needs mcp_activity or the original file with the dates in its name, not base64. Kept USD is valued with ECB rates. Returns only this comparison and refuses incomplete history."),
     },
     { ...readOnly, openWorldHint: true, title: "Lightyear Portfolio Summary" },
-    async ({ file_path, file_ref, mcp_activity, compare_cost_methods, simulate_month }) => {
+    async ({ file_path, file_ref, mcp_activity, compare_cost_methods, simulate_month, simulate_year }) => {
       const { activity, input: activityInput, activity_ref, failure } = await readActivity(api, runtimeSafetyContext, mcp_activity);
       if (mcp_activity !== undefined && (!activity || file_path !== undefined || file_ref !== undefined)) {
         return planErrorResult("lightyear_activity_review", (failure ? `${failure.code}: ${failure.reason} ` : "") + "Omit files. " + activityHelp);
       }
-      if (simulate_month !== undefined) {
-        const options = simulateMonthSchema.safeParse(simulate_month);
+      if (simulate_month !== undefined || simulate_year !== undefined) {
+        const options = simulateMonthSchema.safeParse(simulate_year ?? simulate_month);
         const refused = (reason: string) => planErrorResult("lightyear_simulation_refused", reason);
+        if (simulate_month !== undefined && simulate_year !== undefined) return refused("Choose only one simulation period.");
         if (!activity || !activityInput || !activity_ref || !options.success || compare_cost_methods !== undefined)
-          return refused("Supply mcp_activity and simulate_month with opening lots, USD balances and accounts. Omit files and compare_cost_methods.");
+          return refused("Supply mcp_activity and simulate_month or simulate_year with opening lots, USD balances and accounts. Omit files and compare_cost_methods.");
         try {
-          const result = await simulateMonth(context, { activity, input: activityInput, activity_ref }, options.data);
-          if (mcpPayloadBytes(result) > RESPONSE_BUDGETS.normal.hard) return refused("Simulation too large. Use a shorter window and its exact opening.");
+          const result = await simulateMonth(context, { activity, input: activityInput, activity_ref }, options.data, simulate_year !== undefined);
+          if (mcpPayloadBytes(result) > RESPONSE_BUDGETS.normal.hard) return refused(simulate_year !== undefined
+            ? "Annual comparison exceeds the response limit. Use simulate_month with exact openings for separate monthly checks."
+            : "Simulation too large. Use a shorter window and its exact opening.");
           return { content: [{ type: "text", text: toMcpJson(result) }] };
         } catch (error) {
           if (error instanceof CostBasisError) return refused(error.message);

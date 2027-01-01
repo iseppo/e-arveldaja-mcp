@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
+import { readCurrentYearProfitAccountRule } from "../accounting-rules.js";
+import { FinancialPeriodError, resolveFinancialPeriod, unreadableCloses, type FinancialPeriod } from "../financial-period.js";
+import { resolveCloseAccounts } from "../year-end-closing-journal.js";
 import { addUtcDays } from "../date-utils.js";
 import { sandboxExternalText } from "../external-text-renderer.js";
 import { evidenceDigest, factsOf, openWrites, type StartFact } from "../lightyear/account-facts.js";
@@ -89,11 +92,11 @@ function checkedAllocation(start: StartFact | undefined, { activity, input }: Re
 
 /** Project the entire statement once. Actual ledger coverage is a separate column,
  * never a second set of inputs to the simulated USD pool or positions. */
-export async function simulateMonth({ api, deps }: LightyearToolContext, reading: Reading, options: z.infer<typeof simulateMonthSchema>) {
+export async function simulateMonth({ api, deps }: LightyearToolContext, reading: Reading, options: z.infer<typeof simulateMonthSchema>, annual = false) {
   const { rows, evidence, period: { from, to } } = reading.activity;
   const { as_of, lightyear_account, usd_cents, usd_carrying_eur_cents, method, lots, reporting_method, accounts } = options;
-  if (!evidence.current_coverage || from.slice(0, 7) !== to.slice(0, 7) || as_of !== addUtcDays(from, -1))
-    throw new CostBasisError("Pass fresh activity pages through today UTC for a single month or part of it ending before today. Set as_of to the preceding day.");
+  if (!evidence.current_coverage || (!annual && from.slice(0, 7) !== to.slice(0, 7)) || as_of !== addUtcDays(from, -1))
+    throw new CostBasisError("Pass fresh activity pages through today UTC for the requested period ending before today. Set as_of to the preceding day.");
   if (rows.some(row => parseLightyearDate(row.date) < from))
     throw new CostBasisError("A late settlement predates the opening. Check the opening and include that movement in its own period.");
   validateOpeningLots(options);
@@ -133,6 +136,25 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
   if (review && review.account_digest !== evidence.account_digest)
     throw new CostBasisError("Use the same Lightyear account as the reviewed opening.");
   const ledger = await api.journals.listAllWithPostings(undefined, { fresh: true });
+  let financialYear: FinancialPeriod | undefined;
+  if (annual) {
+    // Infer the year from the same ledger as the comparison. A partial window
+    // must not become a financial year simply by passing its dates as overrides.
+    const ids = resolveCloseAccounts(chart, undefined, readCurrentYearProfitAccountRule());
+    if (unreadableCloses(ledger, ids).length) throw new CostBasisError("Check unreadable closing entries before annual reconciliation.");
+    try {
+      financialYear = resolveFinancialPeriod({ year: Number(to.slice(0, 4)), journals: ledger, accounts: ids });
+    } catch (error) {
+      if (error instanceof FinancialPeriodError) throw new CostBasisError("Check the financial year in the annual report before replaying Lightyear.");
+      throw error;
+    }
+    if (from !== financialYear.from || to !== financialYear.to)
+      throw new CostBasisError(`Use the entire resolved financial year ${financialYear.from} through ${financialYear.to}.`);
+    const periods = storedPeriods();
+    if (periods.some(p => (p.mixed_until && p.mixed_until >= from) || (p.from && p.from > from && p.from <= to)) ||
+        (periods.length && periodAt(periods, from)?.method !== method))
+      throw new CostBasisError("A single cost method must agree with the saved method throughout the year. Review the method periods.");
+  }
   const comparison = await openingCoverage({ api, scope, rows, journals: ledger, reading: { rows, from, through: to },
     chart, dimensions, fresh: true, ecb: deps.ecb });
   if (comparison.evidence.unread.length || comparison.coverage.issue || comparison.coverage.accountConflict || openWrites(ledger, coveredAccounts(chart)).open.length)
@@ -146,12 +168,12 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
     opening_lots: { method, as_of, lots, reconciliation_id: "SIMULATION" },
     reporting_method, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
   });
-  return simulationPage(reading, { ...options, accounts: resolved }, { ...comparison, ledger, allocation }, result, api.journals.connectionFingerprint);
+  return simulationPage(reading, { ...options, accounts: resolved }, { ...comparison, ledger, allocation }, result, api.journals.connectionFingerprint, financialYear);
 }
 
 function simulationPage({ activity, input, activity_ref }: Reading, options: z.infer<typeof simulateMonthSchema>,
   comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[]; allocation: ReturnType<typeof checkedAllocation> }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
-  connection: string) {
+  connection: string, financialYear?: FinancialPeriod) {
   const { page = 1, as_of, method, reporting_method } = options;
   const { rows, evidence, period: { from, to } } = activity;
   const { coverage, ledger, allocation } = comparison;
@@ -166,6 +188,7 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
   const holdings = complete ? holdingsFromLots(closing) : [];
   const list = movements(rows, comparison.rates);
   const { checks, reconciliation, corrections } = compareClosing({ activity, input, ledger, coverage, projected, movements: list, allocation,
+    annual: financialYear && { journals: result.journals, chart: comparison.chart },
     banks: comparison.scanAvailable ? comparison.banks : new Set<string>(), monthly: { account: options.lightyear_account, reporting_method, commands: result.trades.commands,
       verifiedPrefix: allocation?.verifiedPrefix, complete: complete && to <= cutoff },
     accounts: options.accounts, provisional: to > cutoff, closing: options.closing, simulated: complete ? { holdings, pool: balance } : undefined });
@@ -190,8 +213,8 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
   const slice = <T>(list: T[]) => list.slice((page - 1) * PAGE, page * PAGE);
   return {
     status: "simulation_only" as const, from, to, as_of, method, reporting_method, activity_ref, reused_activity: !!activity.cached,
-    reconciliation,
-    comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined },
+    reconciliation, ...(financialYear && { financial_year: financialYear }),
+    comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined, financialYear },
       reviewedLedgerDigest(ledger, comparison.start, to, options.accounts), allocation, reconciliation, checks, corrections,
       [...brokerSnapshot(comparison.evidence)], result.journals, result.trades.cost_basis?.closing_sha256, balance.usd_cents, balance.eur_cents,
       items.map(item => [item.coverage, item.journal_ids, item.journal_count]), result.reviews.map(r => [r.reference, r.status])]),

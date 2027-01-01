@@ -17,6 +17,7 @@ import { loadMutant } from "../__fixtures__/boundary-mutation.js";
 import type { CashFlowAccountReview, SaveAnnualReportAccountRulePayload, YearEndClosePreview } from "./annual-report.js";
 import type { AnnualReportWorksheet } from "./annual-report.js";
 import { worksheetSchema } from "../reporting/annual-worksheet-input.js";
+import { invoiceFollowup } from "../reporting/annual-preparation.js";
 import { makePosting, makeJournal } from "../__fixtures__/accounting.js";
 import {
   getCashFlowCategoryRule, getLiabilityClassificationRule, initAccountingRulesConnection, resetAccountingRulesCache,
@@ -527,6 +528,47 @@ describe("buildAnnualReportData", () => {
       { id: "Other", amount: 17 }] };
   const taxonomy = { version: "2025", mappings: [{ id: "assets", concept: "Assets" }, { id: "revenue", concept: "Revenue" },
     { id: "bank", concept: "Cash" }], details: [{ id: "bank", parent: "current_assets", accounts: [1020] }] };
+  it("compares documented balances once per account and keeps management text sandboxed", async () => {
+    const preparation = { company: "Test Co", from: rik.from, to: rik.to, confirmed: true,
+      balances: [{ account_id: 1020, closing_eur: 219.99, evidence: "December statement" }],
+      management: { operations: "Owner activity" } };
+    const run = (input: unknown) => buildAnnualReportData(createApi(makeM20BaseJournals()), 2025, undefined, undefined,
+      worksheetSchema.parse({ preparation: input, allocation: { dividends: 1, reserve: 0 }, taxonomy, rik: { ...rik, stage: "filed" } }));
+    const sheet = (await run(preparation)).worksheet as AnnualReportWorksheet;
+    const plan = sheet.preparation;
+    expect(plan.inventory[0].accounts[0]).toMatchObject({ account_id: 1020, opening_eur: 150,
+      closing_eur: 220, difference_eur: -0.01, status: "difference" });
+    expect(plan.balance_differences).toEqual([1020]);
+    expect(plan.checklist[2].proposal_available).toBe(false);
+    expect(sheet.allocation_draft.proposal_et).toBeNull();
+    expect(plan.missing.account_evidence).not.toContain(1020);
+    expect(plan.missing.management).not.toContain("operations");
+    expect(plan.activity.sections[0].owner_text).toContain("Owner activity");
+    expect(plan.activity.sections[0].owner_text).not.toBe("Owner activity");
+    expect(plan.checklist.at(-1)?.action_et).toContain("Ära esita uuesti");
+    await expect(run({ ...preparation, company: "Other" })).rejects.toThrow(/active company/);
+    await expect(run({ ...preparation, to: "2025-11-30" })).rejects.toThrow(/period/);
+    await expect(run({ ...preparation, balances: [...preparation.balances, ...preparation.balances] })).rejects.toThrow(/Duplicate/);
+    await expect(run({ ...preparation, balances: [{ ...preparation.balances[0], account_id: 3100 }] })).rejects.toThrow(/inventory/);
+  });
+  it("uses the same 45-day boundary as year_check", () => {
+    const window = (date: string) => invoiceFollowup("2026-11-30", date, [], [], [], 0);
+    expect(window("2027-01-13").window_open).toBe(true);
+    expect(window("2027-01-14").window_open).toBe(false);
+    expect(window("2027-01-15").through).toBe("2027-01-14");
+  });
+  it("shows later links for both sides including paid invoices but excludes drafts and day 46", async () => {
+    const invoice = { id: 8, journal_date: "2025-12-30", status: "CONFIRMED", payment_status: "PAID", gross_price: 10 };
+    const tx = { id: 42, date: "2026-02-14", status: "CONFIRMED", amount: 20, cl_currencies_id: "EUR",
+      items: ["sale_invoices", "purchase_invoices"].map(relation_table => ({ relation_table, relation_id: 8, amount: 10 })) };
+    const api = createApi(makeM20BaseJournals(), { saleInvoices: [invoice], purchaseInvoices: [invoice],
+      transactions: [tx, { ...tx, id: 43, date: "2026-02-15" }, { ...tx, id: 44, status: "PROJECT" }] });
+    const result = await buildAnnualReportData(api, 2025, undefined, undefined, {});
+    const followup = (result.worksheet as AnnualReportWorksheet).preparation.followup;
+    expect(followup.until).toBe("2026-02-14");
+    expect(followup.rows.map(r => r.table)).toEqual(["sale_invoices", "purchase_invoices"]);
+    for (const row of followup.rows) expect(row.later_links).toEqual([{ transaction_id: 42, date: tx.date, linked_eur: 10 }]);
+  });
   it("withholds allocation while unresolved records are absent from registered balances", async () => {
     const allocation = worksheetSchema.parse({ allocation: { dividends: 10, reserve: 0 } });
     const clean = await buildAnnualReportData(createApi(makeM20BaseJournals()), 2025, undefined, undefined, allocation);

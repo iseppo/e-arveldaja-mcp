@@ -3,6 +3,7 @@ import { todayInTallinn } from "../local-date.js";
 import { annualWorksheet, type WorksheetLine, type AnnualWorksheet } from "../reporting/annual-worksheet.js";
 import { WorksheetError, worksheetSchema, type WorksheetInput } from "../reporting/annual-worksheet-input.js";
 import { revenueReview } from "../reporting/annual-worksheet-emtak.js";
+import { annualPreparation } from "../reporting/annual-preparation.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { eurosWithinTolerance } from "../money-cents.js";
 import { createHash } from "node:crypto";
@@ -1246,10 +1247,13 @@ function buildCashFlowAccountReviews(
   return reviews;
 }
 
-export type AnnualReportWorksheet = AnnualWorksheet & { emtak: Awaited<ReturnType<typeof revenueReview>> | null };
+export type AnnualReportWorksheet = AnnualWorksheet & {
+  emtak: Awaited<ReturnType<typeof revenueReview>> | null;
+  preparation: ReturnType<typeof annualPreparation>;
+};
 export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string,
   worksheet?: WorksheetInput, fresh = false): Promise<Record<string, unknown>> {
-  const cache = fresh || worksheet?.rik || worksheet?.allocation ? clearRuntimeCaches() : undefined;
+  const cache = fresh || worksheet?.rik || worksheet?.allocation || worksheet?.preparation ? clearRuntimeCaches() : undefined;
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases, allTransactions] = await Promise.all([
     api.readonly.getAccounts(),
     loadJournalsWithOpeningBalance(api, { reportOnly: true, ...(cache && { fresh: true }) }),
@@ -1787,7 +1791,10 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       journals: journalRows, rows, ledgerIssues: finalWarnings,
     });
     const revenueAccounts = new Set(accounts.filter(a => a.account_type_est === "Tulud" && inRange(a.id, 3100, 3799)).map(a => a.id));
-    work = { ...basis, emtak: worksheet.emtak ? await revenueReview(api, worksheet.emtak,
+    const preparation = annualPreparation(basis, worksheet.preparation, invoiceInfo.invoice_company_name,
+      asOf, allSales, allPurchases, allTransactions);
+    if (preparation.balance_differences.length) basis.allocation_draft.proposal_et = null;
+    work = { ...basis, preparation, emtak: worksheet.emtak ? await revenueReview(api, worksheet.emtak,
       allSales.filter(i => !i.is_deleted && i.status === "CONFIRMED" && i.journal_date >= from && i.journal_date <= to),
       journalRows, revenueAccounts, revenueLine.amount) : null };
   }

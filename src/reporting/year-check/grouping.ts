@@ -1,6 +1,6 @@
 import type { Finding } from "./types.js";
 import type { YearCheckResult } from "./report.js";
-import { codePriority } from "./registry.js";
+import { codePriority, yearChecks } from "./registry.js";
 
 const questionBudget = 10;
 const references = ["journal_ids", "sale_ids", "purchase_ids", "transaction_ids", "account_ids", "dimension_ids", "client_ids"] as const;
@@ -86,6 +86,17 @@ export function yearEvidence(result: YearCheckResult, findingId: number, offset:
 
 export function projectYearCheck(result: YearCheckResult, detail: "compact" | "full", offset: number) {
   const { findings, ...summary } = result;
+  // Reading all available rows does not settle the substantive checks.
+  // A finding, an evidence gap and an unconfirmed draft can coexist.
+  const checkCounts = { clean: 0, found: 0, clean_except_pending: 0, not_applicable: 0, could_not_check: 0 };
+  const checks = result.checks.map(check => {
+    checkCounts[check.status]++;
+    const needsReview = check.status === "found" || check.gaps.length || check.pending || check.count;
+    const next = result.ledger_fingerprint && needsReview ? yearChecks.find(c => c.id === check.id)?.nextEvidence : undefined;
+    return { ...check, ...(next && { next_evidence: next }) };
+  });
+  const through = result.coverage?.cutoff_through;
+  const until = result.coverage?.cutoff_until;
   const { errors, info, groups, ordered } = order(findings);
   const pending = new Map<string, number>();
   const groupOf = new Map<Finding, number>();
@@ -122,6 +133,14 @@ export function projectYearCheck(result: YearCheckResult, detail: "compact" | "f
   });
   return {
     ...summary,
+    checks,
+    coverage_summary: {
+      read_mode: result.coverage?.mode ?? null, read_status: result.coverage?.status ?? "unavailable",
+      check_counts: checkCounts, gap_checks: checks.filter(c => c.gaps.length).map(c => c.id),
+      pending_checks: checks.filter(c => c.pending).map(c => c.id),
+      followup_until: until ?? null, followup_through: through ?? null,
+      followup_open: through && until ? through < until : null,
+    },
     totals: { findings: findings.length, errors: errors.length, info: info.length, question_groups: groups.length,
       remaining: Math.max(0, groups.length - questionBudget) },
     questions,

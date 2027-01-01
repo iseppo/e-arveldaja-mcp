@@ -6,6 +6,7 @@ import { verifiedPostingEurAmount } from "../account-postings.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { type WorksheetInput, WorksheetError, uniqueRows } from "./annual-worksheet-input.js";
 import { noteReview, screenProfile } from "./annual-worksheet-profile.js";
+import { explainComparison } from "./annual-worksheet-comparison.js";
 
 type Component = { account_id: number; amount: number };
 export interface WorksheetLine {
@@ -50,6 +51,7 @@ function validate(input: WorksheetInput, b: Basis) {
     throw new WorksheetError("RIK period or taxonomy differs from the worksheet. Use worksheet-v1 for normalized worksheet row IDs.");
   }
   uniqueRows(input.emtak?.products ?? [], p => p.product_id);
+  uniqueRows(rik?.emtak ?? [], r => r.code);
   uniqueRows(input.notes ?? [], n => n.topic);
   uniqueRows(taxonomy?.mappings ?? [], row => row.id);
   uniqueRows(taxonomy?.mappings ?? [], row => row.concept);
@@ -208,6 +210,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
       caution: "Ettepanek ei ole otsus ega väljamakse. Kontrolli kinnitatud aruannet, piiranguid, reserve, makse, netovara ja maksevõimet." },
     questions,
     comparison: rik ? { source: source(rik), compared_rows: worksheetRows.filter(r => r.concept).length,
+      stage: rik.stage ?? "unspecified", explanation: explainComparison(worksheetRows, rik),
       differences, open_topics: questions.filter(q => q.status === "open").map(q => q.topic),
       scope: "Ainult valitud ridade arvud. Kinnita seosed, täielikkus, ümardus ja hinnangud RIKis." } : null,
   };

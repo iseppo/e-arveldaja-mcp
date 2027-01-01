@@ -28,19 +28,24 @@ interface MonthlyCheck {
 
 /** Totals alone cannot distinguish offsetting fees or changes to two sales' FIFO costs. */
 export function compareMonth(group: BookedGroup, activity: LightyearActivity, expected: MonthlyInput): MonthlyCheck {
-  const { commands, account, reporting_method } = expected;
-  const { from, to } = activity.period, month = to.slice(0, 7);
+  const { account, reporting_method } = expected;
+  const { from, to } = activity.period;
   const entry = group.journals[0], detail = { member_count: group.keys.length, journal_id: group.ids.length === 1 ? group.ids[0] : undefined };
   const unknown = (reason: string): MonthlyCheck => ({ ...detail, status: "unverified", reason });
   const different = (reason: string): MonthlyCheck => ({ ...detail, status: "needs_review", reason });
   if (!entry || !group.monthly || group.by !== "tool" || group.ids.length !== 1 || group.incomplete || group.changed)
     return unknown("Check the original itemised list and every linked journal.");
-  if (!expected.complete || (from !== month + "-01" && !expected.verifiedPrefix) || to !== monthEnd(month))
+  // A fiscal-year replay shares one continuous cost basis, but each month
+  // must still match its own membership, turnover and detail digest.
+  const month = entry.effective_date.slice(0, 7);
+  if (!expected.complete || month < from.slice(0, 7) || monthEnd(month) > to ||
+      (from > month + "-01" && !expected.verifiedPrefix))
     return unknown("Compare the complete settled month with every trade and conversion.");
   if (entry.registered !== true || entry.operation_type !== "ENTRY" || hasCorrectionMarker(entry) ||
-      entry.effective_date.slice(0, 10) !== to || !isEurJournal(entry) || !balancedEuroPostings(entry.postings))
+      entry.effective_date.slice(0, 10) !== monthEnd(month) || !isEurJournal(entry) || !balancedEuroPostings(entry.postings))
     return different("Check registration, month-end date, currency and corrections.");
   const number = entry.document_number ?? "", claim = claimOf(number);
+  const commands = expected.commands.filter(command => command.date.slice(0, 7) === month);
   // The writer's order is recorded in the document number. A CSV and MCP may present the rows in opposite order.
   const byHash = new Map(commands.map(c => [memberHash(c.reference), c]));
   if (claim?.kind !== "month" || !commands.length || commands.length !== group.keys.length ||

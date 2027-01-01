@@ -35,6 +35,8 @@ Server hoiab ühes protsessis kuni nelja jätkatavat lugemist. Tunnus kehtib kun
 
 ## 2. Kontrolli bilansipäeva jääke
 
+Loe `coverage_summary` alt eraldi andmete lugemise seisu ja kontrollide tulemusi. Ka täieliku lugemise järel võivad osa dokumente puududa. Küsi iga lahtise kontrolli juures `next_evidence` ning vaata, millal lõpeb järelkontroll. Suure andmemahu korral võid kasutada täielikul lugemisel `coverage_batch_size: 200`. Ühes voorus loetakse siis allika kohta kuni 200 detaili, kõigi allikate peale kuni 400. Pärast andmete muutmist alusta otsast.
+
 > Näita 30.06.2026 seisuga lahtisi ostu- ja müügiarveid partnerite kaupa. Erista hiljem tasutud summad, ettemaksed, tasaarvestused ja sidumata maksed. Võrdle pearaamatuga. Koosta kontrollitud partnerite saldokinnituste kavandid, aga ära saada neid.
 
 ```json
@@ -86,6 +88,28 @@ Esimese vastuse `worksheet.rows` annab kasutatavad rea tunnused. Lisa kinnitatud
 ```
 
 Kasuta ettevõtte täpset nime. Töölehel on kulu negatiivne. Eelmise aasta korrigeerimisel lisa põhjus ja tõend. Vormide andmed tuleb anda tabeliridadena. PDF-ist või XBRL-ist automaatset importi pole. Toote praegune EMTAK-kood on vihje, mitte tõend ajaloolise arverea koodi kohta.
+
+### Saldod, hilisemad maksed ja juhtkonna selgitused
+
+Palu näidata töölehe jaotist `preparation`. Selles on kontod, mille alg- või lõppsaldo oli vastavas bilansiosas nullist erinev. Aasta tulemit ja puuduvaid kontosid kontrolli eraldi. Lisa näiteks järgmine objekt väljale `worksheet.preparation`. Asenda näidisandmed kontrollitud andmetega.
+
+```json
+{
+  "company":"Näidis OÜ","from":"2025-07-01","to":"2026-06-30","confirmed":true,
+  "balances":[{"account_id":1020,"closing_eur":920.14,"evidence":"Panga väljavõte 30.06.2026"}],
+  "management":{"operations":"Ettevõte hooldas tarkvara.","plans":"Järgmisel aastal jätkub hooldusteenus."}
+}
+```
+
+Vahe on tõendi summa miinus konto saldo töölehe märkidega. Kui summad erinevad, jääb kasumijaotuse ettepaneku tekst ära. Sobiva summa korral kontrolli ka tõendi sisu. Tegevusaruandes täienda juhtkonna selgitusi oluliste muutuste, investeeringute ja riskidega.
+
+`followup` näitab praegu tasumata ja teadmata makseolekuga arveid ning 45 päeva jooksul pärast bilansipäeva nähtavaid makseseoseid. Järgmise lehe saamiseks kasuta `followup_offset` väärtusena välja `next_offset`. Tasutud arve võib seose puudumisel loendist välja jääda. Vaata aastakontrollis üle ka reskontro ja sidumata maksed.
+
+Lightyeari puhul küsi `lightyear_portfolio_summary` aastavõrdlust valikuga `simulate_year`. Vaja on kogu majandusaasta tehinguid, eelneva päeva kinnitatud algseisu ja üht arvestusmeetodit. Kui kontrollitud algseis on hilisem, ei saa kogu aastat selle põhjal taastada. Võrdle deebet- ja kreeditkäivet kontode kaupa. Kontrolli eraldi ümberhindlust ja muid investeeringuid.
+
+### Esitatud aruande järelkontroll
+
+Lisa `worksheet.rik.stage` väärtusega `draft` eelvaate, `transferred` edastatud andmete või `filed` esitatud faili korral. Kui samas aruandes on müügitulu jaotus, lisa `rik.emtak` alla read kujul `{"code":"68201","amount":1200}`. Kontrolli, kas võimalikul ümberliigitusel on ka tehinguline alus. Sama euro mõju müügitulule, kasumile ja omakapitalile ära liida kokku. Ümarduse põhjust kontrolli algarvude ja vormi järgi. Edastamise järel kontrolli aruande olekut registris, enne kui midagi uuesti alustad.
 
 ## 5. Kontrolli enne esitamist
 

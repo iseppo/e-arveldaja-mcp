@@ -33,6 +33,7 @@ export interface DetailCoverage {
   status: "pending" | "incomplete" | "complete" | "restart_required";
   coverage_handle?: string;
   source_fingerprint?: string;
+  detail_reads?: { per_source_limit: number; total_limit: number; attempted: number };
   cutoff_until?: string;
   cutoff_through?: string;
   sources: Partial<Record<"journals" | "purchases_period" | "purchases_prior" | "purchases_followup" |

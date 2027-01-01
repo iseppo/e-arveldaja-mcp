@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import { isStrictDate } from "../strict-date.js";
-import type { Journal } from "../types/api.js";
+import type { Account, Journal } from "../types/api.js";
+import { annualResult } from "./annual-result.js";
 import { CostBasisError, holdingsSchema, units, type holdingsFromLots } from "./cost-basis.js";
 import { compareMonth, transferChecks, type MonthlyInput } from "./closing-entries.js";
 import { reviewedDocumentDigest, type Coverage } from "./coverage.js";
@@ -123,6 +124,7 @@ function compareBalance(books: number | undefined, expected: number | undefined,
 }
 
 interface Comparison {
+  annual?: { journals: readonly ProposedJournal[]; chart: Account[] };
   activity: LightyearActivity; input: ActivityInput; accounts: RebuildAccounts;
   ledger: readonly Journal[]; coverage: Coverage; movements: readonly Movement[];
   projected: ReadonlyMap<string, ProposedJournal>; provisional: boolean;
@@ -135,9 +137,10 @@ interface Comparison {
 }
 
 /** Compare to the detached replay. Never infer costs from the very entries under review. */
-export function compareClosing({ activity, input, accounts, ledger, coverage, movements, projected, provisional, simulated, closing, monthly, banks, allocation }: Comparison) {
+export function compareClosing({ activity, input, accounts, ledger, coverage, movements, projected, provisional, simulated, closing, monthly, banks, allocation, annual }: Comparison) {
   const { from, to } = activity.period;
   const books = registeredBooks(ledger, accounts, from, to, coverage);
+  const periodIds = annual ? [...books.period] : [];
   const transferCheck = transferChecks(movements, books.byId.values(), accounts, banks, coverage, books.corrected);
   const groups = new Map<string, ReturnType<typeof compareMonth>>();
   for (const group of coverage.groups) if (group.monthly || group.keys.length !== 1 || group.ids.length !== 1) {
@@ -194,7 +197,7 @@ export function compareClosing({ activity, input, accounts, ledger, coverage, mo
   };
   const reason = provisional ? "The settlement window is still open." : "Resolve the simulated close first.";
   const ready = !provisional && simulated;
-  const unavailable = unverified(ready ? "Supply the broker close in simulate_month.closing." : reason);
+  const unavailable = unverified(ready ? (annual ? "Supply the broker close in simulate_year.closing." : "Supply the broker close in simulate_month.closing.") : reason);
   const holdings = ready && closing ? compareHoldings(ready.holdings, closing) : unavailable;
   const cash = ready && closing ? compareCash(activity, input, closing, ready.pool) : unavailable;
   // An overdrawn allocation cannot justify increasing the registered balance.
@@ -214,7 +217,11 @@ export function compareClosing({ activity, input, accounts, ledger, coverage, mo
     ...compareBalance(books.cash, ready && "eur" in cash && cash.status === "matches"
       ? cash.eur.cash_cents + cash.eur.savings_cents + ready.pool.eur_cents : undefined, books.invalid),
   };
-  const checksMade = { entries, holdings, cash, investment_balance, broker_balance };
+  const financial_result = annual && (!ready ? unverified(reason)
+    : books.invalid.length || allocation?.issue || overdrawn ? unverified("Resolve invalid journals or the other investment allocation first.")
+    : annualResult(accounts, annual.chart, annual.journals, periodIds.filter(id => !adjusted || !share.later_unrelated_journal_ids.includes(id))
+        .map(id => books.byId.get(id)!), entries.status === "matches"));
+  const checksMade = { entries, holdings, cash, investment_balance, broker_balance, ...(financial_result && { financial_result }) };
   const statuses = Object.values(checksMade).map(c => c.status);
   const overall: Status = statuses.includes("needs_review") ? "needs_review" : statuses.includes("unverified") ? "unverified" : "matches";
   return { checks, corrections: books.corrections, reconciliation: { status: overall, ...checksMade } };
