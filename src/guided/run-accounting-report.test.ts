@@ -291,8 +291,9 @@ describe("run_accounting_report façade", () => {
     it.each([
       ["a damaged file", (file: string) => writeFileSync(file, readFileSync(file, "utf8").slice(0, -40))],
       ["another company's file", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replace(/"identity":"[^"]*"/, '"identity":"other"'))],
-      ["an older format", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replace('"version":1', '"version":0'))],
+      ["an older format", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replace(/"version":\d+/, '"version":1'))],
       ["a file others can read", (file: string) => chmodSync(file, 0o644)],
+      ["payments with a changed invoice", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replace(/"relation_id":\d+/g, '"relation_id":2'))],
       ["payments without an account", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replaceAll("accounts_id", "account"))],
     ])("ignores %s and reads the payments again", async (_, damage) => {
       const warn = vi.spyOn(process.stderr, "write").mockReturnValue(true);
@@ -402,6 +403,20 @@ describe("run_accounting_report façade", () => {
         const again = await s.finish(june);
         expect(again).toMatchObject({ details: ["/transactions/" + id], total: 1 });
         expect(open(again)).toBeNull();
+      } finally { await s.close(); }
+    });
+    it("never saves an allocation read before the payment was confirmed anew", async () => {
+      const s = await restartAfterMay("standard");
+      try {
+        const tx = s.headers[7]!, detail = "/transactions/" + tx.id;
+        await s.call({ id: tx.id }, "get_transaction");
+        const at = s.lists["/journals"]!.findIndex(j => j.id === tx.id + 1000);
+        s.paidInvoice.set(tx.id, 2);
+        s.lists["/journals"]![at] = s.payment(tx);
+        expect((await s.call({ as_of_date: "2022-05-31" }, "compute_payables_aging")).details).toEqual([detail]);
+        const later = await s.call({ month: "2022-06" }, "month_end_close_checklist");
+        expect(later.details).toEqual([]);
+        expect(open(later)).toBeNull();
       } finally { await s.close(); }
     });
     it("reads a payment again when its own row changed", async () => {

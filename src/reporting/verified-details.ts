@@ -25,10 +25,13 @@ import type { Journal, Transaction } from "../types/api.js";
 // the private config folder, not in the rules bundle, which may be shared.
 const maxBytes = 16 * 1024 * 1024;
 /** Raise when the format or the verification of a detail changes: older files are then ignored. */
-const storeVersion = 1;
+const storeVersion = 2;
 /** A safety net: every detail is read again at least this often. */
 const maxAgeDays = 90;
 interface Row { evidence: string; json: string; bytes: number; day: string }
+/** Evidence covers the ledger, this covers the saved row itself: a changed digit still leaves valid JSON. */
+const checksum = (key: string, evidence: string, day: string, json: string) =>
+  createHash("sha256").update([key, evidence, day, json].join("\n")).digest("hex");
 interface Memory { identity: string; bytes: number; rows: Map<string, Row>; unsaved: boolean }
 let memories = new WeakMap<ApiContext["transactions"], Memory>();
 /** Forgotten files. Another server may write one again, or it could not be deleted: this process only replaces them. */
@@ -109,10 +112,11 @@ function readStore(identity: string): Map<string, Row> {
     if (!isRecord(stored) || stored.version !== storeVersion || stored.identity !== identity || !Array.isArray(stored.rows)) return rows;
     for (const row of stored.rows) {
       if (!Array.isArray(row)) continue;
-      const [key, evidence, day, value] = row as unknown[];
+      const [key, evidence, day, value, sum] = row as unknown[];
       if (typeof key !== "string" || !/^(payment|sale|purchase)\/\d+$/.test(key) || typeof evidence !== "string" ||
         !isCurrent(day) || !validValue(key, value)) continue;
       const json = JSON.stringify(value);
+      if (sum !== checksum(key, evidence, day as string, json)) continue;
       rows.set(key, { evidence, json, day: day as string, bytes: Buffer.byteLength(json) + key.length + 128 });
     }
   } catch (error) {
@@ -145,7 +149,7 @@ export function saveVerifiedDetails(connection: ApiContext["transactions"]): voi
     const kept = [...rows].reverse().filter(([, row]) => (bytes += row.bytes) <= maxBytes).reverse();
     const file = storeFile(memory.identity);
     asUpkeep(() => writePrivateFile(file, `{"version":${storeVersion},"identity":${JSON.stringify(memory.identity)},"rows":[` +
-      kept.map(([key, row]) => `[${JSON.stringify(key)},${JSON.stringify(row.evidence)},${JSON.stringify(row.day)},${row.json}]`).join(",\n") + "]}\n"));
+      kept.map(([key, row]) => `[${JSON.stringify(key)},${JSON.stringify(row.evidence)},${JSON.stringify(row.day)},${row.json},"${checksum(key, row.evidence, row.day, row.json)}"]`).join(",\n") + "]}\n"));
     discarded.delete(file);
   } catch (error) {
     reportStore("write", error);

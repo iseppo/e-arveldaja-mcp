@@ -218,6 +218,12 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
     if (pending.length >= detailBudget) break;
     if (!items.has(i) && !links.has(i) && !failures.has(i)) pending.push(i);
   }
+  // The item cache can be older than the lists. Its allocation must not be saved with their newer evidence.
+  for (const index of pending) {
+    const tx = need[index], inv = candidates[index - need.length];
+    if (tx) api.transactions.invalidateItemCache?.(tx.id!);
+    else ("sale_invoice_type" in inv ? api.saleInvoices : api.purchaseInvoices)?.invalidateItemCache?.(inv.id!);
+  }
   for (let i = 0; !limited && i < pending.length; i += 5) {
     if (session) await reportProgress(priorVerified + i, total);
     await Promise.all(pending.slice(i, i + 5).map(fetchDetail));
