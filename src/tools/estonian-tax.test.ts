@@ -3833,6 +3833,15 @@ describe("check_vat_registration_threshold", () => {
     expect(both).toMatch(/eurosummad .*juhuslik/);
   });
 
+  it("does not call the turnover fine while an invoice in euros has no amount", async () => {
+    const payload = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [
+      makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 30000, net_price: 30000 }),
+      makeSaleInvoice({ id: 2, number: "M-2", journal_date: "2026-02-15", cl_currencies_id: "EUR", net_price: undefined, gross_price: undefined, base_net_price: undefined, base_gross_price: undefined }),
+    ] })({ year: 2026 }));
+    expect(payload).toMatchObject({ sale_invoice_confirmed_turnover: 30000, status: "needs_manual_review",
+      input_warnings: [expect.stringContaining("Sale invoice 2 (M-2) has no net or gross amount")] });
+  });
+
   it.each([["CREDIT_INVOICE", 3000], ["CREDIT-INVOICE", -3000], ["CREDIT-INVOICE", 3000]])("subtracts a %s of %i once, and an unvalued one keeps an exceeded result open", async (sale_invoice_type, net) => {
     const sale = makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 45000, net_price: 45000 });
     const valued = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [

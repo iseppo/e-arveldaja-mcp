@@ -130,8 +130,8 @@ function postingDimension(
 }
 
 /**
- * EUR turnover of a sale invoice, or `undefined` for a foreign-currency invoice
- * without an EUR base amount: its net_price/gross_price are in the invoice
+ * EUR turnover of a sale invoice, or `undefined` when it has no EUR amount. The
+ * net_price/gross_price of a foreign-currency invoice are in the invoice
  * currency and are never summed as EUR.
  */
 function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number | undefined {
@@ -139,11 +139,7 @@ function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number | undefined {
   const raw = foreign
     ? invoice.base_net_price ?? invoice.base_gross_price
     : invoice.base_net_price ?? invoice.net_price ?? invoice.base_gross_price ?? invoice.gross_price;
-  if (raw == null) {
-    if (foreign) return undefined;
-    process.stderr.write(`WARNING: Sale invoice ${invoice.id ?? "unknown"} has no net/gross amount — treating as 0 for VAT threshold check\n`);
-    return 0;
-  }
+  if (raw == null) return undefined;
   return signedByInvoiceType(roundMoney(raw), invoice);
 }
 
@@ -1801,7 +1797,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
         taxableTurnover: taxableOrZeroRatedTurnover,
         thresholdTotalIfAllNonIncidental,
       });
-      // An excluded foreign invoice can move the total either way; only an
+      // An excluded invoice can move the total either way; only an
       // "exceeded" without excluded credit notes stays certain.
       const status = unvaluedSales.length > 0 && computedStatus !== "already_registered" &&
         !(computedStatus === "exceeded" && !unvaluedSales.some(isSaleCreditNote))
@@ -1810,7 +1806,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
 
       const inputWarnings: string[] = [];
       for (const invoice of unvaluedSales) {
-        inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) is in ${invoice.cl_currencies_id} with no EUR base amount (base_net_price/base_gross_price); it is left out of the EUR turnover. Add its EUR value once through taxable_turnover_adjustment; this warning stays after that.`);
+        inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) ${(invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR" ? "has no net or gross amount" : `is in ${invoice.cl_currencies_id} with no EUR base amount (base_net_price/base_gross_price)`}; it is left out of the EUR turnover. Add its EUR value once through taxable_turnover_adjustment; this warning stays after that.`);
       }
       if (manualBucketSource === "included_in_sale_invoices" && reclassifiedFromSaleInvoices > saleInvoiceConfirmedTurnover) {
         inputWarnings.push("manual_bucket_source='included_in_sale_invoices' was used, but manual buckets exceed confirmed sale-invoice turnover. Check whether some buckets are actually outside sale invoices.");
@@ -1831,7 +1827,7 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
           : status === "needs_manual_review"
             ? [
               ...(unvaluedSales.length > 0
-                ? [`${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäära ületamine sõltub välisvaluutas müügiarvetest, millel puudub eurosumma (vt input_warnings). Küsi omanikult nende eurosummad ja lisa iga arve taxable_turnover_adjustment kaudu üks kord; juba lisatud arvet ära lisa uuesti.`]
+                ? [`${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäära ületamine sõltub müügiarvetest, millel puudub eurosumma (vt input_warnings). Küsi omanikult nende eurosummad ja lisa iga arve taxable_turnover_adjustment kaudu üks kord; juba lisatud arvet ära lisa uuesti.`]
                 : []),
               ...(computedStatus === "needs_manual_review"
                 ? [`${VAT_REGISTRATION_THRESHOLD_DISPLAY} piirmäära ületamine sõltub finants-, kindlustus- või kinnisasjakäibe mitte-juhuslikuks lugemisest. Märgi juhuslik osa incidental_excluded_turnover alla või lisa mitte-juhuslik osa vastavasse käibeliiki.`]
