@@ -14,7 +14,7 @@ import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalanceProgress, type Cutoff } from "../reporting/invoice-cutoff.js";
 import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
-import { reviewDocuments, type DocumentReview } from "../reporting/document-review.js";
+import { reviewDocuments, type DocumentReview, type DocumentReviewInput } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { loadJournalsWithOpeningBalance, openingFromApi } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
@@ -499,6 +499,8 @@ interface MonthEndSource {
   sales: SaleInvoice[];
   purchases: PurchaseInvoice[];
   transactions: Transaction[];
+  /** What the document review read. Absent while payments are being verified. */
+  documents?: DocumentReviewInput;
 }
 
 /**
@@ -682,7 +684,7 @@ export async function loadMonthEndScan(
   // document pages. Restart on drift even if the offset is still in range.
   const invalidRecords = invalidMonthRecords(dateTo, allTx, allPurchases, allSales, allJournals);
   const invalidRows = invalidRecords.count;
-  const documents = read?.progress ? undefined : reviewDocuments({
+  const documentInput = read?.progress ? undefined : {
     dateFrom, dateTo, enableSales, transactions: books?.transactions ?? allTx,
     purchases: allPurchases.map(p => {
       const settlements = books?.offsets?.get(p);
@@ -693,7 +695,8 @@ export async function loadMonthEndScan(
     // may settle an invoice even when neither list exposes the other ID.
     incomplete: scan.monthOpen || !!scan.balanceCheckUnavailable || !!books?.unverifiedDetails || invalidRows > 0,
     offset: page.offset, source: page.source,
-  });
+  };
+  const documents = documentInput && reviewDocuments(documentInput);
   if (documents?.complete && documents.next_offset) read?.retainForDocuments?.(documents.source);
   const extras: MonthEndChecklistExtras = {
     ...monthClose(scan, emtaBlockers, {
@@ -731,7 +734,7 @@ export async function loadMonthEndScan(
     }),
   };
   return { scan, dateTo, extras, warnings, dividendShaped, payrollRoutes,
-    source: { books, receivables: ar, payables: ap, sales: allSales, purchases: allPurchases, transactions: allTx } };
+    source: { books, receivables: ar, payables: ap, sales: allSales, purchases: allPurchases, transactions: allTx, documents: documentInput } };
 }
 
 /** Month-end `summary` block (issue count + ready_to_close). */

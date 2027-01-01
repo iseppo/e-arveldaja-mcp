@@ -12,10 +12,12 @@ import {
   buildMonthEndDueList, closingJournalTest, computeAllBalances, computeProfitAndLossReport, loadMonthEndScan, sumCategory,
 } from "../tools/financial-statements.js";
 import type { ApiContext } from "../tools/crud/shared.js";
-import { isNonVoidTransaction, isProjectTransaction } from "../transaction-status.js";
+import { isNonVoidTransaction } from "../transaction-status.js";
 import type { Account, BankAccount, Journal, PurchaseInvoice, SaleInvoice } from "../types/api.js";
 import { isCashFlowCashAccount } from "./annual-cash-flow.js";
+import { collectDocumentRows, type DocumentRow } from "./document-review-evidence.js";
 import { endsReport, type BalanceProgress } from "./invoice-cutoff.js";
+import { bookingOrder, withoutReversals } from "./reversals.js";
 import type { ProfitAndLossResult } from "./types.js";
 import { payrollAccountIds } from "./year-check/payroll.js";
 
@@ -50,7 +52,7 @@ export interface OpenQuestion {
   face_value?: number | null;
   invoices?: number;
   oldest_date?: string;
-  accounts?: { accounts_dimensions_id: number; name?: string }[];
+  accounts?: { accounts_dimensions_id: number; months: string[]; name?: string }[];
   affects: Area[];
   effect: string;
 }
@@ -92,7 +94,7 @@ export function operatingFigures(report: ProfitReport, accounts: Map<number, Acc
   return {
     operating_result: euros(result),
     operating_margin_pct: revenue > 0 ? roundTo(100 * result / revenue, 1) || 0 : null,
-    ...(revenue <= 0 && { operating_margin_reason: "Äritulu ei ole, seega ei saa protsenti arvutada." }),
+    ...(revenue <= 0 && { operating_margin_reason: "Äritulu ei ole positiivne, seega ei saa protsenti arvutada." }),
   };
 }
 
@@ -112,24 +114,24 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
     const [start, end, turnover] = [await rows(undefined, addUtcDays(from, -1)), await rows(undefined, to), await rows(from, to)];
     let opening = toCents(sumCategory(start, "D"));
     const closing = toCents(sumCategory(end, "D"));
-    const sums = { in: 0, out: 0, own: 0, revaluation: 0, debit: 0, credit: 0 };
-    let entries = 0, openingEntry = false;
-    for (const j of books.journals) {
-      if (!live(j) || j.effective_date < from || j.effective_date > to) continue;
-      const postings = (j.postings ?? []).filter(p => !p.is_deleted && (p.type === "D" || p.type === "C") && cash.has(p.accounts_id))
-        .map(p => ({ debit: p.type === "D", nominal: p.amount, cents: toCents(verifiedPostingEurAmount(p, j)) })).filter(p => p.cents);
-      const debit = postings.reduce((sum, p) => sum + (p.debit ? p.cents : 0), 0);
-      const credit = postings.reduce((sum, p) => sum + (p.debit ? 0 : p.cents), 0);
-      sums.debit += debit;
-      sums.credit += credit;
+    const sums = { in: 0, out: 0, own: 0, revaluation: 0 };
+    const dated = books.journals.filter(j => live(j) && j.effective_date >= from && j.effective_date <= to).sort(bookingOrder);
+    const all = dated.flatMap(j => (j.postings ?? []).filter(p => !p.is_deleted && (p.type === "D" || p.type === "C") && cash.has(p.accounts_id))
+      .map(p => ({ j, account: p.accounts_id, debit: p.type === "D", nominal: p.amount, cents: (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)) })))
+      .filter(p => p.cents);
+    const sideOf = (rows: typeof all, debit: boolean) => rows.reduce((sum, p) => sum + (p.debit === debit ? Math.abs(p.cents) : 0), 0);
+    // An entry reversed in the same month moved no money.
+    const moved = withoutReversals(all);
+    const openingEntry = dated.some(isOpeningBalanceJournal), entries = dated.filter(j => !isOpeningBalanceJournal(j)).length;
+    for (const j of new Set(moved.map(p => p.j))) {
+      const postings = moved.filter(p => p.j === j);
+      const debit = sideOf(postings, true), credit = sideOf(postings, false);
       if (isOpeningBalanceJournal(j)) {
         // A starting position is no receipt.
         opening = (opening + debit - credit) as Cents;
-        openingEntry = true;
         continue;
       }
-      entries++;
-      if (postings.length && postings.every(p => p.nominal === 0)) {
+      if (postings.every(p => p.nominal === 0)) {
         sums.revaluation += debit - credit;
         continue;
       }
@@ -140,7 +142,7 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
     }
     const side = (key: "debit_total" | "credit_total") => turnover.reduce((sum, b) => sum + toCents(b[key]), 0);
     const agrees = opening + sums.in - sums.out + sums.revaluation === closing &&
-      sums.debit === side("debit_total") && sums.credit === side("credit_total");
+      sideOf(all, true) === side("debit_total") && sideOf(all, false) === side("credit_total");
     const earlier = start.length > 0;
     return {
       opening: euros(opening), closing: euros(closing), accounts: end.map(b => b.account_id),
@@ -172,7 +174,7 @@ export function unusualCosts(report: ProfitReport, history: readonly { month: st
     items.push({
       account_id: id, account: name, amount: euros(cents), highest_before: euros(highest), highest_month: month, above: euros(above),
       reason: `Konto „${name}” kulu oli ${euros(cents).toFixed(2)} EUR. ` + (month
-        ? `Seni suurim kuu oli ${month}, ${euros(highest).toFixed(2)} EUR.` : "Võrreldud kuudes sellel kontol kulu ei olnud."),
+        ? `Võrreldud kuudest suurim oli ${month}, ${euros(highest).toFixed(2)} EUR.` : "Võrreldud kuudes sellel kontol kulu ei olnud."),
     });
   }
   items.sort((a, b) => b.above - a.above || a.account_id - b.account_id);
@@ -203,22 +205,23 @@ function profitLoader(api: ApiContext, books: Books) {
 }
 
 /** The largest entries behind a cost, with a name only when it cannot be a payroll recipient. */
-function costEntries(books: Books, source: Scan["source"] | undefined, documents: Scan["extras"]["document_review"], month: string) {
+function costEntries(books: Books, source: Scan["source"] | undefined, documents: readonly DocumentRow[], month: string) {
   const { from, to } = bounds(month);
   const isClosing = closingJournalTest(books.accounts);
-  const journals = new Map(books.journals.filter(j => live(j) && j.effective_date >= from && j.effective_date <= to && !isClosing(j)).map(j => [j.id!, j]));
+  const journals = new Map(books.journals.filter(j => live(j) && j.effective_date >= from && j.effective_date <= to && !isClosing(j))
+    .sort(bookingOrder).map(j => [j.id!, j]));
   const payrollCosts = payrollAccountIds(books);
-  for (const a of books.accounts) if (/puhkus|päevaraha|töötaja|töövõtja/i.test(a.name_est)) payrollCosts.add(a.id);
+  for (const a of books.accounts) if (/puhkus|päevaraha|töötaja|töövõtja|isikliku auto|kompensatsioon|hüvitis|lähetus/i.test(a.name_est)) payrollCosts.add(a.id);
   const payrollDebts = payrollLiabilityCandidates(resolvePayrollLiability(books.accounts));
   const purchases = new Map(source?.purchases.map(p => [p.id, p]));
   const byJournal = new Map(source?.purchases.filter(p => !p.is_deleted).flatMap(p => (p.journals ?? []).map(id => [id, p] as const)));
   const transactions = new Map(source?.transactions.map(t => [t.id, t]));
-  const missing = new Set(documents?.items.filter(row => row.status === "missing").map(row => row.kind + "/" + row.id));
+  const missing = new Set(documents.map(row => row.kind + "/" + row.id));
   return (accountId: number) => {
     const sums = new Map<number, number>();
-    for (const row of listAccountDimensionPostings([...journals.values()], accountId)) {
-      sums.set(row.journal_id, (sums.get(row.journal_id) ?? 0) + (row.type === "D" ? 1 : -1) * toCents(row.amount));
-    }
+    const rows = listAccountDimensionPostings([...journals.values()], accountId)
+      .map(row => ({ j: journals.get(row.journal_id)!, account: accountId, cents: (row.type === "D" ? 1 : -1) * toCents(row.amount) }));
+    for (const { j, cents } of withoutReversals(rows)) sums.set(j.id!, (sums.get(j.id!) ?? 0) + cents);
     return [...sums].filter(([, cents]) => cents > 0).sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, UNUSUAL_COST.entries).map(([id, cents]) => {
       const j = journals.get(id)!;
       const invoice = j.operation_type !== "PURCHASE_INVOICE" ? undefined
@@ -276,7 +279,7 @@ function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: bool
 }
 
 /** Everything known that could still change a figure. */
-function openQuestions(loaded: Scan, month: string, enableSales: boolean, drafts: (month: string) => number, silentBanks: OpenQuestion["accounts"]) {
+function openQuestions(loaded: Scan, month: string, enableSales: boolean, missing: readonly DocumentRow[], silentBanks: NonNullable<OpenQuestion["accounts"]>) {
   const { scan, extras } = loaded;
   const list: OpenQuestion[] = [];
   const ask = (code: string, count: number | null, affects: Area[], effect: string, more: Partial<OpenQuestion> = {}) => {
@@ -287,10 +290,14 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, drafts
     const eur = eurGross(inv);
     return eur === undefined ? null : "sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur;
   }));
+  const purchaseGross = gross(scan.unconfirmedPurchases), saleGross = gross(scan.unconfirmedSales);
+  // Credit notes work the other way, and so may an unknown sum.
+  const adds = (sum: number | null) => sum !== null && sum >= 0;
   ask("purchase_drafts", scan.unconfirmedPurchases.length, ["profit", "overdue", "unusual_costs"],
-    "Kinnitamata ostuarved ei ole kuludes ega võlgades. Kulud võivad suureneda ja kasum väheneda.", { gross: gross(scan.unconfirmedPurchases) });
+    "Kinnitamata ostuarved ei ole kuludes ega võlgades. " + (adds(purchaseGross) ? "Kulud võivad suureneda ja kasum väheneda." : "Kulud ja kasum võivad muutuda."),
+    { gross: purchaseGross });
   ask("sale_drafts", scan.unconfirmedSales.length, ["profit", "overdue"],
-    "Kinnitamata müügiarved ei ole tuludes ega nõuetes. Tulud ja kasum võivad suureneda.", { gross: gross(scan.unconfirmedSales) });
+    `Kinnitamata müügiarved ei ole tuludes ega nõuetes. Tulud ja kasum võivad ${adds(saleGross) ? "suureneda" : "muutuda"}.`, { gross: saleGross });
   const moved = (direction: ReturnType<typeof bankTransactionDirection>) => total(scan.unconfirmedTransactions
     .filter(tx => bankTransactionDirection(tx) === direction).map(tx => {
       const eur = positiveEurAmount(tx);
@@ -301,47 +308,78 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, drafts
     { in: moved("incoming"), out: moved("outgoing"), unknown: moved("unknown") });
   ask("journal_drafts", scan.unconfirmedJournals.length, ["profit", "cash", "unusual_costs"], "Registreerimata kanded ei ole üheski summas.");
   const older = extras.drafts_before_last_close;
-  const inWindow = Array.from({ length: UNUSUAL_COST.monthsBack }, (_, i) => drafts(before(month, i + 1))).some(Boolean);
-  const dates = [older?.oldest_date, scan.earlierUnconfirmedJournalsInYear[0]?.effective_date, scan.earlierDrafts[0]?.date].filter(d => d !== undefined).sort();
-  ask("earlier_drafts", scan.earlierUnconfirmedJournalsInYear.length + scan.earlierDrafts.length + (older?.count ?? 0),
-    [...(inWindow ? ["comparisons", "unusual_costs"] as const : []), "cash", "overdue"],
-    "Varasemate kuude mustandid võivad muuta võrdluskuid, raha algsaldot ja tähtaja ületanud arveid.", { oldest_date: dates[0] });
+  // Drafts from before the last close are listed, but the closed books no longer depend on them.
+  const earlier = earlierDrafts(scan);
+  const compared = [before(month, 1), before(month, UNUSUAL_COST.monthsBack)];
+  const dates = [...earlier.map(d => d.date), ...(older ? [older.oldest_date] : [])].sort();
+  const affects: Area[] = [
+    ...(earlier.some(d => d.kind !== "sale_invoice" && monthOf(d.date) >= compared[1]!) ? ["unusual_costs"] as const : []),
+    ...(earlier.some(d => compared.includes(monthOf(d.date))) ? ["comparisons"] as const : []),
+    ...(earlier.some(d => d.kind === "journal" || d.kind === "transaction") ? ["cash"] as const : []),
+    ...(earlier.some(d => d.kind !== "journal") ? ["overdue"] as const : []),
+  ];
+  ask("earlier_drafts", earlier.length + (older?.count ?? 0), affects,
+    affects.length ? "Varasemate kuude mustandid võivad muuta plokke, mis on loetletud väljal affects." : "Mustandid on viimase aastalõpu eelsest ajast ega muuda selle kuu summasid.",
+    { oldest_date: dates[0] });
   const docs = extras.document_review;
-  const missing = docs?.items.filter(row => row.status === "missing") ?? [];
-  if (!docs || (!docs.complete && !docs.counts.missing)) {
+  if (!docs || (!docs.complete && !missing.length)) {
     ask("missing_documents", null, ["profit", "unusual_costs"], docs ? "Alusdokumentide kontroll ei olnud täielik." : "Alusdokumente ei ole veel kontrollitud.");
   } else {
-    ask("missing_documents", docs.counts.missing, ["profit", "unusual_costs"],
+    ask("missing_documents", missing.length, ["profit", "unusual_costs"],
       "Kulud on kirjendatud, aga alusdokument puudub. Kulu suurus ja sisu vajavad kinnitust." + (docs.complete ? "" : " Kontroll ei olnud täielik."),
-      { amount: missing.length === docs.counts.missing ? total(missing.map(row => row.eur)) : null });
+      { amount: total(missing.map(row => row.eur)) });
   }
-  ask("uncertain_documents", docs?.counts.uncertain ?? 0, ["profit"], "Kirje ja alusdokumendi seos vajab ülevaatamist.");
+  // Salaries, bank fees and taxes are usually here. They change no figure.
+  ask("uncertain_documents", docs?.counts.uncertain ?? 0, [], "Kirje ja alusdokumendi seos vajab ülevaatamist. Summasid see ei muuda.");
   const sides = [loaded.source.payables, ...(enableSales ? [loaded.source.receivables] : [])];
   const unresolved = sides.reduce((sum, side) => sum + (side?.summary.unresolved_partners ?? 0), 0);
   ask("unresolved_partners", unresolved, ["overdue"], "Nende partnerite arvete ja maksete seos on lahtine. Arvete kogusumma sisaldab ka tasutud arveid.", {
     invoices: sides.reduce((sum, side) => sum + (side?.unverified.count ?? 0), 0),
     face_value: total(sides.map(side => side ? side.unverified.face_value_eur : 0)),
   });
-  ask("bank_rows_missing", silentBanks?.length ?? 0, ["profit", "cash", "overdue", "unusual_costs"],
-    "Kahel eelmisel kuul oli sellel pangakontol ridu, sel kuul ei ole. Väljavõte võib olla importimata.", { accounts: silentBanks });
-  const tax = extras.emta_cit_double_expense ?? [];
-  ask("dividend_tax", tax.length, [tax.some(f => monthOf(f.emta_date) === month) ? "profit" : "comparisons"],
+  const silentMonths = silentBanks.flatMap(a => a.months);
+  ask("bank_rows_missing", silentBanks.length, [...(silentMonths.includes(month) ? ["profit"] as const : []),
+    ...(silentMonths.some(m => compared.includes(m)) ? ["comparisons"] as const : []), "cash", "overdue", "unusual_costs"],
+    "Pangakontol oli varem ridu, aga loetletud kuudel ei ole. Väljavõte võib olla importimata.", { accounts: silentBanks });
+  const taxMonths = (extras.emta_cit_double_expense ?? []).map(f => monthOf(f.emta_date));
+  ask("dividend_tax", taxMonths.length, [...(taxMonths.includes(month) ? ["profit"] as const : []),
+    ...(taxMonths.some(m => compared.includes(m)) ? ["comparisons"] as const : [])],
     "Dividendi tulumaks võib olla kuludes kaks korda.");
   ask("invalid_records", extras.invalid_records?.count ?? 0, ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
     "Vigase kuupäeva, oleku või ID-ga kirjed võivad summadest puududa.");
   return list;
 }
 
-/** Bank accounts with rows in both previous months and none in this one. */
-function silentDimensions(loaded: Scan, month: string): number[] {
+/** Drafts of earlier months in the open books. */
+const earlierDrafts = (scan: Scan["scan"]) => [...scan.earlierDrafts,
+  ...scan.earlierUnconfirmedJournalsInYear.map(j => ({ kind: "journal" as const, date: j.effective_date, id: j.id }))];
+
+/**
+ * Bank accounts without rows in a month, although two months in a row within the
+ * year before it had some. An account left with a zero balance was probably closed.
+ */
+function silentBanks(loaded: Scan, books: Books, month: string, monthOpen: boolean) {
   const seen = new Map<number, Set<string>>();
   for (const tx of loaded.source.transactions) {
     if (!isNonVoidTransaction(tx) || !tx.accounts_dimensions_id) continue;
     if (!seen.has(tx.accounts_dimensions_id)) seen.set(tx.accounts_dimensions_id, new Set());
     seen.get(tx.accounts_dimensions_id)!.add(monthOf(tx.date));
   }
-  return [...seen].filter(([, months]) => !months.has(month) && months.has(before(month, 1)) && months.has(before(month, 2)))
-    .map(([id]) => id).sort((a, b) => a - b);
+  const back = Array.from({ length: UNUSUAL_COST.monthsBack + 1 }, (_, i) => UNUSUAL_COST.monthsBack - i);
+  return [...seen].map(([id, active]) => {
+    const empty = (m: string) => {
+      let cents: number | undefined;
+      for (const j of books.journals) if (live(j) && j.effective_date <= bounds(m).to) for (const p of j.postings ?? []) {
+        if (p.is_deleted || p.accounts_dimensions_id !== id) continue;
+        try { cents = (cents ?? 0) + (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)); }
+        catch { return false; }
+      }
+      return cents === 0;
+    };
+    const months = back.slice(0, monthOpen ? -1 : undefined).map(n => before(month, n)).filter(m => !active.has(m) &&
+      Array.from({ length: 11 }, (_, i) => i + 1).some(n => active.has(before(m, n)) && active.has(before(m, n + 1))) && !empty(m));
+    return { accounts_dimensions_id: id, months };
+  }).filter(a => a.months.length).sort((a, b) => a.accounts_dimensions_id - b.accounts_dimensions_id);
 }
 
 export type MonthOverviewResult = Awaited<ReturnType<typeof loadMonthOverview>>;
@@ -364,38 +402,37 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     { accounts: await api.readonly.getAccounts(), journals: (await loadJournalsWithOpeningBalance(api, { reportOnly: true })).journals };
   const chart = new Map(books.accounts.map(a => [a.id, a]));
   const previous = before(month, 1), lastYear = before(month, 12);
-  const draftDates = {
-    journals: books.journals.filter(j => !j.registered && !j.is_deleted).map(j => j.effective_date),
-    bank: loaded?.source.transactions.filter(isProjectTransaction).map(tx => tx.date) ?? [],
-    invoices: [...loaded?.source.sales ?? [], ...loaded?.source.purchases ?? []].filter(i => i.status === "PROJECT" && !i.is_deleted).map(i => i.journal_date),
-  };
-  const draftsIn = (m: string, invoices = true) =>
-    [...draftDates.journals, ...draftDates.bank, ...(invoices ? draftDates.invoices : [])].filter(date => date?.startsWith(m)).length;
-
-  const silent = loaded && !month_open ? silentDimensions(loaded, month) : [];
+  const drafts = loaded ? earlierDrafts(loaded.scan)
+    : books.journals.filter(j => !j.registered && !j.is_deleted).map(j => ({ kind: "journal" as const, date: j.effective_date }));
+  const silent = loaded ? silentBanks(loaded, books, month, month_open) : [];
+  // An invoice of another month may be listed because it was paid in this one.
+  const missing = loaded?.source.documents ? collectDocumentRows(loaded.source.documents).rows
+    .filter(row => row.status === "missing" && monthOf(row.date) === month) : [];
   let bankAccounts: BankAccount[] = [];
   if (silent.length) {
     try { bankAccounts = await api.readonly.getBankAccounts(); }
     catch (error) { if (endsReport(error)) throw error; }
   }
-  const questions = loaded ? openQuestions(loaded, month, enableSales, draftsIn, silent.map(id => {
-    const name = bankAccounts.find(b => b.accounts_dimensions_id === id)?.account_name_est;
-    return { accounts_dimensions_id: id, ...(name && { name }) };
+  const questions = loaded ? openQuestions(loaded, month, enableSales, missing, silent.map(a => {
+    const name = bankAccounts.find(b => b.accounts_dimensions_id === a.accounts_dimensions_id)?.account_name_est;
+    return { ...a, ...(name && { name }) };
   })) : [{ code: "lists_unread", count: null, affects: ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
     effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." } satisfies OpenQuestion];
   const affecting = (area: Area) => questions.filter(q => q.affects.includes(area)).map(q => q.code);
   const settled = (area: Area): Status => month_open || affecting(area).length ? "provisional" : "ok";
   /** Questions that no single month carries still apply to the comparison months. */
   const allMonths = questions.some(q => q.code === "invalid_records" || q.code === "lists_unread");
+  const taxMonths = new Set(loaded?.extras.emta_cit_double_expense?.map(f => monthOf(f.emta_date)));
   const openNote = month_open && { reason: "Kuu ei ole lõppenud, summad võivad muutuda." };
 
   const ledger = profitLoader(api, books);
   const known = (r: ProfitReport) => ({ revenue: r.revenue.total, expenses: r.expenses.total, net_result: r.net_profit });
-  function compared<T extends Record<string, number>>(m: string, value: T | Unknown, current: T | undefined, drafts: number) {
+  function compared<T extends Record<string, number>>(m: string, value: T | Unknown, current: T | undefined, drafts: number, open = false) {
     if ("reason" in value) return { month: m, status: "not_available" as Status, reason: value.reason as string };
     const figures = value as T;
+    const silentMonth = silent.some(a => a.months.includes(m));
     return {
-      month: m, status: (drafts || allMonths ? "provisional" : "ok") as Status, ...figures, ...(drafts && { drafts }),
+      month: m, status: (drafts || allMonths || open || silentMonth ? "provisional" : "ok") as Status, ...figures, ...(drafts && { drafts }), ...(silentMonth && { bank_rows_missing: true as const }),
       ...(m === ledger.first && { note: "Kirjendid algavad sellest kuust, seega võib see olla poolik." }),
       ...(current && !month_open && { change: Object.fromEntries(Object.keys(figures).map(key => [key, difference(current[key]!, figures[key]!)])) }),
     };
@@ -405,7 +442,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
   const figures = target.reason === undefined ? known(target.report) : undefined;
   const compareProfit = async (m: string) => {
     const value = await ledger.read(m);
-    return compared(m, value.reason === undefined ? known(value.report) : value, figures, draftsIn(m));
+    return compared(m, value.reason === undefined ? known(value.report) : value, figures, drafts.filter(d => monthOf(d.date) === m).length, taxMonths.has(m));
   };
   const profit = {
     ...(target.reason === undefined
@@ -420,7 +457,8 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
   const compareCash = async (m: string) => {
     const value = await monthCash(api, books, m);
     const flow = value.reason === undefined ? value.flow : value;
-    return compared(m, flow.reason === undefined ? { money_in: flow.money_in, money_out: flow.money_out } : flow, flowNow, draftsIn(m, false));
+    return compared(m, flow.reason === undefined ? { money_in: flow.money_in, money_out: flow.money_out } : flow, flowNow,
+      drafts.filter(d => monthOf(d.date) === m && (d.kind === "journal" || d.kind === "transaction")).length);
   };
   const noFlow = { money_in: null, money_out: null, revaluation: null, own_transfers: null };
   const cash = {
@@ -437,7 +475,9 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
   const side = (sales: boolean) => {
     const value = overdueSide(loaded, sales, enableSales);
     // Drafts and partners of the other side say nothing about this one.
-    const own = overdueCodes.filter(code => code !== "unresolved_partners" && code !== (sales ? "purchase_drafts" : "sale_drafts"));
+    const kinds = ["transaction", sales ? "sale_invoice" : "purchase_invoice"];
+    const own = overdueCodes.filter(code => code !== "unresolved_partners" && code !== (sales ? "purchase_drafts" : "sale_drafts") &&
+      (code !== "earlier_drafts" || drafts.some(d => kinds.includes(d.kind))));
     return value.status === "ok" && own.length ? { ...value, status: "provisional" as Status } : value;
   };
   const overdue = { as_of: loaded?.scan.overdueAsOf ?? (month_open ? todayInTallinn() : to), receivables: side(true), payables: side(false), open_questions: overdueCodes };
@@ -453,7 +493,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
       reason: `Võrdluseks sobivaid kuid on ${history.length}, vaja on vähemalt ${UNUSUAL_COST.minMonths}.` }
     : (() => {
       const { rule, items } = unusualCosts(target.report, history, chart);
-      const entries = costEntries(books, loaded?.source, loaded?.extras.document_review, month);
+      const entries = costEntries(books, loaded?.source, missing, month);
       return {
         status: settled("unusual_costs"), ...openNote, rule,
         compared_months: { from: history[0]!.month, to: history.at(-1)!.month, count: history.length },
@@ -469,11 +509,13 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
       "Investeerimiskontode raha ei ole rahavoos.",
       "Kirjendamata arveid ja tehinguid ülevaade ei näe.",
       "Tähtaja ületanud arveid ei võrrelda varasema kuuga.",
+      "Kui valuutakontode kuulõpu ümberhindlus on tegemata, siis ülevaade seda ei märka.",
       ...(enableSales ? [] : ["Müügiarveid, ka kinnitamata müügiarveid, ei loetud, sest müügi tööriistad on välja lülitatud."]),
     ],
     sources: {
       profit: `run_accounting_report report=profit_and_loss date_from=${from} date_to=${to} detail=full`,
-      cash: `run_accounting_report report=trial_balance date_from=${from} date_to=${to} detail=full; balance_sheet date_to=${addUtcDays(from, -1)} and ${to}`,
+      cash: `run_accounting_report report=trial_balance date_from=${from} date_to=${to} detail=full; balance_sheet date_to=${addUtcDays(from, -1)} and ${to}. ` +
+        "Turnover there can be higher: own_transfers are in it, and so are entries reversed in the same month, which money_in and money_out leave out",
       overdue: `run_accounting_report report=month_end month=${month} detail=full`,
       unusual_costs: "profit_and_loss of each compared month, line of the account",
     },

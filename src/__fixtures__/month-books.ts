@@ -11,11 +11,12 @@ export function monthBooks() {
     makeAccount(1020, "D", "Varad", "Pank"), makeAccount(1025, "D", "Varad", "Teine pank"), makeAccount(1030, "D", "Varad", "Dollarikonto"),
     makeAccount(1120, "D", "Varad", "Investeerimiskonto"), makeAccount(1210, "D", "Varad", "Nõuded ostjate vastu"),
     makeAccount(1510, "D", "Varad", "Sisendkäibemaks"), makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
-    makeAccount(2510, "C", "Kohustused", "Käibemaks"), makeAccount(2610, "C", "Kohustused", "Võlad töövõtjatele"),
+    makeAccount(2510, "C", "Kohustused", "Käibemaks"), makeAccount(2520, "C", "Kohustused", "Maksuvõlad"), makeAccount(2610, "C", "Kohustused", "Võlad töövõtjatele"),
     makeAccount(2900, "C", "Omakapital", "Osakapital"), makeAccount(2960, "C", "Omakapital", "Jaotamata kasum"), makeAccount(2970, "C", "Omakapital", "Aruandeaasta kasum"),
     makeAccount(3000, "C", "Tulud", "Müügitulu"), makeAccount(3090, "D", "Tulud", "Antud hinnaalandused"),
     makeAccount(4000, "D", "Kulud", "Kaubakulu"), makeAccount(4090, "C", "Kulud", "Saadud hinnaalandused"),
-    makeAccount(5200, "D", "Kulud", "Kontorikulud"), makeAccount(5230, "D", "Kulud", "Reklaamikulud"), makeAccount(5300, "D", "Kulud", "Palgakulu"),
+    makeAccount(5200, "D", "Kulud", "Kontorikulud"), makeAccount(5230, "D", "Kulud", "Reklaamikulud"), makeAccount(5300, "D", "Kulud", "Palgakulu"), makeAccount(5310, "D", "Kulud", "Sotsiaalmaks"),
+    makeAccount(5540, "D", "Kulud", "Isikliku auto kasutamise kompensatsioon"), makeAccount(5830, "D", "Kulud", "Tulumaks"), makeAccount(5900, "D", "Kulud", "Panga teenustasud"),
     makeAccount(8500, "C", "Tulud", "Valuutakursi kasum"), makeAccount(8600, "D", "Kulud", "Intressikulu"),
     makeAccount(9000, "D", "Kulud", "Arvestuslik koondtulemus"),
   ];
@@ -72,6 +73,14 @@ export function monthBooks() {
 }
 export type MonthBooks = ReturnType<typeof monthBooks>;
 
+/** What every company has each month without an attached file: salary, its taxes and the bank fee. */
+function ordinaryMonth(b: MonthBooks, m: string) {
+  const plain = { uploaded_files_id: null };
+  b.entry(m + "-28", [b.d(5300, 1200), b.d(5310, 396), b.c(2610, 900), b.c(2520, 696)], { title: "Palk Mari Maasikas", base_document_files_id: null });
+  b.row(m + "-10", "C", 696, [b.d(2520, 696)], { ...plain, bank_account_name: "Maksu- ja Tolliamet" });
+  b.row(m + "-26", "C", 900, [b.d(2610, 900)], { ...plain, bank_account_name: "Mari Maasikas", description: "WISE:S" + m + " palk [source_direction=OUT]" });
+  b.row(m + "-27", "C", 7.5, [b.d(5900, 7.5)], { ...plain, bank_account_name: "Näidis Pank", description: "kuutasu" });
+}
 /** Steady service company. One customer paid late, one advertising cost stands out in the last month. */
 export function serviceCompany() {
   const b = monthBooks();
@@ -81,6 +90,7 @@ export function serviceCompany() {
     b.pay(m + "-17", b.purchase(m + "-05", 5200, 800.1 + i));
     b.pay(m + "-25", b.purchase(m + "-06", 5230, m === LAST ? 1900 : 300.55 + i, 22));
     b.row(m + "-26", "C", 41.15, [b.d(5200, 41.15)], { bank_account_name: "Kontoripood" });
+    ordinaryMonth(b, m);
   });
   b.pay("2022-12-03", b.sales.at(-1)!);
   return b;
@@ -96,7 +106,7 @@ export function stockCompany() {
     if (m !== "2022-09") b.pay(m + "-22", goods);
     b.entry(m + "-08", [b.d(1020, 55.25), b.c(4090, 55.25)]);
     b.entry(m + "-28", [b.d(5300, m === LAST ? 4400 : 2600), b.c(2610, m === LAST ? 4400 : 2600)], { title: "Palk Mari Maasikas" });
-    b.row(m + "-29", "C", 2600, [b.d(2610, 2600)], { bank_account_name: "Mari Maasikas", description: "WISE:S" + m + " palk [source_direction=OUT]" });
+    b.row(m + "-26", "C", 2600, [b.d(2610, 2600)], { bank_account_name: "Mari Maasikas", description: "WISE:S" + m + " palk [source_direction=OUT]" });
     b.entry(m + "-15", [b.d(1025, 97), b.d(5200, 3), b.c(1020, 100)]);
   });
   return b;

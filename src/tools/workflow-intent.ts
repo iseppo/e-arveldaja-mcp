@@ -8,6 +8,17 @@ type Route =
   | { id: string; variant?: "wise_mcp" | "wise_drafts" | "lhv_mcp" | "lightyear_mcp" | "lightyear_review" | "csv_review" }
   | { gap: "sales" | "dividend" | "invoice_direction" | "provider" | "review" | "source" };
 
+const MONTH = "(?:(?:jaanuar|veebruar|märts|aprill?|juuni?|juuli?|august|septemb|oktoob|novemb|detsemb|januar|februar|octob|decemb)\\p{L}*|mai(?:kuu|s|st|le)?|march|june|july)";
+const MANAGER = "(?:juhi|juhile|juhtkon\\p{L}*|juhat\\p{L}*)";
+const FILLER = "(?: (?:palun|tee|koosta|anna|näita|mulle|meile|please|make|prepare|give|show|me|us|an?|the))*";
+const monthOverviewGoal = new RegExp(` (?:kuu ?ülevaa[dt]e\\p{L}*|${MANAGER} ülevaa[dt]e\\p{L}*|ülevaa[dt]e\\p{L}* ${MANAGER}|` +
+  `(?:${MANAGER} )kuu ?aruan(?:ne|de)\\p{L}*|kuu ?aruan(?:ne|de)\\p{L}* ${MANAGER}|month(?:ly)? (?:management |manager s )?overview|` +
+  "manage(?:ment|r|r s) (?:monthly )?overview|monthly (?:management|manager s) report) " +
+  `|^${FILLER} ${MONTH}(?: kuu)?(?: \\d{4}(?: aasta)?)? (?:ülevaa[dt]e\\p{L}*|overview) $|^${FILLER} (?:\\d{4} (?:aasta )?)?${MONTH} ülevaa[dt]e\\p{L}* $|` +
+  `^${FILLER} ülevaa[dt]e\\p{L}* (?:\\d{4} (?:aasta )?)?${MONTH}(?: \\d{4})?(?: kohta)? $|^${FILLER} overview (?:of|for) ${MONTH}(?: \\d{4})? $`, "u");
+const wholeYearGoal = / (?:(?:19|20)\d\d|\p{L}*aasta\p{L}*|years?|yearly|annual|quarter\p{L}*|\p{L}*kvartal\p{L}*|q[1-4]) /u;
+const oneMonthGoal = new RegExp(` (?:${MONTH}|(?:for|of|in) may|may \\d{4}|(?:eelmi|möödunu|viima|sel|last|previous|this)\\p{L}* (?:kuu|month)|(?:0?[1-9]|1[0-2]) (?:19|20)\\d\\d|(?:19|20)\\d\\d (?:0[1-9]|1[0-2])) `, "u");
+
 function withoutNegatedFiles(words: string): string {
   return words
     .replace(/ (?:without|no)(?: using| downloading)?(?: an?)?(?: wise| lightyear)? (?:csv(?: file| export)?|file|export|statement|(?:camt )?xml(?: file)?|camt(?: file)?)(?= )/g, " ")
@@ -90,7 +101,7 @@ export function workflowIntent(goal: string): Route | undefined {
     return { id: "annual-report-review" };
   }
   if (!bank && !purchase && !statement && !bankMatch && !classify && !receipts &&
-      / (?:(?:(?:juhi|juhtkonna|juhatuse) )?kuu ?ülevaa[dt]e\p{L}*|(?:juhi|juhtkonna|juhatuse) ülevaa[dt]e\p{L}*|month(?:ly)? (?:management |manager s )?overview|manage(?:ment|r|r s) (?:monthly )?overview) /u.test(words)) {
+      monthOverviewGoal.test(words) && (!wholeYearGoal.test(words) || oneMonthGoal.test(words))) {
     return { id: "month-overview" };
   }
   if (prohibitBooking || (bank && reviewOnly)) return { gap: "review" };

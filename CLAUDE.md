@@ -872,7 +872,7 @@ pipeline.
 
 - **Year-end check** — `year-end-check` calls `run_accounting_report` with `report: "year_check"` on the four named profiles. Keep `src/reporting/year-check/` pure apart from the GET-only loader. Use read-only stores, explicit dates, wrapped party names and the ledger fingerprint for paging. Show errors, gaps and deferred counts even when ten questions are shown. Only a matching owner-confirmed dated VAT setting counts as remembered. Never save historical inputs, suppress arithmetic differences or perform corrections from the report.
 
-- **Monthly overview**: `month_overview` (`src/reporting/month-overview.ts`) takes every figure from the function behind `profit_and_loss`, `balance_sheet` or `month_end`, over the one snapshot `loadMonthEndScan` returns as `source`. Unknown is null with a reason. The cost limits are in `UNUSUAL_COST`. Never return payroll recipients or journal titles. Names are wrapped in the façade only.
+- **Monthly overview**: `month_overview` (`src/reporting/month-overview.ts`) takes every figure from the function behind `profit_and_loss`, `balance_sheet` or `month_end`, over the one snapshot `loadMonthEndScan` returns as `source`. Unknown is null with a reason. The cost limits are in `UNUSUAL_COST`. A block is `provisional` only when a known question could change that figure: list the rest with `affects: []`. Never return payroll recipients or journal titles. Names are wrapped in the façade only.
 
 ### D/C Balance Logic
 

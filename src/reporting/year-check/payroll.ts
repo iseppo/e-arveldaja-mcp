@@ -2,6 +2,7 @@ import { payrollLiabilityCandidates, resolvePayrollLiability } from "../../banki
 import { shiftMonths } from "../../financial-period.js";
 import { paymentDeadline } from "../../limited-vat.js";
 import type { Journal } from "../../types/api.js";
+import { bookingOrder, withoutReversals } from "../reversals.js";
 import { debit } from "./holders.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
@@ -41,11 +42,9 @@ const month = (day: string) => day.slice(0, 7);
 function movements(data: YearLedger): Row[] | string {
   const accounts = roles(data);
   const rows: Row[] = [];
-  const originals = new Map<number, Row[]>();
-  const cancelled = new Set<Row>();
   const journals = data.journals.filter(j => j.registered && !j.is_deleted && j.effective_date <= data.asOf &&
     j.operation_type !== "YEAR_CLOSING" && !(j.effective_date > data.end && j.operation_type === "INITIAL"))
-    .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || Number(!!a.parent_id) - Number(!!b.parent_id));
+    .sort(bookingOrder);
   for (const j of journals) {
     for (const p of j.postings) {
       const account = p.accounts_id;
@@ -55,20 +54,10 @@ function movements(data: YearLedger): Row[] | string {
         !/\b(?:palk|palga|töötasu)/i.test(j.title ?? "")) role = "board";
       if (p.type !== "D" && p.type !== "C") return `Kande ${j.id} konto ${account} deebet või kreedit ei selgunud.`;
       const cents = (cost(role) || role === "prepaid" ? 1 : -1) * debit(p, j);
-      if (!cents) continue;
-      const source = j.parent_id == null ? undefined : originals.get(j.parent_id)?.find(r =>
-        r.account === account && r.cents === -cents && !cancelled.has(r));
-      if (source) { cancelled.add(source); continue; }
-      const row = { j, role, account, cents };
-      rows.push(row);
-      if (j.id != null && j.operation_type !== "INITIAL") {
-        const parts = originals.get(j.id) ?? [];
-        parts.push(row);
-        originals.set(j.id, parts);
-      }
+      if (cents) rows.push({ j, role, account, cents });
     }
   }
-  return rows.filter(r => !cancelled.has(r));
+  return withoutReversals(rows);
 }
 
 // Track the lowest balance since closing. Payments against new charges

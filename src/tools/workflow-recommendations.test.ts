@@ -734,7 +734,11 @@ describe("recommend_workflow", () => {
     })]);
   });
 
-  const overviewGoals = ["Tee juhi kuuülevaade novembri kohta", "Juhi ülevaade novembrist", "kuu ülevaade", "monthly overview", "Management overview for November", "Prepare the manager's monthly overview"];
+  const overviewGoals = ["Tee juhi kuuülevaade novembri kohta", "Juhi ülevaade novembrist", "kuu ülevaade", "monthly overview", "Management overview for November", "Prepare the manager's monthly overview",
+    "Tee mulle novembri ülevaade", "kuuaruanne juhile", "Management overview for November 2026", "2026. aasta novembri ülevaade"];
+  it.each(["management overview of 2026", "Juhi ülevaade 2026. aasta kohta", "juhi kuuülevaade kogu aasta kohta", "käibemaksu ülevaade novembri kohta"])("does not answer %j with one month", async goal => {
+    expect((await callOnProfile("guided", { goal })).recommended_workflow?.id).not.toBe("month-overview");
+  });
   it.each(["guided", "guided-sales", "standard", "full"] as const)("routes a manager's month to one report on %s", async profile => {
     for (const goal of overviewGoals) {
       const payload = await callOnProfile(profile, { goal });
