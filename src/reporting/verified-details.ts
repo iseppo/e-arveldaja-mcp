@@ -33,6 +33,8 @@ interface Memory { identity: string; bytes: number; rows: Map<string, Row>; unsa
 let memories = new WeakMap<ApiContext["transactions"], Memory>();
 /** Forgotten files. Another server may write one again, or it could not be deleted: this process only replaces them. */
 const discarded = new Set<string>();
+/** All files were to be forgotten, but the folder could not be listed. */
+let discardAll = false;
 /** What a balance check uses. Names, titles and document numbers are not kept. */
 const keptFields = ["id", "accounts_id", "accounts_dimensions_id", "relation_table", "relation_id", "amount", "base_amount",
   "currency_rate", "cl_currencies_id", "clients_id", "is_deleted"];
@@ -58,6 +60,7 @@ export function forgetVerifiedDetails(all = false): boolean {
     names = readdirSync(storeDir());
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    discardAll ||= all;
     reportStore("list", error);
     return false;
   }
@@ -98,8 +101,9 @@ const isPrivate = (file: string) => process.platform === "win32" ? lstatSync(fil
 function readStore(identity: string): Map<string, Row> {
   const rows = new Map<string, Row>();
   const file = storeFile(identity);
-  if (!onDisk() || discarded.has(file) || !existsSync(file) || !isPrivate(file)) return rows;
+  if (!onDisk() || discardAll || discarded.has(file)) return rows;
   try {
+    if (!existsSync(file) || !isPrivate(file)) return rows;
     if (statSync(file).size > 2 * maxBytes) throw new Error("too large");
     const stored: unknown = JSON.parse(readFileSync(file, "utf8"));
     if (!isRecord(stored) || stored.version !== storeVersion || stored.identity !== identity || !Array.isArray(stored.rows)) return rows;
@@ -167,6 +171,9 @@ export function paymentEvidence(identity: string, journals: readonly Journal[]):
   }
   return tx => detailEvidence(identity, tx, registrations.get(tx.id!));
 }
+
+/** A fresh payment in the form a remembered one has, so that both give the same ledger fingerprint. */
+export const keptItems = <T>(items: T[]): T[] => JSON.parse(JSON.stringify(items, keptFields)) as T[];
 
 export const paymentKey = (tx: Transaction) => "payment/" + tx.id;
 

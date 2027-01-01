@@ -167,6 +167,7 @@ describe("run_accounting_report façade", () => {
     interface Row { id?: number; [key: string]: unknown }
     interface Report {
       balance_progress?: BalanceProgress;
+      ledger_fingerprint?: string;
       open_balances: { payables: { total_open: number | null } };
       coverage: { status: string; coverage_handle: string; sources: { transactions: { pending: number } } };
     }
@@ -199,7 +200,7 @@ describe("run_accounting_report façade", () => {
         const path = new URL(url).pathname.replace(/^\/v1/, "");
         calls.push(path);
         const tx = headers.find(t => path === "/transactions/" + t.id);
-        const data = tx ? { ...tx, items: [{ amount: tx.amount, accounts_id: 2110, relation_table: "purchase_invoices", relation_id: paidInvoice.get(tx.id) ?? 1 }] }
+        const data = tx ? { ...tx, items: [{ amount: tx.amount, accounts_id: 2110, relation_table: "purchase_invoices", relation_id: paidInvoice.get(tx.id) ?? 1, client_name: "Näidis", item_number: "P1" }] }
           : path === "/accounts" ? accounts : path === "/invoice_info" ? { invoice_company_name: "Näidis OÜ" }
           : path === "/account_dimensions" || path === "/bank_accounts" ? [] : { current_page: 1, total_pages: 1, items: lists[path] ?? [] };
         return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
@@ -323,6 +324,27 @@ describe("run_accounting_report façade", () => {
         expect((await s.call({ ...args, fresh: true }, "month_end_close_checklist")).details).toHaveLength(60);
         expect(storeFiles()).toEqual([file]);
       } finally { await s.close(); }
+    });
+    it("gives the year check the same fingerprint from read and from saved payments", async () => {
+      const args = { report: "year_check", year: 2022, coverage: "complete" };
+      const fingerprint = async (s: Awaited<ReturnType<typeof connect>>) => {
+        let step = await s.call(args), reads = step.details.length;
+        for (let n = 0; n < 6 && step.value.coverage.status === "pending"; n++) {
+          step = await s.call({ ...args, coverage_handle: step.value.coverage.coverage_handle });
+          reads += step.details.length;
+        }
+        return { reads, fingerprint: step.value.ledger_fingerprint };
+      };
+      const first = await connect();
+      const read = await fingerprint(first);
+      await first.close();
+      const second = await connect(true, true);
+      try {
+        const saved = await fingerprint(second);
+        expect([read.reads, saved.reads]).toEqual([250, 0]);
+        expect(read.fingerprint).toMatch(/^[0-9a-f]{16}/);
+        expect(saved.fingerprint).toBe(read.fingerprint);
+      } finally { await second.close(); }
     });
     it("ignores rows another server saved after fresh, and deletes its interrupted writes", async () => {
       const s = await restartAfterMay();
