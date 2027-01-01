@@ -26,6 +26,14 @@ describe("annual quantitative screen", () => {
     expect(screen(450000.01, { ...prior, previous_exceeded: false })).toMatchObject({ minimum_screen: "micro", quantitative_category: "small" });
     expect(screen(450000.01, { ...prior, previous_exceeded: true })).toMatchObject({ minimum_screen: "small", activity_report: "check_separately" });
   });
+  it("withholds exemptions while drafts can still change total assets, but keeps the provisional category", () => {
+    const from = "2026-01-01", to = "2026-12-31";
+    const open = screenProfile(ordinary, 400000, from, to, true);
+    expect(open).toMatchObject({ quantitative_category: "micro", minimum_screen: null,
+      activity_report: "check_separately", assurance: "check_separately" });
+    expect(open.attention.join(" ")).toContain("Varade summa");
+    expect(screenProfile({ ...ordinary, audit_income: 5000001 }, 2600000, from, to, true).assurance).toBe("audit_threshold");
+  });
   it("keeps audit values and category income distinct and refuses missing inputs or exceptional entities", () => {
     expect(screen(2500000, { audit_income: 5000000 }).assurance).toBe("review_threshold");
     expect(screen(2500000.01, { audit_income: 5000000.01 }).assurance).toBe("audit_threshold");

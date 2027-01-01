@@ -1934,6 +1934,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     ];
     const basis = annualWorksheet(worksheet, {
       name: invoiceInfo.invoice_company_name, from, to, preliminary: to >= asOf,
+      assetsUnconfirmed: openingBalanceApiIncomplete || emptyJournals.length > 0 || unresolved.total_issues > 0 ||
+        earlierUnresolved.total_issues > 0 || Math.abs(balanceDifference) >= 0.01,
       openingRetained: startRetained, priorResult: startResult,
       retained: accounts.some(a => a.id === closeAccounts.retainedEarnings && a.account_type_est === "Omakapital") &&
         !openingBalanceApiIncomplete && !resultReconciliationDifference && !balanceDifference ? endRetained : null,
