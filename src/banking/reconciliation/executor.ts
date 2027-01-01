@@ -31,6 +31,7 @@ import { toUtcDay } from "../../date-utils.js";
 import {
   DUPLICATE_SCAN_WINDOW_DAYS,
   annotateDistinctSourceReferences,
+  differentSourceReference,
   findDuplicateBankPostings,
   resolveBankDimensionsSafe,
   transactionSourceReferenceIdentity,
@@ -93,8 +94,11 @@ import {
   mirrorIbanConflict,
   sourceIbanConflicts,
   feeDifferingJournalReason,
+  exchangeDifferingJournalReason,
+  exchangeDifferingTransferJournals,
   feeDifferingTransferJournals,
   journalNamesAnotherRowOf,
+  journalRegistersForeignRow,
   nearbyTransferJournals,
   possibleFeePair,
   hasMirrorPostingEvidence,
@@ -1371,7 +1375,7 @@ function competingMirrors(
 export async function runInterAccountMatching(
   api: ApiContext,
   input: InterAccountInput,
-  opts?: { fresh?: boolean; pendingAtMatch?: Map<number, ReturnType<typeof snapshotBankTransaction>> },
+  opts?: { fresh?: boolean; pendingAtMatch?: Map<number, ReturnType<typeof snapshotBankTransaction>>; ledgerAtMatch?: { journals: readonly Journal[]; rows: readonly Transaction[] } },
 ): Promise<InterAccountMatchResult> {
   const maxGap = validateInterAccountDateGap(input.maxDateGap);
   const target_accounts_dimensions_id = input.targetAccountsDimensionsId;
@@ -1465,8 +1469,19 @@ export async function runInterAccountMatching(
 
   // Load one BookingGuard snapshot of existing confirmed inter-account journals.
   const guard = await BookingGuard.load(api, { ownDimensionIds, reportOnly });
+  if (opts?.ledgerAtMatch) Object.assign(opts.ledgerAtMatch, { journals: guard.journals, rows: listedTx });
 
   const DAY_MS = 86_400_000;
+
+  /** The listed row of a leg's own account that `journalId` registers under another bank reference: an equal transfer from or to that account, not this one. */
+  function otherRowRegisteredBy(journalId: number, legs: readonly Transaction[]): { row_id: number; leg_id: number } | undefined {
+    const journal = guard.journals.find(j => j.id === journalId);
+    if (journal?.operation_type !== "TRANSACTION" || journal.operations_id == null) return undefined;
+    const row = listedTx.find(candidate => candidate.id === journal.operations_id);
+    const leg = row && legs.find(candidate => candidate.id !== row.id &&
+      differentSourceReference(transactionSourceReferenceIdentity(candidate), transactionSourceReferenceIdentity(row)));
+    return leg ? { row_id: row.id!, leg_id: leg.id! } : undefined;
+  }
 
   /**
    * B1: a journal labelled with either leg's bank reference decides first (the
@@ -1479,11 +1494,18 @@ export async function runInterAccountMatching(
   ): TransferResolution {
     const claim = transferReferenceClaim(counterpart ? [tx, counterpart] : [tx], guard.journals, tx, targetDim, amount);
     if (claim !== undefined) return claim;
-    const resolution = resolveWithReferences(transferReferencesOf(tx, guard.journals), (reference, consumeNow) => resolveTransfer(
+    const resolve = (consumeJournal: boolean) => resolveWithReferences(transferReferencesOf(tx, guard.journals), (reference, consumeNow) => resolveTransfer(
       guard,
       { sourceDim: tx.accounts_dimensions_id, targetDim, amount, date: tx.date, maxGapDays, reference },
       tx, consumeNow,
-    ), consume);
+    ), consumeJournal);
+    const probe = resolve(false);
+    if (probe.status === "matched" && probe.pool === "snapshot" && probe.matched_on !== "reference") {
+      // Not consumed: the journal stays free for its own transfer's other row.
+      const other = otherRowRegisteredBy(probe.journal_id, counterpart ? [tx, counterpart] : [tx]);
+      if (other) return { status: "uncovered", kind: "registers_other_row", journal_id: probe.journal_id, ...other };
+    }
+    const resolution = consume ? resolve(true) : probe;
     if (resolution.status !== "none") return resolution;
     const day = toUtcDay(tx.date);
     const otherLabelled = otherLabelledTransferJournals(guard.journals, tx, targetDim, amount,
@@ -1538,6 +1560,9 @@ export async function runInterAccountMatching(
   function uncoveredReason(resolution: Extract<TransferResolution, { status: "uncovered" }>, amount: number, sourceTitle: string, targetTitle: string): string {
     if (resolution.kind === "does_not_move") {
       return `Journal #${resolution.journal_id} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then correct the journal or confirm one row of the transfer inline, never both legs.`;
+    }
+    if (resolution.kind === "registers_other_row") {
+      return `Journal #${resolution.journal_id} books bank row ${resolution.row_id} of the same account as transaction ${resolution.leg_id}, and the two rows carry different bank references: transaction ${resolution.leg_id} looks like a second, equal transfer of ${amount} EUR between ${sourceTitle} and ${targetTitle} that is not booked yet. Compare both bank statements. If it is, confirm one row of it inline after the owner approves, never both legs. Only if it is a copy of row ${resolution.row_id}, delete it after the owner approves.`;
     }
     const ids = resolution.journal_ids.map(id => `#${id}`).join(", ");
     const claim = resolution.kind === "moves_transfer_other_label"
@@ -2383,13 +2408,17 @@ export async function runInterAccountMatching(
         bTarget.reasons.includes("counterparty_iban_is_own_account");
       const pair = possibleFeePair(a, b, maxGap, reciprocalIbans, maxGap);
       if (!pair) continue;
-      const { out, inc, directionsProven, aAmount, bAmount } = pair;
+      const { out, inc, directionsProven, exchangeOnly, aAmount, bAmount } = pair;
       // An existing journal already covering either leg is handled by the
       // one-sided journal check below (skip / ambiguous_refless), not here.
       const covered = (tx: Transaction, target: number, amount: number) =>
         resolveExistingJournal(tx, target, amount, maxGap, false).status !== "none";
       if (covered(a, b.accounts_dimensions_id, aAmount) || covered(b, a.accounts_dimensions_id, bAmount)) continue;
 
+      if (exchangeOnly) {
+        reportBlockedPair(out, inc, Math.min(aTarget.confidence, bTarget.confidence), "conflicting_transfer_amounts");
+        continue;
+      }
       blockedOneSidedTxIds.add(a.id!);
       blockedOneSidedTxIds.add(b.id!);
       ambiguousPairs.push({
@@ -2692,7 +2721,9 @@ export async function runInterAccountMatching(
       dimensionId: tx.accounts_dimensions_id, targetDim: targetDimension, amountsEur: [amountEur], date: tx.date,
       direction: signedBankTransactionDirection(tx), maxGap,
     }, booksOther);
-    if (labelledJournalIds.length + feeJournalIds.length > 0 && !secondTurn.has(tx.id)) {
+    // Or at the other bank's EUR value, when one side is in another currency.
+    const exchangeJournalIds = exchangeDifferingTransferJournals(guard.journals, tx, targetDimension, journalRegistersForeignRow(listedTx), booksOther);
+    if (labelledJournalIds.length + feeJournalIds.length + exchangeJournalIds.length > 0 && !secondTurn.has(tx.id)) {
       secondTurn.add(tx.id);
       oneSidedQueue.push(tx);
       continue;
@@ -2711,6 +2742,14 @@ export async function runInterAccountMatching(
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle, code: "possible_fee_deducted_transfer",
         reason: feeDifferingJournalReason(tx, amountEur, sourceTitle, targetTitle, feeJournalIds, guard.journals),
+      });
+      continue;
+    }
+    if (exchangeJournalIds.length > 0) {
+      ambiguousRefless.push({
+        transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
+        source_account: sourceTitle, target_account: targetTitle, code: "conflicting_transfer_amounts",
+        reason: exchangeDifferingJournalReason(tx, amountEur, sourceTitle, targetTitle, exchangeJournalIds),
       });
       continue;
     }
@@ -2850,7 +2889,8 @@ export async function executeInterAccount(
   input: InterAccountExecutionInput,
 ): Promise<ReconExecResult<InterAccountExecution>> {
   const pendingAtMatch = new Map<number, ReturnType<typeof snapshotBankTransaction>>();
-  const match = await runInterAccountMatching(api, input, { fresh: true, pendingAtMatch });
+  const ledgerAtMatch: { journals: readonly Journal[]; rows: readonly Transaction[] } = { journals: [], rows: [] };
+  const match = await runInterAccountMatching(api, input, { fresh: true, pendingAtMatch, ledgerAtMatch });
   const dimensionToAccountsId = match.dimensionToAccountsId;
   const companyClientsId = match.companyClientsId;
 
@@ -2887,6 +2927,7 @@ export async function executeInterAccount(
     const needsClientUpdate = action.confirmedClientsId == null && companyClientsId != null;
     let clientWritten = false;
     let sourceConfirmed = false;
+    let checkedLegs: Transaction[] = [];
     const sourceExpected = () => action.sourceMaterial && ({...action.sourceMaterial,
       clients_id: clientWritten ? companyClientsId : action.sourceMaterial.clients_id});
     const verifyPairEvidence = (source: Transaction, mirror: Transaction | undefined, bankAccounts: Parameters<typeof buildBankAccountLookups>[0], accountDimensions: Parameters<typeof buildBankAccountLookups>[1]) => {
@@ -2922,8 +2963,10 @@ export async function executeInterAccount(
     /**
      * B1 at the write: a journal labelled with either leg's bank reference, or
      * one moving this transfer under another label, may book it already (it can
-     * appear after the plan was matched). `except` is the row's own
-     * registration journal.
+     * appear after the plan was matched). So may one that began to move it since
+     * the plan was matched, under no label or at an amount that a fee or the
+     * other bank's exchange rate explains: what was there then, the matching has
+     * weighed. `except` is the row's own registration journal.
      */
     const transferJournalClaimed = (legs: readonly Transaction[], journals: readonly Journal[], except?: number) => {
       const others = journals.filter(journal => except === undefined || journal.id !== except);
@@ -2931,8 +2974,20 @@ export async function executeInterAccount(
       const gap = Math.max(validateInterAccountDateGap(input.maxDateGap), action.pairEvidence?.maxDateGap ?? 0);
       const days = legs.map(leg => toUtcDay(leg.date));
       const source = legs.find(leg => leg.id === action.confirmedTxId) ?? legs[0]!;
-      return otherLabelledTransferJournals(others, source, action.targetDimensionId, action.distributionAmount,
-        Math.min(...days) - gap * 86_400_000, Math.max(...days) + gap * 86_400_000).length > 0;
+      if (otherLabelledTransferJournals(others, source, action.targetDimensionId, action.distributionAmount,
+        Math.min(...days) - gap * 86_400_000, Math.max(...days) + gap * 86_400_000).length > 0) return true;
+      // This run's own registrations and those of another row of a leg's account book other transfers.
+      const booksOther = (journal: Journal) => journal.operation_type === "TRANSACTION" && journal.operations_id != null &&
+        (ownConfirmed.has(journal.operations_id) || ledgerAtMatch.rows.some(row => row.id === journal.operations_id &&
+          legs.every(leg => leg.id !== row.id) && legs.some(leg => leg.accounts_dimensions_id === row.accounts_dimensions_id)));
+      const moving = (list: readonly Journal[]) => [
+        ...nearbyTransferJournals(list, source, action.targetDimensionId, action.distributionAmount, booksOther),
+        ...feeDifferingTransferJournals(list, { dimensionId: source.accounts_dimensions_id, targetDim: action.targetDimensionId,
+          amountsEur: [action.distributionAmount], date: source.date, direction: signedBankTransactionDirection(source), maxGap: gap }, booksOther),
+        ...exchangeDifferingTransferJournals(list, source, action.targetDimensionId, journalRegistersForeignRow(ledgerAtMatch.rows), booksOther),
+      ];
+      const weighed = new Set(moving(ledgerAtMatch.journals));
+      return moving(others).some(id => !weighed.has(id));
     };
     const verifyTransferMaterial = async (source: Transaction) => {
       const expected = sourceExpected();
@@ -2987,9 +3042,10 @@ export async function executeInterAccount(
         const fresh = await api.transactions.get(action.confirmedTxId);
         if (!fresh || !isProjectTransaction(fresh)) return { outcome: "drift", error_code: "transaction_not_project" };
         const mirror = action.deleteTxId != null ? await api.transactions.get(action.deleteTxId) : undefined;
-        const ledger = await recheckJournals(mirror ? [fresh, mirror] : [fresh]);
+        checkedLegs = mirror ? [fresh, mirror] : [fresh];
+        const ledger = await recheckJournals(checkedLegs);
         if (!ledger) return {outcome: "drift", error_code: "ledger_reads_disagree"};
-        if (transferJournalClaimed(mirror ? [fresh, mirror] : [fresh], ledger)) return {outcome: "drift", error_code: "transfer_journal_claimed"};
+        if (transferJournalClaimed(checkedLegs, ledger)) return {outcome: "drift", error_code: "transfer_journal_claimed"};
         if (!(await verifyTransferMaterial(fresh))) return {outcome: "drift", error_code: "transaction_material_drift"};
         if (!fresh || !isProjectTransaction(fresh)) return { outcome: "drift", error_code: "transaction_not_project" };
         if (roundMoney(fresh.amount) !== roundMoney(action.confirmedNominalAmount)) return { outcome: "drift", error_code: "amount_changed" };
@@ -3004,7 +3060,16 @@ export async function executeInterAccount(
           return { outcome: "failed", error_code: "distribution_unresolvable", mutation_occurred: false };
         }
         try {
-          await api.transactions.confirm(action.confirmedTxId, [distribution], { autoFixClientsId: false, expectedTransaction: sourceExpected(), expectedLinkedInvoices: {} });
+          // The lock confirm_transaction holds: the other row confirmed since the check above has its journal by now.
+          // No invalidation here: a confirm in this server clears the cached list, otherwise nothing is read again.
+          const claimed = await api.transactions.withConfirmLock("own_transfer", async () => {
+            const ledger = await recheckRunJournals(api.journals, runJournals, checkedLegs.map(leg => leg.date), ownConfirmed);
+            if (runJournals.disagree) return "ledger_reads_disagree";
+            if (transferJournalClaimed(checkedLegs, ledger)) return "transfer_journal_claimed";
+            await api.transactions.confirm(action.confirmedTxId, [distribution], { autoFixClientsId: false, expectedTransaction: sourceExpected(), expectedLinkedInvoices: {} });
+            return undefined;
+          });
+          if (claimed) return { outcome: "failed", error_code: claimed, mutation_occurred: false };
           sourceConfirmed = true;
           ownConfirmed.add(action.confirmedTxId);
           logAudit({

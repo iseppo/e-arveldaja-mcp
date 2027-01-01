@@ -19,9 +19,12 @@ import {
   inferOneSidedTransfer,
   sourceIbanConflicts,
   feeDifferingJournalReason,
+  exchangeDifferingJournalReason,
+  exchangeDifferingTransferJournals,
   feeDifferingTransferJournals,
   journalNamesAnotherRowOf,
   journalRegistersRowOn,
+  journalRegistersForeignRow,
   nearbyTransferJournals,
   possibleFeePair,
   isCamtCounterpartyIbanOmitted,
@@ -292,7 +295,11 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
           }
           const reciprocalIbans = otherTarget.reasons.includes("counterparty_iban_is_own_account") &&
             inferOneSidedTransfer(tx, inferenceLookups, inferenceCache).reasons.includes("counterparty_iban_is_own_account");
-          if (possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans, UNCONFIRMED_DUPLICATE_WINDOW_DAYS)) {
+          const near = possibleFeePair(tx, other, UNCONFIRMED_DUPLICATE_WINDOW_DAYS, reciprocalIbans, UNCONFIRMED_DUPLICATE_WINDOW_DAYS);
+          if (near?.exchangeOnly) {
+            return `Possible currency exchange with transaction ${other.id} (${near.aAmount} vs ${near.bAmount} EUR): each bank states its own EUR value, and reconcile holds the pair for review. If they are the same transfer, book it once; otherwise confirm each separately.`;
+          }
+          if (near) {
             return `Possible fee-deducted transfer with transaction ${other.id} (${tx.amount} vs ${other.amount}); reconcile holds the pair for review. If they are the same transfer, book it once with the fee split; otherwise confirm each separately.`;
           }
         }
@@ -305,13 +312,17 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
         if (nearby.length > 0) {
           return `Journal(s) ${nearby.map(id => `#${id}`).join(", ")} already move ${comparableTransactionAmount(tx)} EUR on this account in this direction, with the other own account opposite, within 7 days, so this transfer may already be booked. Compare both bank statements. If it is, book nothing and delete this row after the owner approves (importing the statement again may bring it back); only a separate transfer is confirmed, after the owner approves.`;
         }
+        const title = (dim: number) => dimensionToTitle.get(dim) ?? `dim:${dim}`;
         const feeJournalIds = feeDifferingTransferJournals(allJournals, {
           dimensionId: tx.accounts_dimensions_id, targetDim, amountsEur: [comparableTransactionAmount(tx)], date: tx.date,
           direction: signedBankTransactionDirection(tx), maxGap: UNCONFIRMED_DUPLICATE_WINDOW_DAYS,
         }, booksOther);
         if (feeJournalIds.length > 0) {
-          const title = (dim: number) => dimensionToTitle.get(dim) ?? `dim:${dim}`;
           return feeDifferingJournalReason(tx, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), feeJournalIds, allJournals);
+        }
+        const exchangeJournalIds = exchangeDifferingTransferJournals(allJournals, tx, targetDim, journalRegistersForeignRow(allTx), booksOther);
+        if (exchangeJournalIds.length > 0) {
+          return exchangeDifferingJournalReason(tx, comparableTransactionAmount(tx), title(tx.accounts_dimensions_id), title(targetDim), exchangeJournalIds);
         }
         return undefined;
       };

@@ -37,7 +37,7 @@ function exactApi() {
     transactions: { invalidateListCache: vi.fn(), listAll: vi.fn(async () => [current]),
       get: vi.fn(async () => ({ ...current, status: registered ? "CONFIRMED" : "PROJECT",
         ...(registered ? { items: [{ relation_table: "sale_invoices", relation_id: 501, amount: 100, base_amount: 100 }] } : {}) })),
-      confirm: vi.fn(async () => { registered = true; return {}; }) },
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(async () => { registered = true; return {}; }) },
     clients: { listAllCached: vi.fn(async () => []) },
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn(async () => [currentSale]), get: vi.fn(async () => currentSale) },
     purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn(async () => []) },
@@ -102,7 +102,7 @@ it("M5 public execution retains a mirror changed during the preceding source con
   const api: any = {
     transactions: { invalidateListCache: vi.fn(), listAll: vi.fn(async () => [out, mirror]),
       get: vi.fn(async (id: number) => id === 1 ? source : currentMirror), update: vi.fn(),
-      confirm: vi.fn(async () => {
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(async () => {
         source = { ...out, status: "CONFIRMED", items: [{ accounts_id: 1020, accounts_dimensions_id: 200, amount: 100, base_amount: 100, cl_currencies_id: "EUR" }] };
         currentMirror = { ...mirror, amount: 999, base_amount: 999, bank_account_name: "External supplier", bank_account_no: "DE89370400440532013000" };
         return {};

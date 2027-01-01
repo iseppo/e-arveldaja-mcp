@@ -43,7 +43,7 @@ function setup(rows: Transaction[], journals: Journal[] = []) {
       invalidateListCache: vi.fn(),
       get: vi.fn(async (id: number) => ({ ...byId().get(id)! })),
       update: vi.fn(),
-      confirm: vi.fn(async (_id: number, _distribution: unknown) => ({})),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(async (_id: number, _distribution: unknown) => ({})),
       delete: vi.fn(),
     },
     saleInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), invalidateListCache: vi.fn() },

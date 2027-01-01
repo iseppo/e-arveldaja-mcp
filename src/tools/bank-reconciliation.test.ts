@@ -74,7 +74,7 @@ function setupReconciliationTool(options: {
     transactions: {
       invalidateListCache: vi.fn(),
       listAll: vi.fn().mockResolvedValue(withLiveCurrency(options.transactions) ?? []),
-      confirm: vi.fn().mockResolvedValue({}),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
     },
     saleInvoices: {
       invalidateListCache: vi.fn(),
@@ -106,7 +106,7 @@ function setupReconciliationTool(options: {
 function getReconciliationToolOptions(toolName: string): { description?: string; inputSchema?: Record<string, unknown> } {
   const server = { registerTool: vi.fn() } as any;
   const api = {
-    transactions: { invalidateListCache: vi.fn(), listAll: vi.fn(), confirm: vi.fn() },
+    transactions: { invalidateListCache: vi.fn(), listAll: vi.fn(), withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn() },
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn() },
     purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn() },
     readonly: {
@@ -146,7 +146,7 @@ function setupInterAccountTool(options: {
         return {...tx, ...updated.get(id), ...(confirmed.has(id) ? {status:"CONFIRMED",items:confirmed.get(id)} : {})};
       }),
       update: vi.fn(async (id: number, body: any) => {updated.set(id, body); return {};}),
-      confirm: vi.fn(async (id: number, distributions: any[]) => {
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(async (id: number, distributions: any[]) => {
         const tx = rows.find((row: any) => row.id === id)!;
         confirmed.set(id, distributions.map(row => ({accounts_id:row.related_id, accounts_dimensions_id:row.related_sub_id, amount:row.amount, base_amount:row.amount, cl_currencies_id:"EUR"})));
         const incoming = /(?:dir|d)=CRDT/.test(String(tx.description));
@@ -910,7 +910,7 @@ function createAutoConfirmApi(rawOptions: {
         return tx ?? { id, status: "PROJECT", clients_id: null };
       }),
       update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockResolvedValue({}),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
     },
     saleInvoices: {
       invalidateListCache: vi.fn(),
@@ -5674,10 +5674,32 @@ describe("reconcile_inter_account_transfers: CAMT marker IBAN (F4)", () => {
     const proposals = (payload: ReconInterAccountPayload) => payload.already_handled.filter(row => row.mirror_proposal);
 
     it("reports a duplicate on the same side without proposing a mirror deletion", async () => {
-      const { handler } = setup([{ ...camtRow(5001), status: "CONFIRMED" }, camtRow(5002)]);
+      const { handler } = setup([{ ...camtRow(5001, { ref: "REF1" }), status: "CONFIRMED" }, camtRow(5002, { ref: "REF1" })]);
       const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
       expect(dry.already_handled).toEqual([expect.objectContaining({ transaction_id: 5002, existing_journal_id: 9001 })]);
       expect(proposals(dry)).toEqual([]);
+    });
+
+    it("holds a second equal transfer from the same side, under its own bank reference, instead of calling it booked", async () => {
+      const { handler, api } = setup([{ ...camtRow(5001), status: "CONFIRMED" }, camtRow(5002)]);
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+      expect(dry.already_handled).toEqual([]);
+      expect(dry.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [5002], reason: expect.stringContaining("Journal #9001 books bank row 5001") })]);
+      expect(dry.ambiguous_refless[0]!.reason).toContain("transaction 5002 looks like a second, equal transfer of 600 EUR");
+      await executeInterAccount(handler);
+      expect(api.transactions.confirm).not.toHaveBeenCalled();
+      expect(api.transactions.delete).not.toHaveBeenCalled();
+    });
+
+    it("holds a second equal pair, whose first transfer is booked from the same account, and keeps the first one's own mirror booked", async () => {
+      const wise = (id: number) => ({ ...counterpart(), id, status: "PROJECT", description: `WISE:TRANSFER-${id} top-up [source_direction=IN]`, bank_account_no: LHV_IBAN });
+      const { handler } = setup([{ ...camtRow(5001), status: "CONFIRMED" }, camtRow(5002), wise(5003)]);
+      const dry = parseToolPayload<ReconInterAccountPayload>((await handler({})).content[0]!.text);
+      expect(dry.already_handled).toEqual([]);
+      expect(dry.ambiguous_refless.map(row => row.transaction_ids)).toEqual([[5002, 5003]]);
+      const mirrorOnly = setup([{ ...camtRow(5001), status: "CONFIRMED" }, wise(5003)]);
+      const alone = parseToolPayload<ReconInterAccountPayload>((await mirrorOnly.handler({})).content[0]!.text);
+      expect(alone.already_handled.map(row => row.transaction_id)).toEqual([5003]);
     });
 
     it("proposes the sole same-key mirror for explicit deletion, in dry run and execute, and never deletes it", async () => {
