@@ -99,6 +99,7 @@ import {
   groupTransactionsByCounterparty,
   invoiceClassificationStatus,
   OPEN_INVOICE_NEAR_AMOUNT,
+  purchaseAccountNames,
   shouldProcessExpenseAsPurchaseInvoice,
   transactionClassificationStatus,
 } from "./classification-policy.js";
@@ -783,7 +784,7 @@ function historyDistributionFor(
 
 function historyBookingSuggestion(
   history: CounterpartyHistorySuggestion,
-  accounts: Array<{ id?: number; name_est?: string }>,
+  accounts: Array<{ id?: number; name_est?: string; name_eng?: string }>,
   applicable = false,
 ): ClassifiedTransactionSuggestion {
   const account = accounts.find(candidate => candidate.id === history.account_id);
@@ -796,7 +797,7 @@ function historyBookingSuggestion(
     : "";
   return {
     purchase_account_id: history.account_id,
-    purchase_account_name: account ? `${history.account_id} ${account.name_est}` : undefined,
+    ...purchaseAccountNames(account),
     ...(history.dimension_id !== null ? { purchase_account_dimensions_id: history.dimension_id } : {}),
     source: "transaction_history",
     reason: applicable

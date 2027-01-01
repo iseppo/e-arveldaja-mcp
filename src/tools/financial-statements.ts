@@ -7,6 +7,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice, Transaction } from "../types/api.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
+import { accountLabel, englishName } from "../account-names.js";
 import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { roundMoney, effectiveGross, eurGross, isSaleCreditNote } from "../money.js";
 import { readOnly } from "../annotations.js";
@@ -230,7 +231,7 @@ export async function computeBalanceSheetReport(
     );
   }
 
-  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, balance: a.balance }));
+  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, ...englishName(a), balance: a.balance }));
   return {
     date,
     assets: { items: items(assets), total: roundMoney(totalAssets) },
@@ -301,7 +302,7 @@ export async function computeProfitAndLossReport(
   const warnings: string[] = [];
   if (calculatedResult && Math.abs(calculatedResult.balance) >= 0.01) {
     warnings.push(
-      `Account ${calculatedResultAccount} (${calculatedResult.name_est}) balance ${calculatedResult.balance} EUR (${calculatedResult.balance_type}) excluded: ` +
+      `Account ${calculatedResultAccount} (${accountLabel(calculatedResult)}) balance ${calculatedResult.balance} EUR (${calculatedResult.balance_type}) excluded: ` +
       "it is the counter-account of the RIK year-end result entry (D 9000 / K 2970), not revenue or expense.",
     );
   }
@@ -309,7 +310,7 @@ export async function computeProfitAndLossReport(
     warnings.push(`${excludedClosing.size} year-end closing journal(s) excluded so revenue and expenses show the period's activity rather than the post-close zero balances.`);
   }
 
-  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, amount: a.balance }));
+  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, ...englishName(a), amount: a.balance }));
   return {
     period: { from: dateFrom, to: dateTo },
     revenue: { items: items(revenue), total: roundMoney(totalRevenue) },

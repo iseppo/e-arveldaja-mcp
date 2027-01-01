@@ -429,6 +429,17 @@ describe("month_overview with partial data", () => {
     expect(question(whole, "negative_cash")!.accounts![1]).not.toHaveProperty("name");
   });
 
+  it("gives the English account names beside the Estonian ones", async () => {
+    const b = serviceCompany();
+    b.row("2022-10-12", "C", 41, [b.d(5200, 41)], { accounts_dimensions_id: 2 });
+    for (const [id, name] of [[1020, "Bank accounts"], [5230, "Advertising"]] as const) b.accounts.find(a => a.id === id)!.name_eng = name;
+    b.bankAccounts.find(a => a.accounts_dimensions_id === 2)!.account_name_eng = "Second account";
+    const o = await overviewOf(b);
+    expect(question(o, "negative_cash")!.accounts).toMatchObject([{ account: "Pank", account_eng: "Bank accounts",
+      name: expect.stringMatching(/UNTRUSTED_OCR_START[^]*Teine konto/), name_eng: expect.stringMatching(/UNTRUSTED_OCR_START[^]*Second account/) }]);
+    expect(o.unusual_costs.items).toMatchObject([{ account_id: 5230, account_eng: "Advertising" }]);
+  });
+
   it("does not ask for the document of another month's invoice paid in this one", async () => {
     const b = serviceCompany();
     b.pay(LAST + "-15", b.purchase("2022-10-05", 5200, 80, 29, { base_document_files_id: null }));

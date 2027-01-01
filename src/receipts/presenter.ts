@@ -1,5 +1,7 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { toolError } from "../tool-error.js";
+import { englishName } from "../account-names.js";
+import type { Account } from "../types/api.js";
 import { describeIntakePostings } from "../documents/duplicate-evidence.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { boundedRecoveryList } from "./recovery-list.js";
@@ -140,9 +142,10 @@ export function compactReceiptRow(row: PublicReceiptRow, source: ReceiptBatchFil
   }
   const bookingSuggestion = next.booking_suggestion as Record<string, unknown> | undefined;
   if (bookingSuggestion !== undefined) {
+    const account = bookingSuggestion.suggested_account as Account | undefined;
     next.booking_suggestion = {
       ...bookingSuggestion,
-      ...("suggested_account" in bookingSuggestion ? { suggested_account: pickKeys(bookingSuggestion.suggested_account, ["id", "name_est"]) } : {}),
+      ...("suggested_account" in bookingSuggestion ? { suggested_account: account && { ...pickKeys(account, ["id", "name_est"]) as object, ...englishName(account) } } : {}),
       ...("suggested_purchase_article" in bookingSuggestion ? { suggested_purchase_article: pickKeys(bookingSuggestion.suggested_purchase_article, ["id", "name"]) } : {}),
     };
   }

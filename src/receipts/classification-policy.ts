@@ -1,5 +1,6 @@
 import type { Account, Client, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
+import { englishName } from "../account-names.js";
 import type { getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
 import { sameCompanyIdentity } from "../company-name.js";
 import { resolveAutoBookingRuleTargets, resolveMergedPurchaseAccountDimension } from "./rule-targets.js";
@@ -85,14 +86,23 @@ export function groupTransactionsByCounterparty(transactions: Transaction[]): Tr
   return [...groups.values()].sort((a, b) => a.display_counterparty.localeCompare(b.display_counterparty));
 }
 
+/** "number name" of a suggested account, in Estonian and, when it differs, in English. */
+export function purchaseAccountNames(
+  account: { id?: number; name_est?: string; name_eng?: string } | undefined,
+): Pick<ClassifiedTransactionSuggestion, "purchase_account_name" | "purchase_account_name_eng"> {
+  const { name_eng } = englishName(account);
+  return {
+    purchase_account_name: account ? `${account.id} ${account.name_est}` : undefined,
+    ...(name_eng && { purchase_account_name_eng: `${account!.id} ${name_eng}` }),
+  };
+}
+
 function buildSuggestionFromBookingHistory(bookingSuggestion: BookingSuggestion): ClassifiedTransactionSuggestion {
   return {
     purchase_article_id: bookingSuggestion.item.cl_purchase_articles_id,
     purchase_article_name: bookingSuggestion.suggested_purchase_article?.name,
     purchase_account_id: bookingSuggestion.item.purchase_accounts_id ?? bookingSuggestion.suggested_account?.id,
-    purchase_account_name: bookingSuggestion.suggested_account
-      ? `${bookingSuggestion.suggested_account.id} ${bookingSuggestion.suggested_account.name_est}`
-      : undefined,
+    ...purchaseAccountNames(bookingSuggestion.suggested_account),
     purchase_account_dimensions_id: bookingSuggestion.item.purchase_accounts_dimensions_id ?? undefined,
     liability_account_id: bookingSuggestion.suggested_liability_account_id ?? DEFAULT_LIABILITY_ACCOUNT,
     vat_rate_dropdown: bookingSuggestion.item.vat_rate_dropdown ?? undefined,
@@ -126,9 +136,10 @@ function buildSuggestionFromRule(
     purchase_article_id: purchaseArticleId,
     purchase_article_name: article?.name_est ?? article?.name_eng ?? baseSuggestion?.purchase_article_name,
     purchase_account_id: purchaseAccountId,
-    purchase_account_name: account
-      ? `${account.id} ${account.name_est}`
-      : baseSuggestion?.purchase_account_name,
+    ...(account ? purchaseAccountNames(account) : {
+      purchase_account_name: baseSuggestion?.purchase_account_name,
+      purchase_account_name_eng: baseSuggestion?.purchase_account_name_eng,
+    }),
     purchase_account_dimensions_id: purchaseAccountDimensionsId,
     liability_account_id: rule.liability_account_id ?? baseSuggestion?.liability_account_id ?? DEFAULT_LIABILITY_ACCOUNT,
     vat_rate_dropdown: rule.vat_rate_dropdown ?? baseSuggestion?.vat_rate_dropdown,
@@ -229,7 +240,7 @@ function buildForcedCategorySuggestion(
     purchase_article_id: undefined,
     purchase_article_name: undefined,
     purchase_account_id: account?.id,
-    purchase_account_name: account ? `${account.id} ${account.name_est}` : undefined,
+    ...purchaseAccountNames(account),
     liability_account_id: DEFAULT_LIABILITY_ACCOUNT,
     source: "category_default",
     reason: reasonParts.join(" "),
@@ -313,7 +324,7 @@ export function buildClassificationSuggestion(
     purchase_article_id: article?.id,
     purchase_article_name: article?.name_est ?? article?.name_eng,
     purchase_account_id: account?.id ?? article?.accounts_id,
-    purchase_account_name: account ? `${account.id} ${account.name_est}` : undefined,
+    ...purchaseAccountNames(account),
     liability_account_id: DEFAULT_LIABILITY_ACCOUNT,
     source: article ? "keyword_match" : "fallback",
     reason: options?.manualReviewReason ? `${reason} ${options.manualReviewReason}` : reason,

@@ -110,7 +110,8 @@ function renderOverview(value: MonthOverviewResult): Record<string, unknown> {
     overdue: { ...overdue, receivables: side(overdue.receivables), payables: side(overdue.payables) },
     unusual_costs: { ...unusual_costs, items: unusual_costs.items?.map(item => ({ ...item, entries: item.entries.map(wrapWho) })) ?? null },
     open_questions: value.open_questions.map(q => ({ ...q,
-      ...(q.accounts && { accounts: q.accounts.map(a => ({ ...a, ...(a.name && { name: wrapUntrustedOcr(capUntrustedText(a.name, 80).text) }) })) }),
+      ...(q.accounts && { accounts: q.accounts.map(a => ({ ...a, ...(a.name && { name: wrapUntrustedOcr(capUntrustedText(a.name, 80).text) }),
+        ...(a.name_eng && { name_eng: wrapUntrustedOcr(capUntrustedText(a.name_eng, 80).text) }) })) }),
       ...(q.partners && { partners: q.partners.map(wrapWho) }) })),
   };
 }

@@ -12,6 +12,7 @@ import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { roundMoney, roundMoneyExact } from "../money.js";
 import { invoiceDeletionClear } from "../purchase-invoice-status.js";
 import { findAccountByName } from "../account-resolution.js";
+import { accountLabel } from "../account-names.js";
 import { resolveBundleStorePath } from "../accounting-rules.js";
 import { BookingGuard, RecoveredJournalRejectedError } from "../booking-guard.js";
 import { canonicalPoolPostings, checkJournalDetail, isEurJournal, listedJournalConflicts } from "../lightyear/journal-evidence.js";
@@ -461,7 +462,7 @@ function resolveLiabilityAccount(accounts: Account[], override: number | undefin
   }
   if (VAT_COLLECTION_NAME_RE.test((account.name_est ?? "").trim())) {
     return {
-      error: refuse("limited_vat_liability_account_is_collection", `Account ${found} ("${account.name_est}") is the VAT collection account. The entry e-arveldaja makes from the filed KMD already credits it (D 2511 / K 2510), so crediting it here would count the VAT twice. Use the output-VAT account (standard 2511 "Käibemaks müügil (täismäär)"). / See on käibemaksu kogumiskonto; KMD alusel kanne krediteerib seda ise (D 2511 / K 2510), siin krediteerimine kahekordistaks võla. Kasuta kontot 2511.`),
+      error: refuse("limited_vat_liability_account_is_collection", `Account ${found} ("${accountLabel(account)}") is the VAT collection account. The entry e-arveldaja makes from the filed KMD already credits it (D 2511 / K 2510), so crediting it here would count the VAT twice. Use the output-VAT account (standard 2511 "VAT upon sale (full rate)" / "Käibemaks müügil (täismäär)"). / See on käibemaksu kogumiskonto; KMD alusel kanne krediteerib seda ise (D 2511 / K 2510), siin krediteerimine kahekordistaks võla. Kasuta kontot 2511.`),
     };
   }
   return found;

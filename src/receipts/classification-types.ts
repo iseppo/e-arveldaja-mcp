@@ -40,6 +40,7 @@ export interface ClassifiedTransactionSuggestion {
   purchase_article_name?: string;
   purchase_account_id?: number;
   purchase_account_name?: string;
+  purchase_account_name_eng?: string;
   purchase_account_dimensions_id?: number;
   liability_account_id?: number;
   vat_rate_dropdown?: string;

@@ -6,6 +6,10 @@
 
   Details: menu, button and account names were read from the live English interface (e-Financials) on 2027-01-01. Workflow prompts, payroll payment guidance, chart-of-accounts errors and the API access hint changed. Messages in Estonian are unchanged. "0% / pöördKM" is Estonian in both interfaces; the English name of „Lisa käsitsi” could not be checked.
 
+- **Reports give account names in English too.** Before, most reports returned only the Estonian account names, so an English answer contained names the assistant had translated itself. Now the balance sheet, profit and loss, monthly overview, annual report, year-end entries and booking suggestions also carry the English name from your e-arveldaja chart of accounts. English messages name an account as "Sales revenue / Müügitulu". The Estonian names and all figures stay as they were.
+
+  Details: new fields `name_eng`, `account_name_eng`, `account_eng`, `label_eng` and `purchase_account_name_eng` stand beside the Estonian ones. They are left out when the English name is missing or the same. No extra requests are sent, and nothing new is written to e-arveldaja. Approved year-end plans do not depend on the English names.
+
 ## [0.82.0] - 2027-01-01
 
 - **Ask for a monthly overview for the manager.** Say for example "Prepare a manager's monthly overview for November". You get the month's result, money in and out, overdue invoices and unusually high costs in one answer. The result and the money in and out are compared with the previous month and the same month last year. Overdue invoices are not. It also says what may still change these figures, such as drafts, missing documents, a bank account that suddenly has no entries, or a bank account below zero in the books. When a customer or supplier balance cannot be verified, it names up to three of them to start with. An amount that could not be checked is shown as unknown with the reason, never as zero. Nothing is changed in e-arveldaja.

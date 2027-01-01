@@ -1447,6 +1447,7 @@ describe("buildClassificationSuggestion — EMTA tax payments", () => {
 
     expect(suggestion.purchase_account_id).toBe(1516);
     expect(suggestion.purchase_account_name).toBe("1516 EMTA ettemaksukonto");
+    expect(suggestion.purchase_account_name_eng).toBe("1516 ETCB prepayment account");
     expect(suggestion.purchase_article_id).toBeUndefined();
     expect(suggestion.source).toBe("category_default");
     expect(suggestion.reason).toContain("ettemaksukonto");

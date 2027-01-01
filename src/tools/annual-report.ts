@@ -30,6 +30,7 @@ import {
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
 import { resolveRestrictedReserveAccounts } from "../account-resolution.js";
+import { accountLabel, englishName } from "../account-names.js";
 import { classifyLiabilitySection, isCurrentAssetAccount, isNonCurrentAssetAccount, type LiabilityClass } from "../reporting/balance-sheet-sections.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
@@ -61,6 +62,8 @@ interface PostingPreview {
   accounts_id: number;
   accounts_dimensions_id?: number;
   account_name: string;
+  /** Shown only: never in the plan fingerprint or the created journal. */
+  account_name_eng?: string;
   type: PostingType;
   amount: number;
   description?: string;
@@ -85,10 +88,12 @@ interface JournalProposal {
 
 interface StatementLine {
   label: string;
+  label_eng?: string;
   amount: number;
   source_accounts: Array<{
     account_id: number;
     name: string;
+    name_eng?: string;
     amount: number;
   }>;
 }
@@ -152,12 +157,14 @@ export interface YearEndCloseAnalysis {
     prepaid_expense_review: Array<{
       account_id: number;
       account_name: string;
+      account_name_eng?: string;
       balance: number;
       reason: string;
     }>;
     accrued_liability_review: Array<{
       account_id: number;
       account_name: string;
+      account_name_eng?: string;
       balance: number;
       reason: string;
     }>;
@@ -293,6 +300,7 @@ function buildStatementLine(
     .map((balance) => ({
       account_id: balance.account_id,
       name: balance.name_est,
+      ...englishName(balance),
       amount: roundMoney(statementAmount(balance)),
     }))
     .filter((account) => Math.abs(account.amount) >= 0.01);
@@ -316,6 +324,7 @@ function buildSignedProfitAndLossLine(
     .map((balance) => ({
       account_id: balance.account_id,
       name: balance.name_est,
+      ...englishName(balance),
       amount: roundMoney(balance.account_type_est === "Kulud" ? -statementAmount(balance) : statementAmount(balance)),
     }))
     .filter((account) => Math.abs(account.amount) >= 0.01);
@@ -419,14 +428,21 @@ function buildUnresolvedItems(
 // Re-exported: callers and tests import the detector from here.
 export { isYearEndClosingJournal };
 
+function chartLabel(accounts: Account[], id: number, fallback: string): string {
+  const account = accounts.find((candidate) => candidate.id === id);
+  return account ? accountLabel(account) : fallback;
+}
+
 function buildBalanceLine(balance: AccountBalance): StatementLine {
   const amount = roundMoney(statementAmount(balance));
   return {
     label: balance.name_est,
+    ...englishName(balance, "label_eng"),
     amount,
     source_accounts: [{
       account_id: balance.account_id,
       name: balance.name_est,
+      ...englishName(balance),
       amount,
     }],
   };
@@ -505,6 +521,7 @@ function netDebit(journals: Journal[], accountId: number): number {
  * closing entry whose amount differs from the year's result, are flagged.
  */
 function buildCalculatedResultWarnings(
+  accounts: Account[],
   allJournals: Journal[],
   year: number,
   period: FinancialPeriod,
@@ -522,7 +539,7 @@ function buildCalculatedResultWarnings(
   const outsideAmount = roundMoney(-netCredit(outside, ids.calculatedResult));
   if (Math.abs(outsideAmount) >= 0.01) {
     warnings.push(
-      `Account ${ids.calculatedResult} (Arvestuslik koondtulemus) carries ${outsideAmount} EUR (debit − credit) from postings outside ` +
+      `Account ${ids.calculatedResult} (${chartLabel(accounts, ids.calculatedResult, "Arvestuslik koondtulemus")}) carries ${outsideAmount} EUR (debit − credit) from postings outside ` +
       `the RIK year-end result entry (${to}, ${ids.calculatedResult} ↔ ${ids.currentYearProfit}). It is excluded from the ` +
       "income statement; review and move those postings to the correct revenue/expense accounts.",
     );
@@ -562,6 +579,11 @@ function makeProposal(
   };
 }
 
+function postingNames(accountsById: Map<number, Account>, id: number, fallback: string) {
+  const account = accountsById.get(id);
+  return { account_name: account?.name_est ?? fallback, ...englishName(account, "account_name_eng") };
+}
+
 // Entry A (last day of the year): profit D 9000 / K 2970, loss D 2970 / K 9000.
 function buildResultEntryProposal(
   year: number,
@@ -572,8 +594,7 @@ function buildResultEntryProposal(
 ): JournalProposal {
   const amount = roundMoney(Math.abs(netProfit));
   const profit = netProfit > 0;
-  const calculatedName = accountsById.get(ids.calculatedResult)?.name_est ?? "Arvestuslik koondtulemus";
-  const currentName = accountsById.get(ids.currentYearProfit)?.name_est ?? "Aruandeaasta kasum (kahjum)";
+  const names = (id: number, fallback: string) => postingNames(accountsById, id, fallback);
   return makeProposal(
     `Majandusaasta lõpetamine ${year}`,
     periodEnd,
@@ -581,8 +602,8 @@ function buildResultEntryProposal(
     `RIK e-arveldaja year-end close, entry 1: moves the ${year} ${profit ? "profit" : "loss"} (${netProfit} EUR = revenue − expenses, ` +
     `excluding ${ids.calculatedResult}) from ${ids.calculatedResult} to ${ids.currentYearProfit}. Revenue and expense accounts are NOT zeroed.`,
     [
-      { accounts_id: ids.calculatedResult, account_name: calculatedName, type: profit ? "D" : "C", amount, description: `Aruandeaasta ${profit ? "kasum" : "kahjum"} ${year}` },
-      { accounts_id: ids.currentYearProfit, account_name: currentName, type: profit ? "C" : "D", amount, description: `Aruandeaasta ${profit ? "kasum" : "kahjum"} ${year}` },
+      { accounts_id: ids.calculatedResult, ...names(ids.calculatedResult, "Arvestuslik koondtulemus"), type: profit ? "D" : "C", amount, description: `Aruandeaasta ${profit ? "kasum" : "kahjum"} ${year}` },
+      { accounts_id: ids.currentYearProfit, ...names(ids.currentYearProfit, "Aruandeaasta kasum (kahjum)"), type: profit ? "C" : "D", amount, description: `Aruandeaasta ${profit ? "kasum" : "kahjum"} ${year}` },
     ],
   );
 }
@@ -599,21 +620,21 @@ function buildTransferEntryProposal(
 ): JournalProposal {
   const amount = roundMoney(Math.abs(result));
   const profit = result > 0;
-  const name = (id: number, fallback: string) => accountsById.get(id)?.name_est ?? fallback;
+  const names = (id: number, fallback: string) => postingNames(accountsById, id, fallback);
   const description = `Aruandeaasta ${year} ${profit ? "kasum" : "kahjum"}`;
   const postings: PostingPreview[] = profit
     ? [
-      { accounts_id: ids.currentYearProfit, account_name: name(ids.currentYearProfit, "Aruandeaasta kasum (kahjum)"), type: "D", amount, description },
+      { accounts_id: ids.currentYearProfit, ...names(ids.currentYearProfit, "Aruandeaasta kasum (kahjum)"), type: "D", amount, description },
       ...(amount - reserveAmount >= 0.005
-        ? [{ accounts_id: ids.retainedEarnings, account_name: name(ids.retainedEarnings, "Eelmiste perioodide jaotamata kasum (kahjum)"), type: "C" as const, amount: roundMoney(amount - reserveAmount), description }]
+        ? [{ accounts_id: ids.retainedEarnings, ...names(ids.retainedEarnings, "Eelmiste perioodide jaotamata kasum (kahjum)"), type: "C" as const, amount: roundMoney(amount - reserveAmount), description }]
         : []),
       ...(reserveAmount >= 0.005
-        ? [{ accounts_id: ids.reserve, account_name: name(ids.reserve, "Kohustuslik reservkapital"), type: "C" as const, amount: reserveAmount, description: `Reservkapitali eraldis ${year}` }]
+        ? [{ accounts_id: ids.reserve, ...names(ids.reserve, "Kohustuslik reservkapital"), type: "C" as const, amount: reserveAmount, description: `Reservkapitali eraldis ${year}` }]
         : []),
     ]
     : [
-      { accounts_id: ids.retainedEarnings, account_name: name(ids.retainedEarnings, "Eelmiste perioodide jaotamata kasum (kahjum)"), type: "D", amount, description },
-      { accounts_id: ids.currentYearProfit, account_name: name(ids.currentYearProfit, "Aruandeaasta kasum (kahjum)"), type: "C", amount, description },
+      { accounts_id: ids.retainedEarnings, ...names(ids.retainedEarnings, "Eelmiste perioodide jaotamata kasum (kahjum)"), type: "D", amount, description },
+      { accounts_id: ids.currentYearProfit, ...names(ids.currentYearProfit, "Aruandeaasta kasum (kahjum)"), type: "C", amount, description },
     ];
   return makeProposal(
     `Aruandeaasta ${year} tulemuse kandmine eelmiste perioodide jaotamata kasumisse`,
@@ -636,6 +657,7 @@ function buildAccrualReview(
     .map((balance) => ({
       account_id: balance.account_id,
       account_name: balance.name_est,
+      ...englishName(balance, "account_name_eng"),
       balance: roundMoney(statementAmount(balance)),
       reason: "Non-VAT 15xx balance at year-end suggests a prepaid expense or cut-off item that should be reviewed.",
     }))
@@ -653,6 +675,7 @@ function buildAccrualReview(
     .map((balance) => ({
       account_id: balance.account_id,
       account_name: balance.name_est,
+      ...englishName(balance, "account_name_eng"),
       balance: roundMoney(statementAmount(balance)),
       reason: "Year-end liability/provision balance looks accrual-related and should be tied to supporting calculations.",
     }))
@@ -1000,10 +1023,10 @@ async function analyzeYearEndClose(
       `It is not treated as the close: correct it before ${transferDocumentNumber} is booked.`,
     );
   }
-  warnings.push(...buildCalculatedResultWarnings(allJournals, year, period, ids, netProfit));
+  warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, ids, netProfit));
   if (Math.abs(priorYearResidual) >= 0.01) {
     warnings.push(
-      `Aruandeaasta kasum (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + sulgemata tulem (${openProfitAndLoss} EUR) at ${to} ` +
+      `${chartLabel(accounts, ids.currentYearProfit, "Aruandeaasta kasum")} (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + sulgemata tulem (${openProfitAndLoss} EUR) at ${to} ` +
       `differs from the ${year} result (${netProfit} EUR) by ${priorYearResidual} EUR: an earlier year is not closed (RIK entry ` +
       `${ids.calculatedResult} ↔ ${ids.currentYearProfit}) or its result is not yet transferred ${ids.currentYearProfit} → ${ids.retainedEarnings}. ` +
       "Run prepare_year_end_close for the earlier year(s) first.",
@@ -1182,6 +1205,7 @@ function getRelatedPartyFlags(client: Client): string[] {
 export interface CashFlowAccountReview {
   account_id: number;
   account_name: string;
+  account_name_eng?: string;
   cash_in: number;
   cash_out: number;
   net: number;
@@ -1235,6 +1259,7 @@ function buildCashFlowAccountReviews(
     reviews.push({
       account_id: account.id,
       account_name: account.name_est,
+      ...englishName(account, "account_name_eng"),
       cash_in: roundMoney(cashIn),
       cash_out: roundMoney(cashOut),
       net: roundMoney(cashIn - cashOut),
@@ -1545,6 +1570,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     .map((balance) => ({
       account_id: balance.account_id,
       name: balance.name_est,
+      ...englishName(balance),
       amount: roundMoney(statementAmount(balance)),
     }))
     .filter((account) => Math.abs(account.amount) >= 0.01);
@@ -1562,7 +1588,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       "disposal is booked to 3820/7100; review the fixed-asset sale entries.",
     );
   }
-  warnings.push(...buildCalculatedResultWarnings(allJournals, year, period, closeAccounts, netProfit));
+  warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, closeAccounts, netProfit));
   if (unclassifiedAssets.length > 0) {
     warnings.push(
       `Some asset accounts fall outside the current (10–16) / non-current (17–19) balance-sheet ranges, ` +
@@ -1575,7 +1601,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   }
   if (Math.abs(resultReconciliationDifference) >= 0.01) {
     warnings.push(
-      `Aruandeaasta kasum (${currentYearProfitAccountId}: ${currentYearProfitAccountLine.amount} EUR) + sulgemata tulem ` +
+      `${chartLabel(accounts, currentYearProfitAccountId, "Aruandeaasta kasum")} (${currentYearProfitAccountId}: ${currentYearProfitAccountLine.amount} EUR) + sulgemata tulem ` +
       `(${openProfitAndLossLine.amount} EUR) differs from the ${year} result (${netProfit} EUR) by ${resultReconciliationDifference} EUR: ` +
       `a prior year is not closed (RIK entry ${calculatedResultAccountId} ↔ ${currentYearProfitAccountId}) or its result is not yet ` +
       `transferred ${currentYearProfitAccountId} → ${closeAccounts.retainedEarnings}. Run prepare_year_end_close for the earlier year(s).`,
@@ -1990,8 +2016,9 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
         ? [{
           account_id: calculatedResultAccountId,
           name: calculatedResultBalance.name_est,
+          ...englishName(calculatedResultBalance),
           amount: roundMoney(statementAmount(calculatedResultBalance)),
-          reason: "Arvestuslik koondtulemus is the counter-account of the RIK year-end result entry, not revenue or expense.",
+          reason: `${accountLabel(calculatedResultBalance)} is the counter-account of the RIK year-end result entry, not revenue or expense.`,
         }]
         : [],
     },
@@ -2127,7 +2154,10 @@ function closeNormalizedArgs(year: number, options: YearEndCloseOptions): PlanRe
 function closeFingerprint(analysis: YearEndCloseAnalysis): string {
   return canonicalPlanJson({
     period: analysis.period,
-    proposals: analysis.proposed_journal_entries,
+    // The English names are for reading only, so they never decide whether an approved plan still holds.
+    proposals: analysis.proposed_journal_entries.map((proposal) => ({
+      ...proposal, postings: proposal.postings.map(({ account_name_eng: _shownOnly, ...posting }) => posting),
+    })),
     blocked_entries: analysis.blocked_entries,
     close_status: analysis.close_status,
     balance_sheet_check: analysis.balance_sheet_check,
@@ -2154,6 +2184,7 @@ export interface SaveAnnualReportAccountRulePayload extends SaveAnnualReportAcco
   rule_type: AnnualReportAccountRuleType;
   account_id: number;
   account_name: string | null;
+  account_name_eng?: string;
   note: string;
 }
 
@@ -2219,7 +2250,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         : result.action === "removed" ? `Removed the ${rule_type} rule (${result.previous_value ?? "unreadable value"}) for account ${account_id}.`
         : `Account ${account_id} has no ${rule_type} rule; nothing was written.`;
       const payload: SaveAnnualReportAccountRulePayload = {
-        saved, rule_type, account_id, account_name: account?.name_est ?? null, ...result, ...describeAccountingRuleScope(),
+        saved, rule_type, account_id, account_name: account?.name_est ?? null, ...englishName(account, "account_name_eng"), ...result, ...describeAccountingRuleScope(),
         note: saved ? `${note} Re-run generate_annual_report_data to see the effect.` : note,
       };
       return { content: [{ type: "text", text: toMcpJson(payload) }] };

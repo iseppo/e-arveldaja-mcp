@@ -636,7 +636,7 @@ function expectedCompactFromFull(fullRow: Record<string, any>, source: ReceiptBa
   const clientKeys = ["id", "name", "code", "invoice_vat_no", "cl_code_country", "is_supplier"];
   if (expected.supplier_resolution?.client) expected.supplier_resolution.client = reduce(expected.supplier_resolution.client, clientKeys);
   if (expected.supplier_resolution?.preview_client) expected.supplier_resolution.preview_client = reduce(expected.supplier_resolution.preview_client, clientKeys);
-  if (expected.booking_suggestion?.suggested_account) expected.booking_suggestion.suggested_account = reduce(expected.booking_suggestion.suggested_account, ["id", "name_est"]);
+  if (expected.booking_suggestion?.suggested_account) expected.booking_suggestion.suggested_account = reduce(expected.booking_suggestion.suggested_account, ["id", "name_est", "name_eng"]);
   if (expected.booking_suggestion?.suggested_purchase_article) expected.booking_suggestion.suggested_purchase_article = reduce(expected.booking_suggestion.suggested_purchase_article, ["id", "name"]);
   if (expected.llm_fallback?.guidance === rawTextFallbackGuidance("extracted.raw_text")) {
     expected.llm_fallback.guidance = rawTextFallbackGuidance("extracted.raw_text (receipt_batch detail='full', or extract_pdf_invoice on this file)");
@@ -655,7 +655,7 @@ describe("renderReceiptBatchFull — compact detail (default)", () => {
     expect(row.extracted.field_provenance).toBeUndefined();
     expect(row.extracted.extraction_notes).toHaveLength(1);
     expect(Object.keys(row.supplier_resolution.client).sort()).toEqual(["cl_code_country", "code", "id", "invoice_vat_no", "is_supplier", "name"]);
-    expect(row.booking_suggestion.suggested_account).toEqual({ id: 5230, name_est: "Mitmesugused kulud" });
+    expect(row.booking_suggestion.suggested_account).toEqual({ id: 5230, name_est: "Mitmesugused kulud", name_eng: "Other expenses" });
     expect(row.booking_suggestion.suggested_purchase_article).toEqual({ id: 5, name: "Teenused" });
     expect(row.llm_fallback.guidance).toContain("detail='full'");
     // A kept untrusted field is still wrapped.

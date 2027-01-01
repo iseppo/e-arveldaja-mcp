@@ -1,6 +1,7 @@
 import { PURCHASE_PREPAYMENT_DAYS } from "../../ledger-evidence/windows.js";
 import type { Account, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 import { settlementRateAgrees } from "../../money.js";
+import { accountLabel } from "../../account-names.js";
 import { toCents } from "../../money-cents.js";
 import { foreignSettlementOf, isUnpaidPaymentStatus } from "./match-score.js";
 
@@ -124,11 +125,11 @@ export function fxLineDistributionAmount(plan: { difference: number; direction: 
 export function fxAccountProblem(accounts: readonly Account[], accountId: number): string | undefined {
   const account = accounts.find(candidate => candidate.id === accountId);
   if (!account) return `FX account ${accountId} is not in the chart of accounts. Activate "Profit (loss) from exchange rate differences" („Kasum/kahjum valuutakursi muutustest”, 8500) in e-arveldaja: Settings → Setting up the chart of accounts (Estonian: Seadistused → Kontoplaani seadistamine).`;
-  if (account.is_valid === false || account.is_disabled === true) return `FX account ${accountId} (${account.name_est}) is inactive. Activate it in e-arveldaja: Settings → Setting up the chart of accounts (Estonian: Seadistused → Kontoplaani seadistamine).`;
-  if (account.account_type_est === "Omakapital") return `FX account ${accountId} (${account.name_est}) is an equity account; an exchange difference is never booked there.`;
-  if (account.allows_dimensions === true) return `FX account ${accountId} (${account.name_est}) has dimensions (sub-accounts); none is chosen automatically.`;
+  if (account.is_valid === false || account.is_disabled === true) return `FX account ${accountId} (${accountLabel(account)}) is inactive. Activate it in e-arveldaja: Settings → Setting up the chart of accounts (Estonian: Seadistused → Kontoplaani seadistamine).`;
+  if (account.account_type_est === "Omakapital") return `FX account ${accountId} (${accountLabel(account)}) is an equity account; an exchange difference is never booked there.`;
+  if (account.allows_dimensions === true) return `FX account ${accountId} (${accountLabel(account)}) has dimensions (sub-accounts); none is chosen automatically.`;
   const bindable = account.transaction_out_bindable === true ||
     (account.transaction_out_user_bindable === true && account.transaction_out_user_bindable_set === true);
-  if (!bindable) return `FX account ${accountId} (${account.name_est}) cannot be used on an outgoing bank row in e-arveldaja. Enable it for bank rows in the chart settings.`;
+  if (!bindable) return `FX account ${accountId} (${accountLabel(account)}) cannot be used on an outgoing bank row in e-arveldaja. Enable it for bank rows in the chart settings.`;
   return undefined;
 }

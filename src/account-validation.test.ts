@@ -36,6 +36,12 @@ describe("validateAccounts", () => {
     expect(errors).toEqual([]);
   });
 
+  it("names an account in English first when it has an English name", () => {
+    const inactive = { ...account(1000, "Kassa", false), name_eng: "Cash" };
+    expect(validateAccounts([inactive], [{ id: 1000, label: "Debit account" }])[0]).toContain("(Cash / Kassa)");
+    expect(validateAccounts([account(1000, "Kassa", false)], [{ id: 1000, label: "Debit account" }])[0]).toContain("(Kassa)");
+  });
+
   it("reports an error for a missing account ID", () => {
     const errors = validateAccounts([], [{ id: 9999, label: "Debit account" }]);
     expect(errors).toHaveLength(1);

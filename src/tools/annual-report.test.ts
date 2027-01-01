@@ -362,6 +362,21 @@ describe("year-end approved plan binding (T6/F4)", () => {
     return { journals, journalsCreate, api, ctx, execute, preview };
   }
 
+  it("shows both names of a proposed account, and a changed English name never voids an approved plan", async () => {
+    const { api, preview, execute, journalsCreate } = setup();
+    const report = await preview();
+    const postings = report.proposed_journal_entries.flatMap((entry) => entry.postings);
+    expect(postings.find((posting) => posting.accounts_id === 2970)).toMatchObject({ account_name: "Aruandeaasta kasum", account_name_eng: "Current year profit" });
+
+    const chart = await api.readonly.getAccounts();
+    vi.spyOn(api.readonly, "getAccounts").mockResolvedValue(chart.map((account) => ({ ...account, name_eng: `Renamed ${account.id}` })));
+    vi.mocked(logAudit).mockClear();
+    const result = await execute({ year: 2025, confirm: true, plan_handle: report.plan_handle });
+    expect(result.content[0]!.text).not.toContain("plan_drift");
+    expect(journalsCreate).toHaveBeenCalled();
+    expect(JSON.stringify(journalsCreate.mock.calls)).not.toMatch(/name_eng|Renamed/);
+  });
+
   it("only releases a plan after Tallinn midnight and rechecks the date before writing", async () => {
     const { preview, execute, journalsCreate } = setup();
     for (const date of ["2025-12-30T09:00:00Z", "2025-12-31T12:00:00Z", "2025-12-31T21:59:59Z"]) {
@@ -1008,6 +1023,7 @@ describe("buildAnnualReportData", () => {
       {
         account_id: 2970,
         name: "Aruandeaasta kasum",
+        name_eng: "Current year profit",
         amount: 50,
       },
     ]);
@@ -1278,8 +1294,8 @@ describe("buildAnnualReportData", () => {
     // Net financial result = 15 gain − 6 loss = 9.
     expect(is.finantstulud_ja_kulud.amount).toBe(9);
     expect(is.finantstulud_ja_kulud.source_accounts).toEqual(expect.arrayContaining([
-      { account_id: 8500, name: "Kasum/kahjum valuutakursi muutustest", amount: 15 },
-      { account_id: 8610, name: "Muud finantskulud", amount: -6 },
+      { account_id: 8500, name: "Kasum/kahjum valuutakursi muutustest", name_eng: "FX gain/loss", amount: 15 },
+      { account_id: 8610, name: "Muud finantskulud", name_eng: "Other financial expenses", amount: -6 },
     ]));
     // Flows through to profit before tax and net profit.
     expect(is.kasum_enne_tulumaksustamist.amount).toBe(59);

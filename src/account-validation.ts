@@ -7,6 +7,7 @@ import type {
   TransactionDistribution,
 } from "./types/api.js";
 import { NEEDS_STANDARD_PROFILE, textForProfile } from "./tool-profile.js";
+import { accountLabel } from "./account-names.js";
 
 export interface AccountValidationTarget {
   id: number;
@@ -42,13 +43,13 @@ export function validateAccounts(
 
     if (account.is_valid === false) {
       errors.push(
-        `${target.label} ${target.id} (${account.name_est}) is inactive. ` +
-        `Activate it in e-arveldaja: Settings → Setting up the chart of accounts (Estonian: Seadistused → Kontoplaani seadistamine) → ${account.name_est} → mark as active.`
+        `${target.label} ${target.id} (${accountLabel(account)}) is inactive. ` +
+        `Activate it in e-arveldaja: Settings → Setting up the chart of accounts (Estonian: Seadistused → Kontoplaani seadistamine) → ${accountLabel(account)} → mark as active.`
       );
     }
     if (target.rejectEquity === true && account.account_type_est === "Omakapital") {
       errors.push(
-        `${target.label} ${target.id} (${account.name_est}) is an equity account (Omakapital). ` +
+        `${target.label} ${target.id} (${accountLabel(account)}) is an equity account (Omakapital). ` +
         "This tool books income, expenses, assets and liabilities only; equity changes go through " +
         "prepare_dividend_package, the year-end close or create_journal.",
       );
@@ -103,13 +104,13 @@ function validateDimensionTarget(
 
     return (
       `${target.itemLabel}: ${target.dimensionFieldLabel} ${target.dimensionId} is not a valid dimension for ` +
-      `account ${accountId} (${account.name_est}). ${describeAvailableDimensions(dimensions)}`
+      `account ${accountId} (${accountLabel(account)}). ${describeAvailableDimensions(dimensions)}`
     );
   }
 
   if (target.unsupportedWhenRequired) {
     return (
-      `${target.itemLabel}: account ${accountId} (${account.name_est}) has dimensions (sub-accounts), ` +
+      `${target.itemLabel}: account ${accountId} (${accountLabel(account)}) has dimensions (sub-accounts), ` +
       `but this item type does not support ${target.dimensionFieldLabel}. ` +
       "Use a non-dimensional VAT account or update the accounting setup."
     );
@@ -121,7 +122,7 @@ function validateDimensionTarget(
   }
 
   return (
-    `${target.itemLabel}: account ${accountId} (${account.name_est}) has dimensions (sub-accounts) — ` +
+    `${target.itemLabel}: account ${accountId} (${accountLabel(account)}) has dimensions (sub-accounts) — ` +
     `${target.dimensionFieldLabel} is required. ${describeAvailableDimensions(dimensions)}`
   );
 }

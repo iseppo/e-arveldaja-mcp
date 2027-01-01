@@ -63,6 +63,7 @@ export interface TrialBalanceResult {
 export interface BalanceSheetCategoryItem {
   readonly id: number;
   readonly name: string;
+  readonly name_eng?: string;
   readonly balance: number;
 }
 export interface BalanceSheetResult {
@@ -80,6 +81,7 @@ export interface BalanceSheetResult {
 export interface ProfitAndLossLineItem {
   readonly id: number;
   readonly name: string;
+  readonly name_eng?: string;
   readonly amount: number;
 }
 export interface ProfitAndLossResult {

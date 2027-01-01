@@ -10,6 +10,7 @@
  * Pure: no API access. All arithmetic is in integer cents.
  */
 import type { Account, Journal, Posting } from "./types/api.js";
+import { accountLabel } from "./account-names.js";
 import { roundMoney } from "./money.js";
 import { dayAfter } from "./financial-period.js";
 import {
@@ -88,7 +89,11 @@ export function validateDividendTargets(
 ): string[] {
   const byId = new Map(accounts.map(a => [a.id, a]));
   const problems: string[] = [];
-  const describe = (id: number) => `${id}${byId.get(id)?.name_est ? ` (${byId.get(id)!.name_est})` : ""}`;
+  const describe = (id: number) => {
+    const account = byId.get(id);
+    const label = account && accountLabel(account);
+    return label ? `${id} (${label})` : `${id}`;
+  };
   const retained = byId.get(targets.retainedEarnings);
   if (!roles.eq.has(targets.retainedEarnings) || retained?.account_type_est !== "Omakapital") {
     problems.push(

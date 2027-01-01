@@ -1019,6 +1019,7 @@ describe("compute_client_debt tool", () => {
     expect(data.accounts).toEqual([{
       account_id: 2110,
       account_name: "Võlg kliendile",
+      account_name_eng: "Debt to client",
       balance_type: "C",
       balance: 70,
       debit_total: 30,
@@ -1122,6 +1123,7 @@ describe("compute_client_debt tool — opening balance folding", () => {
     expect(data.accounts).toEqual([{
       account_id: ACCOUNT_ID,
       account_name: "Võlg kliendile",
+      account_name_eng: "Debt to client",
       balance_type: "C",
       balance: 70,
       debit_total: 30,

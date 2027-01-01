@@ -1,5 +1,6 @@
 import { EurValuationError, listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { positiveEurAmount } from "../banking/eur-amount-proof.js";
+import { englishName } from "../account-names.js";
 import { payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { addUtcDays, getMonthLastDay } from "../date-utils.js";
@@ -61,7 +62,7 @@ export interface OpenQuestion {
   face_value?: number | null;
   invoices?: number;
   oldest_date?: string;
-  accounts?: { accounts_dimensions_id?: number; account_id?: number; account?: string; name?: string; months?: string[]; balance?: number }[];
+  accounts?: { accounts_dimensions_id?: number; account_id?: number; account?: string; account_eng?: string; name?: string; name_eng?: string; months?: string[]; balance?: number }[];
   partners?: { side: "customer" | "supplier"; clients_id?: number; who?: string; invoices: number }[];
   affects: Area[];
   effect: string;
@@ -182,7 +183,7 @@ export function unusualCosts(report: ProfitReport, history: readonly { month: st
     const above = cents - highest;
     if (above < limit || 100 * above <= UNUSUAL_COST.abovePct * highest) continue;
     items.push({
-      account_id: id, account: name, amount: euros(cents), highest_before: euros(highest), highest_month: month, above: euros(above),
+      account_id: id, account: name, ...englishName(accounts.get(id), "account_eng"), amount: euros(cents), highest_before: euros(highest), highest_month: month, above: euros(above),
       reason: `Konto „${name}” kulu oli ${euros(cents).toFixed(2)} EUR. ` + (month
         ? `Võrreldud kuudest suurim oli ${month}, ${euros(highest).toFixed(2)} EUR.` : "Võrreldud kuudes sellel kontol kulu ei olnud."),
     });
@@ -265,7 +266,7 @@ function negativeCash(books: Books, dateTo: string) {
   try {
     return books.accounts.filter(isCashFlowCashAccount).flatMap(a => [...dimensionBalances(books, a.id, dateTo)]
       .filter(([, cents]) => cents < -toCents(STATEMENT_BALANCE_TOLERANCE_EUR))
-      .map(([id, cents]) => ({ account_id: a.id, account: a.name_est, ...(id !== null && { accounts_dimensions_id: id }), balance: euros(cents) })));
+      .map(([id, cents]) => ({ account_id: a.id, account: a.name_est, ...englishName(a, "account_eng"), ...(id !== null && { accounts_dimensions_id: id }), balance: euros(cents) })));
   } catch (error) { unvalued(error); return []; } // The cash block names that entry.
 }
 
@@ -496,8 +497,9 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     catch (error) { if (endsReport(error)) throw error; }
   }
   const named = <T extends { accounts_dimensions_id?: number }>(a: T) => {
-    const name = a.accounts_dimensions_id && bankAccounts.find(b => b.accounts_dimensions_id === a.accounts_dimensions_id)?.account_name_est;
-    return { ...a, ...(name && { name }) };
+    const bank = a.accounts_dimensions_id ? bankAccounts.find(b => b.accounts_dimensions_id === a.accounts_dimensions_id) : undefined;
+    return { ...a, ...(bank?.account_name_est && { name: bank.account_name_est,
+      ...englishName({ name_est: bank.account_name_est, name_eng: bank.account_name_eng }) }) };
   };
   const questions: OpenQuestion[] = loaded ? openQuestions(loaded, month, enableSales, payroll.isPayee, missing, silent.map(named)) : [{ code: "lists_unread", count: null, affects: ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
     effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." }];

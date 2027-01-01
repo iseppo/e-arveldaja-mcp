@@ -7,6 +7,7 @@ import { makeAccount, makePosting, makeJournal } from "../__fixtures__/accountin
 import { clearRuntimeCaches } from "../cache-control.js";
 import type { ToolExposureConfig } from "../config.js";
 import { createReportingOperations } from "../reporting/operations.js";
+import type { BalanceSheetResult, ProfitAndLossResult } from "../reporting/types.js";
 import type { PayrollRemainderRoute } from "../banking/payroll-remainder-route.js";
 
 vi.mock("../cache-control.js", () => ({
@@ -713,6 +714,31 @@ describe("compute_balance_sheet", () => {
 // ---------------------------------------------------------------------------
 // compute_profit_and_loss — revenue - expenses = net income
 // ---------------------------------------------------------------------------
+
+describe("English account names in the statements", () => {
+  const books = {
+    accounts: [
+      makeAccount(1000, "D", "Varad", "Pangakontod", "Bank accounts"),
+      makeAccount(1010, "D", "Varad", "Wise"),
+      makeAccount(3000, "C", "Tulud", "Müügitulu", "Sales revenue"),
+      makeAccount(3010, "C", "Tulud", "Muu tulu", ""),
+      makeAccount(9000, "D", "Tulud", "Arvestuslik koondtulemus", "Calculated result"),
+    ],
+    journals: [makeJournal("2024-03-01", [
+      makePosting(1000, "D", 60), makePosting(1010, "D", 50), makePosting(3000, "C", 70), makePosting(3010, "C", 30), makePosting(9000, "C", 10),
+    ])],
+  };
+
+  it("adds the English name to a row only when it differs from the Estonian one", async () => {
+    const sheet = parseToolPayload<BalanceSheetResult>((await setupTool("compute_balance_sheet", books)({}))
+      .content[0]!.text);
+    expect(sheet.assets.items).toEqual([{ id: 1000, name: "Pangakontod", name_eng: "Bank accounts", balance: 60 }, { id: 1010, name: "Wise", balance: 50 }]);
+    const result = parseToolPayload<ProfitAndLossResult>((await setupTool("compute_profit_and_loss", books)({ date_from: "2024-03-01", date_to: "2024-03-31" }))
+      .content[0]!.text);
+    expect(result.revenue.items).toEqual([{ id: 3000, name: "Müügitulu", name_eng: "Sales revenue", amount: 70 }, { id: 3010, name: "Muu tulu", amount: 30 }]);
+    expect(result.warnings.join("\n")).toContain("(Calculated result / Arvestuslik koondtulemus)");
+  });
+});
 
 describe("compute_profit_and_loss", () => {
   it("net profit = revenue - expenses", async () => {

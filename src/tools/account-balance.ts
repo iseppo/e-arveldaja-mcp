@@ -13,6 +13,7 @@ import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
+import { englishName } from "../account-names.js";
 
 interface BalanceDetail {
   journal_id: number;
@@ -318,6 +319,7 @@ export interface ClientDebtAccounts {
   accounts: Array<ReturnType<typeof debtTotals> & {
     account_id: number;
     account_name: string;
+    account_name_eng?: string;
     balance_type?: string;
   }>;
 }
@@ -690,6 +692,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext,
         results.push({
           account_id: accountId,
           account_name: account?.name_est ?? "Unknown",
+          ...englishName(account, "account_name_eng"),
           balance_type: account?.balance_type,
           ...totals,
           balance: roundMoney(totals.balance),
