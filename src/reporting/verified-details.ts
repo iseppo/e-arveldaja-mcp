@@ -15,9 +15,10 @@ const maxBytes = 16 * 1024 * 1024;
 interface Memory { bytes: number; rows: Map<string, { evidence: string; json: string; bytes: number }> }
 let memories = new WeakMap<ApiContext["transactions"], Memory>();
 
-/** For clear_cache and an explicit `fresh`: read every detail again. */
-export function forgetVerifiedDetails(): void {
-  memories = new WeakMap();
+/** For clear_cache and an explicit `fresh`: read every detail again, of one company or of all. */
+export function forgetVerifiedDetails(connection?: ApiContext["transactions"]): void {
+  if (connection) memories.delete(connection);
+  else memories = new WeakMap();
 }
 
 /** Identifies the exact state of a row; undefined when its journals cannot prove it. */

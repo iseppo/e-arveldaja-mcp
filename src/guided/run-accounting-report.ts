@@ -372,7 +372,7 @@ export function registerRunAccountingReportTool(
       const interimBalance = balanceRead && !args.fresh && isInterimBalanceRead(args.balance_handle);
       const refresh = args.fresh || (args.coverage === "complete" &&
         !isYearCheckPage({ coverage: args.coverage, coverageHandle: args.coverage_handle, readPage: !!evidence || args.offset !== undefined })) || (balanceRead && !interimBalance);
-      if (args.fresh) forgetVerifiedDetails();
+      if (args.fresh) forgetVerifiedDetails(api.transactions);
       const activeConnectionIndex = refresh ? options.getActiveConnectionIndex?.() : undefined;
       const cacheClear = refresh
         ? clearRuntimeCaches(activeConnectionIndex !== undefined ? { connectionIndex: activeConnectionIndex } : {})

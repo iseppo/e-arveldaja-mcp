@@ -5,7 +5,7 @@
 - **Checking the next month no longer starts from zero.** The server remembers the payment details it has verified and reads again only what changed. A cancelled and re-confirmed payment counts as changed. Details: applies to `month_end` and `aging` while the server runs. `fresh: true` or `clear_cache` reads everything again.
 - **Long month-end checks take less time, and a month fits in fewer pages.** Steps that only report progress no longer read all lists again. The last step still does and stops if anything changed meanwhile. Document pages hold 30 items instead of 10.
 - **The year check reuses what month-end has already verified, and the other way round.** Paging through its findings no longer reads all lists again. Details: `year_check` with `coverage: "complete"`.
-- **Fewer requests to e-Financials in everyday work.** The duplicate check before a manual entry reads only the days it compares. When several own transfers or classified payments are booked in one go, the whole ledger is read once and then only the days around each payment are checked again. Refreshing a statement, account balance or annual report of one company no longer clears the data of your other companies.
+- **Fewer requests to e-Financials in everyday work.** The duplicate check before a manual entry reads only the days it compares. When several own transfers or classified payments are booked in one go, the check right before each booking reads the whole ledger only the first time, and after that the days around the payment. Refreshing a statement, account balance or annual report of one company no longer clears the data of your other companies.
 
 ## [0.79.1] - 2027-01-01
 

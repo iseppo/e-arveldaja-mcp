@@ -1966,7 +1966,7 @@ class ClassificationOperationsImpl implements ClassificationOperations {
             const ledger = await loadLedgerContext(api, () =>
               recheckRunJournals(api.journals, runJournals, [transaction.date], ownConfirmed));
             if (runJournals.disagree) {
-              notes.push(`Transaction ${transaction.id} held: two journal reads of this run show the same journal in different states (registered or deleted).`);
+              notes.push(`Transaction ${transaction.id} held (ledger_reads_disagree): two journal reads of this run show the same journal in different states (registered or deleted), so the duplicate check is not reliable. Run a fresh dry run.`);
               return undefined;
             }
             const ledgerRows = ledger ? await api.transactions.listAll() : undefined;

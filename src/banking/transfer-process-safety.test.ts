@@ -139,6 +139,21 @@ it("fetches an actual registration journal when its listing omits postings",asyn
   });
   await f.execute();expect(f.api.journals.get).toHaveBeenCalledExactlyOnceWith(811);expect(f.api.transactions.delete).toHaveBeenCalledExactlyOnceWith(2);
 });
+it("rereads only the days around the pair before the delete, with both legs inside",async()=>{
+  const f=setup();await f.execute();
+  expect(f.api.transactions.delete).toHaveBeenCalledExactlyOnceWith(2);
+  const ranges=f.api.journals.listAllWithPostings.mock.calls.map((call:any[])=>call[0]).filter((range:any)=>range?.start_date);
+  expect(ranges).toHaveLength(1);
+  expect(ranges[0].start_date<"2026-10-01"&&ranges[0].end_date>"2026-10-01").toBe(true);
+});
+it("keeps the mirror when another journal changed state during the run",async()=>{
+  const f=setup();let confirmed=false;f.afterConfirm.mockImplementation(()=>{confirmed=true;});
+  const other={id:900,effective_date:"2026-10-03",operation_type:"ENTRY",is_deleted:false,postings:[{id:1,accounts_id:5000,type:"D",amount:7},{id:2,accounts_id:2110,type:"C",amount:7}]};
+  f.api.journals.listAllWithPostings.mockImplementation(async()=>confirmed?[f.journal,{...other,registered:true}]:[{...other,registered:false}]);
+  const result=await f.execute();
+  expect(f.api.transactions.confirm).toHaveBeenCalledTimes(1);expect(f.api.transactions.delete).not.toHaveBeenCalled();
+  expect(JSON.stringify(result.result.execution.execution_report)).toContain("ledger_reads_disagree");
+});
 it("rechecks the mirror after the awaited actual-journal load",async()=>{
   const f=setup();const read=f.api.journals.listAllWithPostings.getMockImplementation();
   f.api.journals.listAllWithPostings.mockImplementation(async()=>{
