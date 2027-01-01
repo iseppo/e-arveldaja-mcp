@@ -364,7 +364,7 @@ describe("the yearly check of the report type", () => {
     const atCost = tool();
     load(...rows);
     expect((await atCost.book({ reporting_method: micro, cost_basis: basis })).exec.payload.created).toBe(5);
-    expect(check(atCost)).toMatchObject({ status: "compatible", purchases: { count: 3, at_cost: 3, with_expensed_fee: 0 } });
+    expect(check(atCost)).toMatchObject({ status: "compatible", purchases: { count: 3, at_cost: 3, with_expensed_fee: 0 }, dollar_exchanges: { count: 1, fees_eur: 0.3 } });
     // As versions up to 0.82.1 booked the pounds.
     expense(atCost, 9002, 0.3);
     expect(check(atCost)).toMatchObject({ status: "conflict", purchases: { with_expensed_fee: 1, order_fees_eur: 0, exchange_fees_eur: 0.3, journal_ids: [9002] } });

@@ -90,7 +90,7 @@ Kasuta ühendatud kontot või algset väljavõtet. Programm küsib ühe korra, k
 
 Ostuks võib kasutada varem kontol olnud dollareid kas täielikult või koos juurde vahetatud summaga. Kontrolli algsaldot dollarites, selle väärtust eurodes ja varasemaid liikumisi. Soetusmaksumuse meetodil on müükide jaoks vaja kontrollitud algpartiisid ja ostutasusid.
 
-Võrdle võimaluse korral ordereid ja tasusid ka Lightyeari MCP kaudu. Kontrolli sisse- ja väljamakseid ning rahaturufondide liikumisi eraldi. Dividendide ja muude väljamaksete eelvaate annab `book_lightyear_distributions`. Eurode ja dollarite vahetus kirjendatakse eraldi: kande saab vahetuse tasu, dollarid lähevad jääki. Kuni versioonini 0.64 võis vahetus sisalduda ostu või müügi kandes.
+Võrdle võimaluse korral ordereid ja tasusid ka Lightyeari MCP kaudu. Kontrolli sisse- ja väljamakseid ning rahaturufondide liikumisi eraldi. Dividendide ja muude väljamaksete eelvaate annab `book_lightyear_distributions`. Eurode ja dollarite vahetus kirjendatakse eraldi: kande saab vahetuse tasu, dollarid lähevad jääki. See tasu on alati kulu, sest dollarisaldost makstakse kõik dollariostud ja tasu ei saa siduda ühe ostuga. Muus valuutas, näiteks naelades, ühe ostu jaoks tehtud vahetuse tasu läheb samasse kohta kui ostutasu: soetusmaksumuse meetodil aktsia hinda, õiglase väärtuse meetodil kuludesse. Kuni versioonini 0.64 võis vahetus sisalduda ostu või müügi kandes.
 
 ## FIFO või liikuv kaalutud keskmine
 

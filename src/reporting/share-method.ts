@@ -85,6 +85,20 @@ function purchaseEntry(journal: Journal, chart: ReadonlyMap<number, Account>, in
   return { ...entry, fee: sum(fees) };
 }
 
+/** What exchanges into dollars left in expenses. Purchases are paid from one dollar balance, so no such fee belongs to one purchase. */
+function dollarExchanges(journals: readonly Journal[], chart: ReadonlyMap<number, Account>) {
+  let count = 0, cents = 0, unknown = 0;
+  for (const journal of journals) {
+    if (!/^(?:LY:)?CN-/i.test(baseNumber(journal.document_number ?? "")) || !/^Lightyear Conversion: .*\(USD-sse\)/.test(journal.title ?? "")) continue;
+    count++;
+    try { for (const p of canonicalPoolPostings(journal.postings ?? [], journal)) if (p.type === "D" && chart.get(p.accounts_id)?.account_type_est !== "Varad") cents += p.amount_cents; }
+    catch { unknown++; }
+  }
+  return count ? { count, fees_eur: cents / 100, entries_with_unknown_fee: unknown,
+    note_et: `Dollarite ostmise vahetustasusid on kuludes ${euros(cents)} (${count} kannet${unknown ? `, neist ${unknown} tasu ei ole teada` : ""}). Aktsiaid ostetakse ühisest dollarisaldost, seega neid tasusid ei saa siduda ühe ostuga. ` +
+      "Need jäävad kuluks ja see ei ole vastuolu aruandega." } : undefined;
+}
+
 /** The accounts that hold or moved shares in the period. Subsidiaries, associates and real estate follow other rules. */
 function shareAccounts(accounts: readonly Account[], journals: readonly Journal[], from: string) {
   const named = investmentAccounts(accounts), ids = new Set(accounts.filter(a => a.account_type_est === "Varad" &&
@@ -117,6 +131,8 @@ export function shareMethodCheck({ reportType, period: { from, to }, accounts, j
   const fees = { order: cents("order"), exchange: cents("exchange"), both: cents("both") }, unknown = expensed.filter(entry => entry.fee === undefined).length;
   const listed = wrong.flatMap(entry => entry.id ?? []);
   const edition = EDITIONS.find(({ since }) => from >= since);
+  // Only at cost could the owner expect these fees in the price of the shares.
+  const dollars = isMicro && edition ? dollarExchanges(journals.filter(j => j.effective_date >= from), chart) : undefined;
 
   // Accounts whose shares these tools book in this period, or for which a choice of this period is saved.
   const ours = new Set([...entries, ...(saved.length ? ever : [])].flatMap(entry => entry.accounts));
@@ -158,6 +174,7 @@ export function shareMethodCheck({ reportType, period: { from, to }, accounts, j
     saved_methods: saved,
     purchases: { count: entries.length, at_cost: cost.length, with_expensed_fee: expensed.length, order_fees_eur: fees.order / 100, exchange_fees_eur: fees.exchange / 100,
       order_and_exchange_fees_eur: fees.both / 100, entries_with_unknown_fee: unknown, journal_ids: listed.slice(0, LISTED), more_journals: Math.max(0, listed.length - LISTED) },
+    ...(dollars ? { dollar_exchanges: dollars } : {}),
     attention: [...conflicts, ...questions],
     next_et: conflicts.length || questions.length ? null : isMicro ? "Kontrolli, kas aktsiate väärtus on langenud ja vajab allahindlust." : "Kontrolli, et noteeritud aktsiad on aasta lõpus viidud turuväärtusele.",
   };

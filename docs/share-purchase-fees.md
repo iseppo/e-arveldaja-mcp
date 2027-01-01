@@ -42,7 +42,7 @@ If you sell part of a holding at cost, the same share of the fee leaves with it.
 - Material errors from earlier years are corrected retrospectively. Small amounts may be immaterial, but that is for you and your accountant to decide.
 - Moving to another type of report can change the method. A change of method is normally applied retrospectively too, not just from a convenient date.
 
-The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit.
+The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit. Fees for exchanging euros into dollars are shown separately and are not counted as a mismatch.
 
 ## Currency exchange fee when buying foreign shares
 

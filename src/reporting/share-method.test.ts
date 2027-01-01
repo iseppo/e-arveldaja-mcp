@@ -77,6 +77,22 @@ describe("the share method against the annual report", () => {
     expect(check("micro", [], [month(1, micro, buys)])).toMatchObject({ status: "conflict", purchases: { exchange_fees_eur: 1.5 } });
   });
 
+  it("says that the fee of a dollar exchange belongs to no one purchase, and does not call it a conflict", () => {
+    const exchange = (id: number, lines: Line[], title = "Lightyear Conversion: 348.69 EUR → 390.95 USD (USD-sse)", year?: number) => entry(id, `LY:CN-TEST${id}`, title, lines, year);
+    const fee: Line[] = [[8335, "D", 1.22], [1120, "C", 1.22]];
+    const journals = [atCost(1), exchange(2, fee), exchange(3, [[8335, "D", 0.5], [1120, "C", 0.5]]),
+      // Dollars sold, another year and a draft do not count.
+      exchange(4, [[8335, "D", 4], [1120, "C", 4]], "Lightyear Conversion: 100.00 USD → 90.00 EUR (USD-st, kursivahe 1 EUR)"), exchange(5, fee, undefined, 2025), { ...exchange(6, fee), registered: false }];
+    const result = check("micro", saved({ method: micro, from: "2026-01-01" }), journals)!;
+    expect(result).toMatchObject({ status: "compatible", attention: [], purchases: { count: 1, with_expensed_fee: 0, exchange_fees_eur: 0 }, dollar_exchanges: { count: 2, fees_eur: 1.72, entries_with_unknown_fee: 0 } });
+    expect(result.dollar_exchanges!.note_et).toMatch(/1,72 eurot.*ei saa siduda ühe ostuga.*kulu.*ei ole vastuolu/);
+    // Beside a real conflict it stays out of the sums and the list.
+    expect(check("micro", [], [...journals, expensed(7)])).toMatchObject({ status: "conflict", purchases: { order_fees_eur: 1, exchange_fees_eur: 0, journal_ids: [7] }, dollar_exchanges: { fees_eur: 1.72 } });
+    // At fair value every such fee is an expense, so there is nothing to explain.
+    expect(check("small", [], [expensed(1), exchange(2, fee)])).not.toHaveProperty("dollar_exchanges");
+    expect(check("micro", [], [atCost(1)])).not.toHaveProperty("dollar_exchanges");
+  });
+
   it("finds cost under a fuller report", () => {
     const result = check("small", saved({ method: micro, from: "2026-01-01" }), [atCost(1), expensed(2)])!;
     expect(result).toMatchObject({ status: "conflict", purchases: { journal_ids: [1] } });
