@@ -26,8 +26,9 @@ const cause = async (run: () => Promise<unknown>): Promise<string> => run().then
 
 describe("bank hints on the guided profile", () => {
   const hidden = TOOL_CATALOG.map(entry => entry.name).filter(name => !isToolVisibleForProfile(name, "guided"));
-  const camt = (dimensions: AccountDimension[]) => () => cause(() => ensureAccountDimensionExists(
-    { readonly: { getAccountDimensions: vi.fn().mockResolvedValue(dimensions) } } as never, 99));
+  const camt = (dimensions: AccountDimension[], banks: number[] = []) => () => cause(() => ensureAccountDimensionExists(
+    { readonly: { getAccountDimensions: vi.fn().mockResolvedValue(dimensions),
+      getBankAccounts: vi.fn().mockResolvedValue(banks.map(accounts_dimensions_id => ({ accounts_dimensions_id }))) } } as never, 99));
   const TEXTS: Array<[string, () => string | Promise<string>]> = [
     ["no bank dimension", noBankDimensionHint],
     ["no dimension to list", dimensionLookupHint],
@@ -48,6 +49,8 @@ describe("bank hints on the guided profile", () => {
     const text = await runWithToolProfile("guided", camt([dimension(42, 1020, "LHV"), dimension(43, 1020, "Wise"), dimension(44, 1020, "Vana", true)]));
     expect(text).toContain("Available dimensions: 42 (LHV), 43 (Wise).");
     expect(text).not.toContain("list_account_dimensions");
+    expect(await runWithToolProfile("guided", camt([dimension(1, 5000, "Kulu"), dimension(42, 1020, "LHV")], [42])))
+      .toContain("Available dimensions: 42 (LHV).");
     const fee = thrown(() => buildAccountDistributionFromDimension([dimension(9, 8610, "Teenustasud"), dimension(42, 1020, "LHV")], 99, 1));
     expect(fee).toContain("Available dimensions: 9 (Teenustasud).");
     expect(thrown(() => resolveWiseFeeAccountDimensionId([dimension(9, 8610, "Teenustasud"), dimension(10, 8610, "Muu")], undefined, undefined)))

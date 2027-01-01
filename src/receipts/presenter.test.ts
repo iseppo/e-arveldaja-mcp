@@ -826,6 +826,9 @@ describe("guided batch hints", () => {
     ["currency_rate_required", { notes: ["Non-EUR receipt currency USD requires DOCUMENT TEXT"] }, "ECB rate of the invoice date"],
     ["mixed_vat_rate_review", { notes: ["Held (mixed_vat_rate_review): DOCUMENT TEXT"] }, "one item per VAT rate"],
     ["mixed_vat_rate_review", { booking_suggestion: {} as never, extracted: { total_gross: 10, amount_consistency_issues: ["mixed_vat_rate_review"] } as never }, "one item per VAT rate"],
+    ["owner_paid_expense_reimbursement", { classification: "owner_paid_expense_reimbursement", notes: ["DOCUMENT TEXT"] }, "Do not book it as a purchase invoice"],
+    ["payment_receipt", { classification: "payment_receipt", notes: ["DOCUMENT TEXT"] }, "would duplicate the invoice"],
+    ["unclassifiable", { classification: "unclassifiable", notes: ["DOCUMENT TEXT"] }, "do not book it unless the owner confirms"],
     ["needs_review", { notes: ["DOCUMENT TEXT mixed_vat_rate_review"] }, "process_accounting_document mode='prepare'"],
   ])("names the reason %s in server-written words", (code, extra, text) => {
     const warning = warningOf(extra);

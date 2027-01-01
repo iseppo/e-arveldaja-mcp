@@ -270,7 +270,7 @@ export function resolvePurchaseInvoiceTotals(input: {
   }
   if (!foreignBaseAgrees({ currency_rate: rate, base_net_price: baseNet, base_vat_price: baseVat, base_gross_price: baseGross },
     items ?? [], prices?.nets ?? [], net, gross)) {
-    return { ok: false, code: "purchase_totals_mismatch", message: "Check EUR rows, net/VAT split and exchange rate. Use the ECB rate of the invoice date and omit the base_* amounts; bank reconciliation books the difference to the EUR paid." };
+    return { ok: false, code: "purchase_totals_mismatch", message: "Check EUR rows, net/VAT split and exchange rate. Use the ECB rate of the invoice date and omit the base_* amounts; bank reconciliation books the difference to the EUR paid. For a credit note or a prepaid invoice, ask the owner which date applies." };
   }
 
   return {

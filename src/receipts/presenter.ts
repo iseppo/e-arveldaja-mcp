@@ -459,6 +459,25 @@ function hasOcrIssue(row: ReceiptBatchFileResult): boolean {
  */
 function receiptReviewReason(row: ReceiptBatchFileResult): { code: string; message: string } {
   const noted = (prefix: string) => row.notes.some(note => note.startsWith(prefix));
+  // Only a supplier's invoice may go on to the purchase-invoice tool.
+  if (row.classification === "owner_paid_expense_reimbursement") {
+    return {
+      code: row.classification,
+      message: "The owner seems to have paid this. Do not book it as a purchase invoice. Confirm with the owner who paid, then review it as an owner expense with accounting_inbox.",
+    };
+  }
+  if (row.classification === "payment_receipt") {
+    return {
+      code: row.classification,
+      message: "This is a payment receipt, not a separate invoice. Booking it would duplicate the invoice. Find that invoice and compare the two.",
+    };
+  }
+  if (row.classification === "unclassifiable") {
+    return {
+      code: row.classification,
+      message: "This was not recognised as a supplier's invoice. It may be a quote or another document. Show it to the owner and do not book it unless the owner confirms it is an invoice.",
+    };
+  }
   const supplierCode = row.supplier_resolution?.code;
   if (supplierCode === "supplier_name_unverified") {
     return {

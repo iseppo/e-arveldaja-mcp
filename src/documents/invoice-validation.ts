@@ -216,7 +216,7 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
     warnings.push(
       `Foreign-currency invoice (${currencyCode}): currency_rate is required for booking (foreign units per 1 EUR). ` +
       `Pass the planned rate even if you supply base_net_price. ` +
-      `Use the ECB rate of the invoice date. Omit base_gross_price or pass the gross at that rate, never the EUR the bank or Wise debited.`
+      `Use the ECB rate of the invoice date. Omit base_gross_price or pass the gross at that rate, never the EUR the bank or Wise debited. For a credit note or a prepaid invoice, ask the owner which date applies.`
     );
   }
 

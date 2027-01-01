@@ -60,9 +60,9 @@ describe("reading the local logs while e-arveldaja does not answer", () => {
     await Promise.all([server.connect(b), client.connect(a)]);
     open.push(() => Promise.allSettled([client.close(), server.close()]));
     /** The call's text once it was answered. */
-    const call = (name: string) => {
+    const call = (name: string, args: Record<string, unknown> = {}) => {
       const state: { text?: string } = {};
-      void client.callTool({ name, arguments: {} }, undefined, { timeout: 600_000 })
+      void client.callTool({ name, arguments: args }, undefined, { timeout: 600_000 })
         .then(result => { state.text = (result.content as Array<{ text: string }>)[0]!.text; }, () => undefined);
       return state;
     };
@@ -140,6 +140,10 @@ describe("reading the local logs while e-arveldaja does not answer", () => {
     const again = call("get_session_log");
     await settle();
     expect(again.text).toContain(NOTICE);
+    // Another company's log is not affected by this connection's unknown name.
+    const other = call("get_session_log", { connection: "another-company" });
+    await settle();
+    expect(other.text).toBe("No audit log entries found.");
     expect(sent).toHaveLength(1);
   });
 

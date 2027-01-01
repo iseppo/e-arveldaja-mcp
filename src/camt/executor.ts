@@ -226,8 +226,10 @@ export async function ensureAccountDimensionExists(
 ): Promise<void> {
   const dimensions = await api.readonly.getAccountDimensions(options);
   if (!dimensions.some(dimension => dimension.id === accountsDimensionsId && !dimension.is_deleted)) {
+    const bankIds = new Set((await api.readonly.getBankAccounts().catch(() => [])).map(bank => bank.accounts_dimensions_id));
+    const banks = dimensions.filter(dimension => bankIds.has(dimension.id));
     throw new Error(
-      `Account dimension ${accountsDimensionsId} not found. Pass the bank account's dimension ID. ${describeAvailableDimensions(dimensions)}`
+      `Account dimension ${accountsDimensionsId} not found. Pass the bank account's dimension ID. ${describeAvailableDimensions(banks.length > 0 ? banks : dimensions)}`
     );
   }
 }

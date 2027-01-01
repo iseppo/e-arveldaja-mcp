@@ -241,8 +241,9 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
   // --- Audit log tools ---
 
   /** Nothing when an earlier run already tied this connection to its company's log: that log is then read anyway. */
-  const missingNameNotice = (where: string): string | undefined => {
+  const missingNameNotice = (where: string, selector?: string): string | undefined => {
     const name = allConfigs[invocationStorage.getStore()?.index ?? connectionState.activeIndex]?.name;
+    if (selector && selector !== name && selector !== `connection:${name}`) return undefined;
     if (!name || !isCompanyNameUnknown() || hasAuditLogLabel(name)) return undefined;
     return `The company name of this connection could not be read from e-arveldaja. ${where} Try again in a few minutes.`;
   };
@@ -277,7 +278,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       const separateLog = page.pendingLabel
         ? `\n[Separate audit file ${page.pendingLabel}.audit.md is not included in these results or counts. Read it with get_session_log using connection="${page.pendingLabel}".]`
         : "";
-      const notice = missingNameNotice("This answer may be incomplete: entries saved under the company's name may be missing.");
+      const notice = missingNameNotice("This answer may be incomplete: entries saved under the company's name may be missing.", params.connection);
       const notes = separateLog + (notice ? `\n[${notice}]` : "");
       // Audit log entries embed OCR/CAMT/Wise-origin fields (PDF item titles,
       // bank-statement descriptions, auto-booking titles). Reading them back
