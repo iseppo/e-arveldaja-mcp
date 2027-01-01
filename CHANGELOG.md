@@ -2,13 +2,15 @@
 
 ## [Unreleased]
 
+## [0.82.1] - 2027-01-01
+
 - **Instructions in English now use e-arveldaja's own English names.** Before, English answers sent you to Estonian menus such as "Personal → Väljamaksete arvestus", even if you use e-arveldaja in English. Now you see "Personnel → Salary calculation" first, with the Estonian name in brackets. The README, this changelog and the English web pages use the English names too.
 
   Details: menu, button and account names were read from the live English interface (e-Financials) on 2027-01-01. Workflow prompts, payroll payment guidance, chart-of-accounts errors and the API access hint changed. Messages in Estonian are unchanged. "0% / pöördKM" is Estonian in both interfaces; the English name of „Lisa käsitsi” could not be checked.
 
 - **Reports give account names in English too.** Before, most reports returned only the Estonian account names, so an English answer contained names the assistant had translated itself. Now the balance sheet, profit and loss, monthly overview, annual report, year-end entries and booking suggestions also carry the English name from your e-arveldaja chart of accounts. English messages name an account as "Sales revenue / Müügitulu". The Estonian names and all figures stay as they were.
 
-  Details: new fields `name_eng`, `account_name_eng`, `account_eng`, `label_eng` and `purchase_account_name_eng` stand beside the Estonian ones. Balance sheet and profit and loss rows always carry both; elsewhere an English name that is missing or the same is left out. No extra requests are sent, and nothing new is written to e-arveldaja. Approved year-end plans do not depend on the English names.
+  Details: new fields `name_eng`, `account_name_eng`, `account_eng`, `label_eng` and `purchase_account_name_eng` stand beside the Estonian ones. Rows in the balance sheet, profit and loss, annual report and client debts always carry both; elsewhere an English name that is missing or the same is left out. No extra requests are sent, and nothing new is written to e-arveldaja. Approved year-end plans do not depend on the English names.
 
 - **Confirming the second bank row of a transfer between your own accounts is now refused.** One entry covers both bank accounts, so confirming both rows booked the same money twice. Until now you only got a warning afterwards. Now nothing is confirmed, and the answer names the entry that already moves this amount, also when a transfer sent on Friday arrives on Monday. Say for example "Keep the entry and delete the second row". If the statements show two real transfers of the same amount, say "These are two separate transfers, confirm this one too".
 
