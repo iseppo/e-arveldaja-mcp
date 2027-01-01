@@ -21,6 +21,8 @@ export interface OperationSummaryV1 {
   readonly blockers?: readonly CompactReviewItem[];
   readonly samples?: unknown[];
   readonly next_action?: Readonly<{ tool: string; args: Readonly<Record<string, unknown>>; approval_required: boolean }>;
+  /** What the caller must weigh before taking next_action (e.g. a better alternative mode). Never an approval. */
+  readonly next_action_note?: string;
   readonly workflow_handle?: string;
   readonly plan_handle?: string;
   /** Per-effect consume-once handles when one preview authorizes alternative

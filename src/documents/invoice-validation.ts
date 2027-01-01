@@ -215,8 +215,8 @@ export function validateInvoiceData(params: ValidateInvoiceDataParams): Validate
   if (currencyCode !== "EUR" && currency_rate === undefined) {
     warnings.push(
       `Foreign-currency invoice (${currencyCode}): currency_rate is required for booking (foreign units per 1 EUR). ` +
-      `Pass the planned rate to validate_invoice_data even if you supply base_net_price. ` +
-      `When creating the invoice, also pass base_gross_price if the actual EUR settlement is known.`
+      `Pass the planned rate even if you supply base_net_price. ` +
+      `Use the ECB rate of the invoice date. Omit base_gross_price or pass the gross at that rate, never the EUR the bank or Wise debited.`
     );
   }
 

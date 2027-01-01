@@ -3244,7 +3244,8 @@ describe("create_owner_expense_reimbursement", () => {
       expect.stringContaining("M1-category"),
       expect.stringContaining("private driving"),
     ]));
-    expect(payload.policy_hint).toContain("save_auto_booking_rule");
+    // save_auto_booking_rule cannot store an owner-expense policy, so none is offered.
+    expect(payload).not.toHaveProperty("policy_hint");
     expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
   });
 

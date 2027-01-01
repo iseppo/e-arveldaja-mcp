@@ -1,5 +1,6 @@
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { PurchaseInvoice } from "../types/api.js";
+import { textForProfile } from "../tool-profile.js";
 import type { ConfirmPlanDuplicateBinding } from "../purchase-invoice-confirm-plan.js";
 import { detectDuplicatePurchaseInvoice } from "./duplicate-evidence.js";
 import { normalizeInvoiceNumberForComparison } from "../purchase-invoice-status.js";
@@ -187,9 +188,13 @@ export async function planConfirmDuplicateRefusal(
   const lead = `Draft ${id} is kept and was not registered. ` +
     (newIds.length ? `Purchase invoice(s) ${newIds.join(", ")} are not covered by the approval of this draft. ` : "");
   if (draftMustChange) {
+    const correctAndConfirm = textForProfile(
+      "in the e-arveldaja UI and, once the owner has ruled out a duplicate, confirm it there, or do both on the standard or full profile (which repeats this check)",
+      "with update_purchase_invoice and confirm it with confirm_purchase_invoice without plan_handle (it repeats this check)",
+    );
     refusal.next_action = lead + (duplicates.comparisonUnavailable
-      ? `The draft lacks a usable gross or invoice date for the duplicate check: correct it from the original document with update_purchase_invoice and confirm it with confirm_purchase_invoice without plan_handle (it repeats this check), or delete draft ${id}. `
-      : `The draft has no invoice number, so an acknowledgement cannot clear a same-amount match: show the owner the draft and invoice(s) ${ids.join(", ")} next to the original document; delete draft ${id} if it is the same invoice, otherwise enter the number from the document with update_purchase_invoice and confirm it with confirm_purchase_invoice without plan_handle (it repeats this check). `) +
+      ? `The draft lacks a usable gross or invoice date for the duplicate check: correct it from the original document ${correctAndConfirm}, or delete draft ${id}. `
+      : `The draft has no invoice number, so an acknowledgement cannot clear a same-amount match: show the owner the draft and invoice(s) ${ids.join(", ")} next to the original document; delete draft ${id} if it is the same invoice, otherwise enter the number from the document ${correctAndConfirm}. `) +
       "Do not create the invoice again.";
     return refusal;
   }

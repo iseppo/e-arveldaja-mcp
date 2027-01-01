@@ -10,6 +10,7 @@ import { DEFAULT_LIABILITY_ACCOUNT } from "../accounting-defaults.js";
 import type { Account, PurchaseInvoiceItem, Transaction } from "../types/api.js";
 import { reportProgress } from "../progress.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { textForProfile } from "../tool-profile.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { snapshotBankTransaction } from "../banking/transaction-material-snapshot.js";
 import { normalizeVatValue } from "../document-identifiers.js";
@@ -334,7 +335,9 @@ function supplierNameUnverifiedNote(resolution: SupplierResolution, extracted: E
       `${entry.ocr_occurrence ? ", OCR occurrence" : ""}${entry.filename_occurrence ? ", file-name occurrence" : ""}.`
     : "";
   return `Supplier auto-create refused (supplier_name_unverified): ${resolution.reason}${diagnostic} ` +
-    "Confirm the extracted supplier name (extracted.supplier_name), then create the supplier with that name or book this document on its own.";
+    "Confirm the extracted supplier name (extracted.supplier_name), then " + textForProfile(
+    "create the supplier with that name in the e-arveldaja UI or on the standard profile (this profile cannot create it) and run the dry run again.",
+    "create the supplier with that name or book this document on its own.");
 }
 
 interface ProcessSingleReceiptOptions {

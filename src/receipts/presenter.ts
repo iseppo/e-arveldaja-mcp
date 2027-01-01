@@ -27,7 +27,11 @@ import type {
 } from "./types.js";
 import { TRAVEL_TICKET_CODES, TRAVEL_TICKET_PAYER_UNPROVEN } from "./company-paid-ticket.js";
 import { ATTACHMENT_CHECK_INCOMPLETE } from "./already-booked.js";
-import { INPUT_VAT_DEDUCTION_UNCLEAR, INPUT_VAT_HOLD_NOTE } from "./booking-policy.js";
+import {
+  CURRENCY_RATE_REQUIRED, INPUT_VAT_DEDUCTION_UNCLEAR, INPUT_VAT_HOLD_NOTE, MIXED_VAT_RATE_HOLD_NOTE, MIXED_VAT_RATE_REVIEW, NON_EUR_RECEIPT_NOTE,
+} from "./booking-policy.js";
+import { PURCHASE_VAT_HISTORICAL_REVIEW_REQUIRED } from "../company-vat-status.js";
+import { NEEDS_STANDARD_PROFILE } from "../tool-profile.js";
 
 // OUTPUT layer for the receipt batch. The only receipt-batch module that shapes
 // MCP envelopes. It owns ALL OCR/untrusted-text sandboxing for the batch surface
@@ -449,6 +453,47 @@ function hasOcrIssue(row: ReceiptBatchFileResult): boolean {
     || row.extracted?.partial_ocr_failure === true;
 }
 
+/**
+ * Why a receipt without a more specific hold is held, in the server's own words. Only result codes and the fixed
+ * first words of a hold note are read: the rest of a note may carry document text and is never passed on.
+ */
+function receiptReviewReason(row: ReceiptBatchFileResult): { code: string; message: string } {
+  const noted = (prefix: string) => row.notes.some(note => note.startsWith(prefix));
+  const supplierCode = row.supplier_resolution?.code;
+  if (supplierCode === "supplier_name_unverified") {
+    return {
+      code: supplierCode,
+      message: "No existing supplier matched and the business register did not confirm the name. Confirm the supplier with the owner, " +
+        "create it in the e-arveldaja UI or on the standard profile (this profile cannot), then run the dry run again.",
+    };
+  }
+  if (noted(`${PURCHASE_VAT_HISTORICAL_REVIEW_REQUIRED}:`)) {
+    return {
+      code: PURCHASE_VAT_HISTORICAL_REVIEW_REQUIRED,
+      message: "The purchase is dated before the company's full VAT registration, so the owner must decide whether its input VAT may be deducted. " +
+        NEEDS_STANDARD_PROFILE,
+    };
+  }
+  if (noted(NON_EUR_RECEIPT_NOTE)) {
+    return {
+      code: CURRENCY_RATE_REQUIRED,
+      message: "The receipt is not in EUR. Book it on its own with process_accounting_document mode='prepare', currency and currency_rate " +
+        "(the ECB rate of the invoice date, foreign units per 1 EUR).",
+    };
+  }
+  if (noted(MIXED_VAT_RATE_HOLD_NOTE) ||
+      (row.booking_suggestion !== undefined && row.extracted?.amount_consistency_issues?.includes(MIXED_VAT_RATE_REVIEW))) {
+    return {
+      code: MIXED_VAT_RATE_REVIEW,
+      message: "The receipt shows more than one VAT rate. Check the amounts and book it on its own with process_accounting_document mode='prepare', one item per VAT rate.",
+    };
+  }
+  return {
+    code: "needs_review",
+    message: "Receipt needs manual review before booking. Review this file with process_accounting_document mode='prepare'.",
+  };
+}
+
 export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { summary: OperationSummaryV1 } {
   const { result, executionMode } = input;
   const summary = result.summary;
@@ -609,11 +654,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
           code: "possible_duplicate_invoice",
           message: `Invoice number already exists as purchase invoice ${duplicateIds.join(", ")} under another client; do not book it again if it is the same supplier.`,
         }
-        : {
-          item_id: itemId,
-          code: "needs_review",
-          message: "Receipt needs manual review before booking.",
-        };
+        : { item_id: itemId, ...receiptReviewReason(row) };
     }),
     "the standard/full profile lists every receipt; or process a smaller folder to see them here.",
   );
@@ -683,7 +724,7 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     blockers.push({
       item_id: "receipt-batch-partial",
       code: "created_not_confirmed",
-      message: `${unconfirmed} invoice(s) were created but not confirmed. Confirm them separately — creation and confirmation are distinct approvals.`,
+      message: `${unconfirmed} invoice(s) were created but not confirmed. Confirm them in the e-arveldaja UI or on the standard or full profile, after a separate approval: this profile cannot confirm them.`,
       severity: "blocker",
     });
   }
@@ -766,6 +807,11 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     blockers,
     samples,
     ...(next_action !== undefined ? { next_action } : {}),
+    ...(next_action !== undefined && result.planHandles?.create_and_confirm !== undefined ? {
+      next_action_note: "This profile cannot later confirm drafts made with mode='create'. Recommend mode='create_and_confirm' with " +
+        "plan_handles.create_and_confirm and the other next_action args unchanged, but only after the owner approves its complete effects " +
+        "(get_execution_plan_page, section='reviews', detail='full'). A plan handle is not approval.",
+    } : {}),
     // P0-3: both per-effect handles. next_action carries the `create` one; a
     // separately approved create_and_confirm resends next_action.args with
     // mode "create_and_confirm" and plan_handles.create_and_confirm instead.

@@ -1,5 +1,6 @@
 import { createConnectionScopedBundleStore } from "./connection-scoped-bundle-store.js";
 import { lookupEmtaKmkrCached, normalizeEstonianVatNumber, type EmtaKmkrDeps, type EmtaKmkrFailureCode, type EmtaKmkrOutcome, type EmtaKmkrRegistration } from "./emta-kmkr.js";
+import { NEEDS_STANDARD_PROFILE, textForProfile } from "./tool-profile.js";
 import type { CompanyVatInfo } from "./types/api.js";
 
 /**
@@ -81,7 +82,7 @@ export function companyVatStatusUnknownMessage(
   const fixEt = resolved.store_available === false
     ? "Proovi hiljem uuesti."
     : `Proovi hiljem uuesti või kinnita staatus üks kord: limited_vat mode "set_status" status "full" (täielik käibemaksukohustuslane) või status "limited" koos effective_from kuupäevaga (piiratud maksukohustuslane); vahet selgitab limited_vat mode "guide".`;
-  return `${resolved.reason}: e-arveldaja shows ${numberText(resolved.vat_number)} for the company, but whether it is a full VAT registration or a limited taxpayer (piiratud maksukohustuslane, KMS § 21) ${why}, so VAT treatment cannot be decided. Nothing was written.${earlier} ${fix} ` +
+  return `${resolved.reason}: e-arveldaja shows ${numberText(resolved.vat_number)} for the company, but whether it is a full VAT registration or a limited taxpayer (piiratud maksukohustuslane, KMS § 21) ${why}, so VAT treatment cannot be decided. Nothing was written.${earlier} ${fix}${textForProfile(` ${NEEDS_STANDARD_PROFILE}`)} ` +
     `Omanikule: e-arveldajas on ettevõttel KMKR number ${number}, kuid kas see on täielik käibemaksukohustuslase registreering või piiratud maksukohustuslane, ${whyEt}.${earlierEt} ${fixEt}`;
 }
 
@@ -539,15 +540,18 @@ export async function isCompanyVatRegistered(
   return true;
 }
 
+export const PURCHASE_VAT_HISTORICAL_REVIEW_REQUIRED = "purchase_vat_historical_review_required";
+
 export class PurchaseVatHistoricalReviewError extends Error {
-  readonly code = "purchase_vat_historical_review_required";
+  readonly code = PURCHASE_VAT_HISTORICAL_REVIEW_REQUIRED;
   readonly mutation_occurred = false;
   constructor(readonly purchase_date: string, readonly full_registration_from: string) {
-    super(`purchase_vat_historical_review_required: Purchase ${purchase_date} predates full VAT registration ${full_registration_from}. ` +
+    super(`${PURCHASE_VAT_HISTORICAL_REVIEW_REQUIRED}: Purchase ${purchase_date} predates full VAT registration ${full_registration_from}. ` +
       "Current registration does not prove historical input-VAT deduction. Nothing was written. " +
       "Omanikule: arve on täieliku käibemaksukohustuse algusest varasem. Kontrolli varasemat staatust ja mahaarvamise õigust; sisendkäibemaksu automaatselt maha ei arvata. " +
       "After owner review, use create_purchase_invoice / confirm_purchase_invoice with pre_registration_vat_deduction_approved:false for a non-deductible invoice, " +
-      "or true only for an approved statutory deduction exception. Correct an existing draft's VAT rows before confirming without deduction.");
+      "or true only for an approved statutory deduction exception. Correct an existing draft's VAT rows before confirming without deduction." +
+      textForProfile(` ${NEEDS_STANDARD_PROFILE}`));
     this.name = "PurchaseVatHistoricalReviewError";
   }
 }

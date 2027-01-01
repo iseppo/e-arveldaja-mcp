@@ -25,6 +25,7 @@ import { formatJournalReferenceWarnings } from "../journal-reference-scan.js";
 import { TRAVEL_TICKET_CODES } from "../receipts/company-paid-ticket.js";
 import { ticketAdviceListsMatches } from "../receipts/ticket-existing-booking.js";
 import type { AccountingDocumentPreview } from "../documents/types.js";
+import { textForProfile } from "../tool-profile.js";
 import type { Resolution } from "../resolution/types.js";
 import type { SupplierRef } from "../resolution/supplier-default-resolution.js";
 import type { Elicitor } from "../elicitation.js";
@@ -233,7 +234,9 @@ function renderPreview(preview: AccountingDocumentPreview) {
               "If the owner confirms the company paid and the ticket still needs booking, repeat mode='prepare' with the reviewed booking fields and company_paid_ticket_confirmed=true. If the owner paid, review it as an owner expense."
           : preview.blockers.some(blocker => blocker.code === "supplier_identifier_ambiguous")
             ? "Resolve the flagged items (supplier/validation) before booking. supplier_identifier_ambiguous: when the operator confirms the supplier is the client whose registry code or VAT number this document prints, call mode='prepare' again with the final booking fields and that client's supplier_client_id — it acknowledges the contested identifier (recorded in booking_review.supplier_identifier_acknowledged). A client matching none of the printed identifiers keeps the blocker."
-            : "Resolve the flagged items (supplier/validation) before booking.",
+            : "Resolve the flagged items (supplier/validation) before booking." +
+              (preview.supplierResolution.status === "not_found" ? textForProfile(
+                " If the supplier is not in e-arveldaja yet, this profile cannot create it: use the e-arveldaja UI or the standard profile, then prepare again.") : ""),
     },
     mutation_occurred: false,
   };

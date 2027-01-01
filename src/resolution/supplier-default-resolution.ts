@@ -22,6 +22,7 @@ import { normalizeCompanyName, sameCompanyIdentity, stripSocialHandles } from ".
 import { extractIdentifiers, FOREIGN_VAT_PREFIXES, isForeignVatShape, normalizeVatValue, type RejectedCandidate } from "../document-identifiers.js";
 import { desandboxText } from "../external-text-renderer.js";
 import type { FieldProvenance } from "../tools/receipt-extraction.js";
+import { textForProfile } from "../tool-profile.js";
 import { ambiguous, notFound, resolved, type Resolution } from "./types.js";
 
 export interface SupplierMatchFields {
@@ -366,5 +367,8 @@ export function resolveSupplierDefault(
       "The invoice identity matched the active company itself — resolve the supplier manually.",
     );
   }
-  return notFound("No existing supplier matched; create the supplier or resolve manually.");
+  return notFound(textForProfile(
+    "No existing supplier matched; create the supplier in the e-arveldaja UI or on the standard profile, or resolve manually.",
+    "No existing supplier matched; create the supplier or resolve manually.",
+  ));
 }

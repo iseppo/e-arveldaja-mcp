@@ -160,6 +160,14 @@ export function isGuidedProfile(profile: ToolProfile): boolean {
   return profile === "guided" || profile === "guided-sales";
 }
 
+/** Ends a text on the guided profiles when its remedy names a tool they lack. */
+export const NEEDS_STANDARD_PROFILE = "This needs the standard or full profile (EARVELDAJA_PROFILE).";
+
+/** Text for the profile of this call: the guided façade surface lacks the granular tools `standard` may name. */
+export function textForProfile(guided: string, standard = ""): string {
+  return isGuidedProfile(currentToolProfile()) ? guided : standard;
+}
+
 export function projectActionForProfile(action: Action, profile: ToolProfile): any {
   if (!isGuidedProfile(profile)) return action;
   const args = action.args ?? {};

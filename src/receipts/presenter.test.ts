@@ -439,6 +439,7 @@ describe("renderReceiptBatchCompact — executed", () => {
     expect(summary.status).toBe("partial");
     expect(summary.counts?.partial_mutations).toBe(1);
     expect(summary.blockers?.some(b => b.code === "created_not_confirmed")).toBe(true);
+    expect(summary.blockers?.find(b => b.code === "created_not_confirmed")?.message).toContain("in the e-arveldaja UI or on the standard or full profile");
     expect(summary.next_action).toBeUndefined();
   });
 
@@ -798,5 +799,42 @@ describe("#4 receipts already in e-arveldaja", () => {
     const summary = makeBatch(1).summary;
     expect(summary).not.toHaveProperty("already_attached");
     expect(summary).not.toHaveProperty("likely_already_booked");
+  });
+});
+
+describe("guided batch hints", () => {
+  const handles = { create: "handle-create", create_and_confirm: "handle-confirm" };
+
+  it("says next to next_action that create-only drafts cannot be confirmed later; approval stays required", () => {
+    const result = { ...makeBatch(1), planHandles: handles };
+    const { summary } = renderReceiptBatchCompact(compactInput(result));
+    expect(summary.next_action).toMatchObject({ approval_required: true, args: { mode: "create", plan_handle: "handle-create" } });
+    expect(summary.next_action_note).toContain("mode='create_and_confirm' with plan_handles.create_and_confirm");
+    expect(summary.next_action_note).toContain("only after the owner approves its complete effects");
+    expect(summary.plan_handles).toEqual(handles);
+    // The standard/full envelope can confirm later and stays as it was.
+    expect(JSON.stringify(renderFull(result))).not.toContain("next_action_note");
+  });
+
+  const warningOf = (extra: Partial<ReceiptBatchFileResult>) => renderReceiptBatchCompact(compactInput(makeBatch(0, {
+    extraRows: [fileResult(1, "needs_review", extra)],
+  }))).summary.warnings![0]!;
+
+  it.each<[string, Partial<ReceiptBatchFileResult>, string]>([
+    ["supplier_name_unverified", { supplier_resolution: { found: false, created: false, code: "supplier_name_unverified" } as never }, "business register did not confirm the name"],
+    ["purchase_vat_historical_review_required", { notes: ["purchase_vat_historical_review_required: DOCUMENT TEXT"] }, "This needs the standard or full profile"],
+    ["currency_rate_required", { notes: ["Non-EUR receipt currency USD requires DOCUMENT TEXT"] }, "ECB rate of the invoice date"],
+    ["mixed_vat_rate_review", { notes: ["Held (mixed_vat_rate_review): DOCUMENT TEXT"] }, "one item per VAT rate"],
+    ["mixed_vat_rate_review", { booking_suggestion: {} as never, extracted: { total_gross: 10, amount_consistency_issues: ["mixed_vat_rate_review"] } as never }, "one item per VAT rate"],
+    ["needs_review", { notes: ["DOCUMENT TEXT mixed_vat_rate_review"] }, "process_accounting_document mode='prepare'"],
+  ])("names the reason %s in server-written words", (code, extra, text) => {
+    const warning = warningOf(extra);
+    expect(warning.code).toBe(code);
+    expect(warning.message).toContain(text);
+    expect(warning.message).not.toContain("DOCUMENT TEXT");
+  });
+
+  it("a duplicate signal keeps its own warning", () => {
+    expect(warningOf({ notes: ["Held (mixed_vat_rate_review): x"], possible_duplicate_journal_ids: [5] }).code).toBe("possible_duplicate_posting");
   });
 });

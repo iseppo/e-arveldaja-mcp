@@ -389,9 +389,9 @@ export class PurchaseInvoicesApi extends BaseResource<PurchaseInvoice> {
    *
    * For foreign-currency invoices (cl_currencies_id != "EUR"):
    * data.currency_rate is required (foreign units per 1 EUR, ECB convention —
-   * e.g. USD 1.08 means 1 EUR = 1.08 USD). base_net_price /
-   * base_vat_price / base_gross_price can be supplied explicitly to match the
-   * actual EUR settlement (e.g. Wise card-payment rate); otherwise they are
+   * e.g. USD 1.08 means 1 EUR = 1.08 USD): the ECB rate of the invoice date,
+   * never the bank's or Wise's. base_net_price / base_vat_price /
+   * base_gross_price can be supplied explicitly at that rate; otherwise they are
    * auto-derived as round(amount / currency_rate, 2). For EUR invoices the
    * base_* fields are forced to mirror the foreign-currency totals so the
    * server-side payment matcher does not see a phantom rounding gap.

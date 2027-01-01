@@ -14,6 +14,7 @@ import { FILE_REFERENCE_OPERATIONS } from "../file-reference-store.js";
 import { MAX_UNTRUSTED_TEXT_CHARS, parseMcpResponse } from "../mcp-json.js";
 import { InvoiceCreationError } from "../api/purchase-invoices.api.js";
 import { logAudit } from "../audit-log.js";
+import { runWithToolProfile } from "../tool-profile.js";
 import { installLegacyDraftReadback } from "../__fixtures__/document-reading/legacy-draft.js";
 import { cacheRegistryName, clearRegistryNameCache } from "../receipts/registry-name-cache.js";
 
@@ -71,6 +72,15 @@ beforeEach(() => mockedParseDocument.mockResolvedValue(docWithRegCode()));
 
 describe("process_accounting_document", () => {
   const supplier = () => fixtureClient({ id: 4242, name: "ACME OÜ", code: REG_CODE, is_supplier: true });
+
+  it.each([["guided", true], ["standard", false]] as const)("an unknown supplier on %s: says the profile cannot create it = %s", async (profile, expected) => {
+    const { path } = writeTempPdf();
+    const { handler } = setup();
+    const preview = parse(await runWithToolProfile(profile, () => handler({ mode: "prepare", file_path: path })));
+    expect(preview.summary.status).toBe("needs_input");
+    expect(preview.summary.next_step).toContain("Resolve the flagged items");
+    expect(preview.summary.next_step.includes("this profile cannot create it: use the e-arveldaja UI or the standard profile")).toBe(expected);
+  });
 
   it("prepare displays partial supplier history in the public proposed booking", async () => {
     const { path } = writeTempPdf();

@@ -8,6 +8,7 @@ import { roundMoney } from "../money.js";
 import { REDUCED_VAT_RATES, STANDARD_VAT_RATE_TIMELINE, standardVatRateOn, vatRatesInForceOn } from "../estonian-tax-rules.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
+import { MIXED_VAT_RATE_HOLD_NOTE, NON_EUR_RECEIPT_NOTE } from "../receipts/booking-policy.js";
 import { snapshotBankTransaction, compareBankTransactionMaterial, snapshotLinkedInvoice } from "../banking/transaction-material-snapshot.js";
 import { bankConfirmationPartial } from "../banking/confirmation-outcome.js";
 import { longerNumberInvoices, longerNumberText, countedNamedNumbers, describeNamedNumbers, invoiceNumbersNamedInText, namedInvoicePoolEntries, otherNamedInvoice, PAYMENT_TEXT_NAMES_OTHER_INVOICE, readNamedNumbers, unknownNamedNumber, withLedgerNumbers } from "../banking/reconciliation/document-reference.js";
@@ -151,7 +152,7 @@ export function resolveReceiptVatRateDropdown(
     // reverse charge as printed; booking both would count the VAT twice.
     return {
       review: `Reverse charge is suggested (supplier history, invoice phrase or foreign supplier) but the receipt shows VAT ${extracted.total_vat} charged by the supplier; ` +
-        "decide the VAT treatment and book this document with process_accounting_document.",
+        "decide the VAT treatment and book this document on its own (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface).",
     };
   }
   if (extracted.total_vat === 0) {
@@ -246,7 +247,7 @@ export function prepareReceiptInvoiceItems(
       notes: [
         `Held: the extracted amounts are inconsistent (${sourceIssues.join(", ")}; net ${itemNetAmount}, ` +
         `VAT ${extracted.total_vat ?? "none"}, gross ${extracted.total_gross}). Verify the totals and book this document ` +
-        "with process_accounting_document.",
+        "on its own (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface).",
         ...(vatRate.review ? [vatRate.review] : []),
       ],
     };
@@ -303,7 +304,7 @@ function prepareMixedVatRateItems(
 ): { ok: true; items: PurchaseInvoiceItem[]; grossTotal: number } | { ok: false; notes: string[] } {
   const review = (reason: string) => ({
     ok: false as const,
-    notes: [`Held (mixed_vat_rate_review): ${reason} Book this document with one item per VAT rate (process_accounting_document).`],
+    notes: [`${MIXED_VAT_RATE_HOLD_NOTE} ${reason} Book this document with one item per VAT rate (process_accounting_document, or create_purchase_invoice_from_pdf on the standard surface).`],
   });
   if (bookingSuggestion.item.reversed_vat_id !== undefined && bookingSuggestion.item.reversed_vat_id !== null) {
     return review("the booking suggestion is reverse charge, which a per-rate breakdown of charged VAT contradicts.");
@@ -376,7 +377,7 @@ export async function createAndMaybeMatchPurchaseInvoice(
   }
   if (invoiceCurrency !== "EUR") {
     notes.push(
-      `Non-EUR receipt currency ${invoiceCurrency} requires an explicit currency_rate before automatic invoice creation. Review manually or create the invoice with the correct EUR conversion rate.`
+      `${NON_EUR_RECEIPT_NOTE} ${invoiceCurrency} requires an explicit currency_rate before automatic invoice creation. Review manually or create the invoice with the correct EUR conversion rate.`
     );
     return { notes, status: "needs_review" };
   }

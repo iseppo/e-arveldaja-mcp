@@ -165,7 +165,6 @@ export function buildOwnerExpenseVatReviewGuidance(params: {
         Q_OWNER_CAR_PRIVATE_USE_EXCLUDED,
         Q_OWNER_CAR_EXEMPT_TURNOVER,
       ],
-      policy_hint: "If the same car or expense-type policy recurs, save it as a rule (save_auto_booking_rule, owner_expense_reimbursement) so fewer questions are asked next time.",
     };
   }
 
@@ -183,7 +182,6 @@ export function buildOwnerExpenseVatReviewGuidance(params: {
         Q_OWNER_HOSPITALITY_TRIP_ACCOMMODATION,
         Q_OWNER_HOSPITALITY_BUSINESS_LINK,
       ],
-      policy_hint: "If the company treats this type of cost the same way every time, save it as a rule (save_auto_booking_rule, owner_expense_reimbursement).",
     };
   }
 
@@ -197,7 +195,6 @@ export function buildOwnerExpenseVatReviewGuidance(params: {
       Q_OWNER_BUSINESS_ONLY,
       Q_OWNER_DOCUMENT_COMPLETE,
     ],
-    policy_hint: "If the VAT treatment of this expense type recurs, save it as a rule (save_auto_booking_rule, owner_expense_reimbursement).",
   };
 }
 
@@ -313,7 +310,6 @@ export function buildReceiptReviewGuidance(params: {
         ...ownerExpenseGuidance.compliance_basis,
       ]),
       follow_up_questions: ownerExpenseGuidance.follow_up_questions,
-      policy_hint: ownerExpenseGuidance.policy_hint,
     };
   }
 

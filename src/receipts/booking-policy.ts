@@ -11,6 +11,12 @@ import type { SupplierResolution } from "../tools/supplier-resolution.js";
 export const INPUT_VAT_DEDUCTION_UNCLEAR = "input_vat_deduction_unclear";
 /** The hold note of reviewInputVatDeduction starts with this; the guided batch shows that note. */
 export const INPUT_VAT_HOLD_NOTE = `Held (${INPUT_VAT_DEDUCTION_UNCLEAR}):`;
+/** First words of the batch's other fixed hold notes: the guided presenter recognizes the hold by them. */
+export const MIXED_VAT_RATE_REVIEW = "mixed_vat_rate_review";
+export const MIXED_VAT_RATE_HOLD_NOTE = `Held (${MIXED_VAT_RATE_REVIEW}):`;
+export const NON_EUR_RECEIPT_NOTE = "Non-EUR receipt currency";
+/** The same code createAndSetTotals refuses a foreign invoice without a rate with. */
+export const CURRENCY_RATE_REQUIRED = "currency_rate_required";
 
 export function supplierCountryNeedsReview(supplierResolution: SupplierResolution): boolean {
   return !supplierResolution.client &&

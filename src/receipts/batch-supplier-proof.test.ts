@@ -4,6 +4,7 @@ import { getAllowedRoots, resolveFilePath, validateFilePath } from "../file-vali
 import { parseDocument } from "../document-parser.js";
 import { buildKeywordSuggestion } from "./booking-keywords.js";
 import { suggestBookingInternal } from "../tools/receipt-extraction.js";
+import { runWithToolProfile } from "../tool-profile.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
 import { ARIREGISTER_AUTOCOMPLETE_TELIA } from "../__fixtures__/ariregister-autocomplete.js";
 import { createReceiptBatchOperations } from "./batch-operations.js";
@@ -232,6 +233,10 @@ describe("P2 E1: a new supplier's name needs proof right before the client is cr
     if (!held.ok) throw new Error("dry run failed");
     expect(held.value.results[0]!.status).toBe("needs_review");
     expect(held.value.results[0]!.supplier_resolution?.code).toBe("supplier_name_unverified");
+    expect(held.value.results[0]!.notes.join(" ")).toContain("create the supplier with that name or book this document on its own");
+    const guided = await runWithToolProfile("guided", () => ops.runBatch({ ...baseRun, executionMode: "dry_run", dryRun: true }));
+    if (!guided.ok) throw new Error("dry run failed");
+    expect(guided.value.results[0]!.notes.join(" ")).toContain("in the e-arveldaja UI or on the standard profile (this profile cannot create it)");
     expect(rec.clientsCreate).not.toHaveBeenCalled();
     expect(rec.invoicesCreate).not.toHaveBeenCalled();
   });
