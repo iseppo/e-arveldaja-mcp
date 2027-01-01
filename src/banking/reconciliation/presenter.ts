@@ -1266,9 +1266,10 @@ export function buildReconInterAccountResultDetailItems(
   match.matchedPairs.forEach((pair, index) => items.push(createPublicOperationResultDetail({
     i: index,
     status: pair.status,
-    date: pair.date_out,
+    // The row that is confirmed; the other one is deleted.
+    date: pair.kept_side === "incoming" ? pair.date_in : pair.date_out,
     amount: pair.amount,
-    id: pair.outgoing_transaction_id,
+    id: pair.kept_side === "incoming" ? pair.incoming_transaction_id : pair.outgoing_transaction_id,
   })));
   match.matchedOneSided.forEach((row, index) => items.push(createPublicOperationResultDetail({
     i: match.matchedPairs.length + index,
@@ -1379,6 +1380,7 @@ export function renderInterAccountCompact(input: InterAccountCompactInput): Reco
     kind: "pair",
     outgoing_transaction_id: pair.outgoing_transaction_id,
     incoming_transaction_id: pair.incoming_transaction_id,
+    ...(pair.kept_side !== undefined ? { kept_side: pair.kept_side } : {}),
     amount: pair.amount,
     date: pair.date_out,
     from_account: pair.from_account,
