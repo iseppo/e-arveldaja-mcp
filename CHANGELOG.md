@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.82.0] - 2027-01-01
+
 - **Ask for a monthly overview for the manager.** Say for example "Tee juhi kuuülevaade novembri kohta". You get the month's result, money in and out, overdue invoices and unusually high costs in one answer. The result and the money in and out are compared with the previous month and the same month last year. Overdue invoices are not. It also says what may still change these figures, such as drafts, missing documents, a bank account that suddenly has no entries, or a bank account below zero in the books. When a customer or supplier balance cannot be verified, it names up to three of them to start with. An amount that could not be checked is shown as unknown with the reason, never as zero. Nothing is changed in e-arveldaja.
 
   Details: `run_accounting_report` with `report: "month_overview"` and `month`, also part of the `company-overview` workflow. It makes the same requests as `month_end`, plus at most two: the chart of accounts when `month_end` did not read it, as in a month that is not over, and the bank account names when such an account is mentioned. It continues with `balance_handle` in the same way. A cost account is listed when it is more than 25% above its highest month of the previous 12, and the excess is at least 100 EUR and 3% of the average monthly costs. At least three earlier months are needed. Suppliers and customers are named. Payroll recipients and entry titles are not. Missing documents under 100 EUR in total are listed, but leave the result settled. A bank account is asked about when its entries stop after three months in a row with some, until they are back or 12 months have passed. Entries reversed in the same month are left out of money in and out.
