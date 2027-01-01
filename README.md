@@ -525,7 +525,11 @@ git tag -a "v$version" -m "Release v$version"
 git push origin "refs/tags/v$version"
 ```
 
-[Publish](.github/workflows/publish.yml) runs the release checks on Node.js 24 and uses GitHub OIDC to publish to npm first, then the MCP Registry. If publication is interrupted, rerun `gh workflow run publish.yml --ref "v$version"` on the same tag. The workflow skips versions already present in each registry.
+[Publish](.github/workflows/publish.yml) runs the release checks on Node.js 24 and packs the npm tarball in a read-only job. Only the publish job can request GitHub OIDC tokens. It checks the SHA-256 digests of the tarball and `server.json` against the build outputs, then publishes to npm and the MCP Registry.
+
+To rehearse the release on the default branch, run `gh workflow run publish.yml --ref master -f dry_run=true`. The rehearsal downloads and verifies the build artifacts without publishing. Manual runs default to this mode. Pushing a stable release tag still publishes automatically.
+
+If publication is interrupted, rerun the failed job or use `gh workflow run publish.yml --ref "v$version" -f dry_run=false` on the same stable tag. The workflow skips versions already present in each registry.
 
 After Publish succeeds, verify the exact version in both registries.
 

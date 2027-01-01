@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Separate release checks from publishing.** The build job runs tests and packs the release without publishing permissions. The publish job verifies the files before uploading them. Thanks to Tom Kristian Abel for [issue #67](https://github.com/iseppo/e-arveldaja-mcp/issues/67).
+
 ## [0.75.2] - 2027-01-01
 
 - **Review feedback before sending.** The assistant explains why it offers feedback, who receives it, what accompanies the message and what stays out. You can edit or discard a local draft. Sending needs separate approval.

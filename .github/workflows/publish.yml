@@ -6,15 +6,21 @@ name: Publish
 # github-oidc` (namespace io.github.iseppo/*). Runs on a pushed tag; to rerun
 # for an existing tag that contains this workflow, dispatch it ON the tag so
 # the provenance names the published commit:
-#   gh workflow run publish.yml --ref vX.Y.Z
+#   gh workflow run publish.yml --ref vX.Y.Z -f dry_run=false
+# Dispatch defaults to a build and independent artifact verification only.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and verify without publishing
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: publish
@@ -27,40 +33,61 @@ env:
   MCP_PUBLISHER_SHA256: "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc"
 
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      tarball_sha256: ${{ steps.pack.outputs.tarball_sha256 }}
+      server_sha256: ${{ steps.pack.outputs.server_sha256 }}
     steps:
       - name: Only a stable release tag is published
         env:
           REF: ${{ github.ref }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          if ! [[ "$REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+          if [[ "$DRY_RUN" == true && "$REF" == refs/heads/* ]]; then
+            echo "Branch dry run. No publishing."
+          elif ! [[ "$REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
             echo "::error::Run this workflow on a stable release tag vX.Y.Z (got $REF); prereleases are not published here."
             exit 1
+          else
+            echo "VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
           fi
-          echo "VERSION=${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
 
-      - name: Check out the tag
-        uses: actions/checkout@v7
+      - name: Check out the triggering commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Checkout must be the commit the run was triggered for
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - &setup-node
+        name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-          cache: npm
+          node-version: "24.24.0"
+          package-manager-cache: false
 
-      - name: Ensure npm supports trusted publishing (>= 11.5.1)
-        run: npm install -g npm@^11.5.1
+      - &verify-node
+        name: Verify Node.js and npm
+        run: |
+          test "$(node --version)" = "v24.24.0"
+          test "$(npm --version)" = "11.21.3"
 
       - name: Tag must match package and server versions
+        id: version
         run: |
-          test "$(node -p "require('./package.json').version")" = "$VERSION"
+          package_version=$(jq -er .version package.json)
+          [[ "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          VERSION=${VERSION:-$package_version}
+          test "$package_version" = "$VERSION"
           test "$(jq -r .version server.json)" = "$VERSION"
           test "$(jq -r .name server.json)" = "$MCP_SERVER_NAME"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
         run: npm ci
@@ -74,12 +101,92 @@ jobs:
           EARVELDAJA_INTEGRATION_TEST: "false"
         run: npm run release:check
 
+      - name: Pack release
+        id: pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm pack --ignore-scripts
+          mv "e-arveldaja-mcp-$VERSION.tgz" package.tgz
+          echo "tarball_sha256=$(sha256sum package.tgz | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "server_sha256=$(sha256sum server.json | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release artifact
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            package.tgz
+            server.json
+
+  verify:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.dry_run
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - *setup-node
+      - *verify-node
+      - &check-id
+        name: Require a single artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]'
+      - &download
+        name: Download release artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          path: release
+      - &verify-release
+        name: Verify release artifact
+        shell: bash
+        env:
+          REF: ${{ github.ref }}
+          VERSION: ${{ needs.build.outputs.version }}
+          TARBALL_SHA256: ${{ needs.build.outputs.tarball_sha256 }}
+          SERVER_SHA256: ${{ needs.build.outputs.server_sha256 }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$REF" == refs/tags/* ]]; then
+            test "$REF" = "refs/tags/v$VERSION"
+          fi
+          [[ "$TARBALL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$SERVER_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  release/package.tgz\n%s  release/server.json\n' "$TARBALL_SHA256" "$SERVER_SHA256" | sha256sum -c -
+          tar -xOzf release/package.tgz package/package.json |
+            jq -e --arg v "$VERSION" --arg server "$MCP_SERVER_NAME" '
+              .name == "e-arveldaja-mcp" and .version == $v and .mcpName == $server and .publishConfig == null'
+          tar -xOzf release/package.tgz package/server.json | cmp - release/server.json
+          jq -e --arg v "$VERSION" --arg server "$MCP_SERVER_NAME" '
+            .name == $server and .version == $v and (.packages | length) == 1 and
+            .packages[0].registryType == "npm" and .packages[0].identifier == "e-arveldaja-mcp" and
+            .packages[0].version == $v' release/server.json
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *setup-node
+      - *verify-node
+      - *check-id
+      - *download
+      - *verify-release
+
       - name: Publish to npm (skipped when this version is already published)
         run: |
           if out=$(npm view "e-arveldaja-mcp@$VERSION" version --json 2>&1); then
             echo "e-arveldaja-mcp@$VERSION is already on npm ($out); skipping."
           elif grep -q "E404" <<<"$out"; then
-            npm publish --ignore-scripts
+            npm publish ./release/package.tgz --ignore-scripts --provenance
           else
             echo "::error::npm lookup failed: $out"
             exit 1
@@ -110,6 +217,6 @@ jobs:
             "https://registry.modelcontextprotocol.io/v0/servers/${MCP_SERVER_NAME//\//%2F}/versions/$VERSION")
           case "$status" in
             200) echo "$MCP_SERVER_NAME $VERSION is already in the MCP registry; skipping." ;;
-            404) ./mcp-publisher login github-oidc && ./mcp-publisher publish ;;
+            404) cd release && ../mcp-publisher login github-oidc && ../mcp-publisher publish ;;
             *) echo "::error::MCP registry lookup returned HTTP $status"; exit 1 ;;
           esac
