@@ -432,8 +432,8 @@ describe("BaseResource", () => {
 
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3))
-        .mockResolvedValueOnce(paginated([{ id: 3, name: "c" }], 3, 3));
+        .mockResolvedValueOnce(paginated([{ id: 3, name: "c" }], 3, 3))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3));
 
       const items = await resource.listAll();
       expect(items).toEqual([
@@ -444,6 +444,29 @@ describe("BaseResource", () => {
       expect(client.get).toHaveBeenCalledTimes(3);
     });
 
+    it.each([
+      // [rows at the start, the read after which the row goes, reads of the whole call]
+      ["of page 1, after the last page was read", 250, 2, 0, 6],
+      ["of page 1, after page 3 of 4 was read", 350, 3, 0, 8],
+      ["of page 2, after page 3 of 4 was read", 350, 3, 150, 8],
+      ["of page 3, after it was read", 350, 3, 250, 4],
+    ])("misses no other row when one is deleted during the walk: %s", async (_name, count, afterRead, deleted, reads) => {
+      const client = makeClient();
+      const resource = new BaseResource<Item>(client, "/items");
+      const rows = Array.from({ length: count }, (_, index) => ({ id: index + 1, name: "row" }));
+      const gone = rows[deleted]!;
+      let read = 0;
+      vi.mocked(client.get).mockImplementation(async (_path, params) => {
+        const page = Number(params?.page);
+        const answer = paginated(rows.slice((page - 1) * 100, page * 100), page, Math.floor(rows.length / 100) + 1);
+        if (++read === afterRead) rows.splice(rows.indexOf(gone), 1);
+        return answer;
+      });
+      const ids = (await resource.listAll()).map(row => row.id);
+      expect(rows.filter(row => !ids.includes(row.id))).toEqual([]);
+      expect(client.get).toHaveBeenCalledTimes(reads);
+    });
+
     // Live /journals at exactly 3700 rows: pages 1-37 announce 38 pages, page 38
     // is empty and announces total_pages 1.
     it("ends the walk on the empty announced last page the API serves at an exact page-size multiple", async () => {
@@ -452,14 +475,13 @@ describe("BaseResource", () => {
 
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3))
         .mockResolvedValueOnce(paginated([], 3, 1))
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
         .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3));
 
       const items = await resource.listAll();
       expect(items).toEqual([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
-      expect(client.get).toHaveBeenCalledTimes(5);
+      expect(client.get).toHaveBeenCalledTimes(4);
     });
 
     it.each([
@@ -469,7 +491,7 @@ describe("BaseResource", () => {
     ])("still rejects %s whose total_pages shrank", async (_label, bad, message) => {
       const client = makeClient();
       const resource = new BaseResource<Item>(client, "/items");
-      const pages = [paginated([{ id: 1, name: "a" }], 1, 3), paginated([{ id: 2, name: "b" }], 2, 3), bad];
+      const pages = [paginated([{ id: 1, name: "a" }], 1, 3), paginated([{ id: 2, name: "b" }], 2, 3), paginated([{ id: 3, name: "c" }], 3, 3)];
       vi.mocked(client.get).mockImplementation(async (_path, params) => {
         const page = Number((params as { page?: number }).page ?? 1);
         return bad.current_page === page ? bad : pages[page - 1];
@@ -506,7 +528,7 @@ describe("BaseResource", () => {
         return paginated(page === 2 && kind === "gap" ? [] : [{ id: 1, name: "a" }], page, 3);
       });
       await expect(resource.listAll()).rejects.toThrow(/Pagination page 2/);
-      expect(client.get).toHaveBeenCalledTimes(4);
+      expect(client.get).toHaveBeenCalledTimes(6);
       vi.mocked(client.get).mockResolvedValue(paginated([{ id: 4, name: "complete" }]));
       expect(await resource.listAll()).toEqual([{ id: 4, name: "complete" }]);
     });
@@ -608,8 +630,8 @@ describe("BaseResource", () => {
       const resource = new BaseResource<Item>(client, "/items");
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "old" }], 1, 3))
-        .mockResolvedValueOnce(paginated([], 2, 1))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "new" }], 1, 1));
+        .mockResolvedValueOnce(paginated([], 3, 1))
+        .mockResolvedValue(paginated([{ id: 2, name: "new" }], 1, 1));
       expect(await resource.listAll()).toEqual([{ id: 2, name: "new" }]);
     });
 
@@ -685,9 +707,9 @@ describe("BaseResource", () => {
       {
         label: "shrinking total_pages",
         firstTotal: 3,
-        secondPage: 2,
+        secondPage: 3,
         secondTotal: 2,
-        message: "Pagination page 2: total_pages changed from 3 to 2",
+        message: "Pagination page 3: total_pages must be a positive integer at least 3; received 2",
         checksStableTotalBeforeItems: true,
       },
       {

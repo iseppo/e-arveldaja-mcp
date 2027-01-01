@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { answerTime, HttpError, type HttpClient } from "../http-client.js";
-import { appendPage, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
+import { appendPage, assertSamePageCount, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { isMutationIndeterminate } from "../mutation-outcome.js";
@@ -238,7 +238,7 @@ export class BaseResource<T> {
    *
    * `reportOnly`: the caller only reports or previews. Its unfiltered read may
    * then be refreshed from its last full walk (`refreshList`); a full walk for
-   * it reads two pages again to prove itself a base for that. A read that a
+   * it reads page 1 again to prove itself a base for that. A read that a
    * write relies on never sets it, and never gets a refreshed list: those are
    * cached under a key of their own.
    */
@@ -343,56 +343,65 @@ export class BaseResource<T> {
     }
   }
 
+  /**
+   * Reads page 1, then the last page down to page 2. A row deleted elsewhere during the walk moves
+   * the later ones up a place. Read upwards, the first row of the next page would be missed without a
+   * trace; read downwards, a row that moves into a page still to be read has been read already, and the
+   * repeated ID restarts the walk. Only a row of page 1 deleted before the last page is read goes
+   * unnoticed: a walk for a report's base reads page 1 again, which shows that too.
+   */
   private async walkPages(
     params: Omit<ListParams, "page">, maxPages: number, maxItems: number,
     stitchedKey: string, deadline: number, forBase: boolean,
   ): Promise<T[]> {
     const gen = cache.generation;
     const allItems: T[] = [];
-    const seenIds = new Set<string>();
-    let page = 1;
-    let totalPages = 1;
-    let pinnedTotalPages: number | undefined;
     const observed: PaginatedResponse<T>[] = [];
-    let pinnedTotalItems: number | undefined;
-    let lastIdsAtStart: unknown[] | undefined;
+    let loaded = 0;
+    let totalPages = 1;
+    let provenBase = false;
 
     try {
-      do {
+      for (let read = 0; read < totalPages; read++) {
+        const page = read === 0 ? 1 : totalPages + 1 - read;
         if (isPast(deadline)) {
           throw new Error(
-            `${this.basePath}: pagination timed out after 5 minutes (${allItems.length} items loaded from ${page - 1} pages). ` +
-            `Use date filters to narrow the query.`
-          );
-        }
-        if (page > maxPages) {
-          throw new Error(
-            `Data exceeds ${maxPages} pages (${allItems.length} items loaded). ` +
+            `${this.basePath}: pagination timed out after 5 minutes (${loaded} items loaded from ${read} pages). ` +
             `Use date filters to narrow the query.`
           );
         }
         const pageParams = { ...params, page };
-        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), pinnedTotalPages, observed, deadline);
+        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), observed[0]?.total_pages, observed, deadline);
         observed.push(response);
-        pinnedTotalPages ??= response.total_pages;
-        pinnedTotalItems ??= response.total_items;
-        appendPage(response, pinnedTotalPages, seenIds, allItems, pinnedTotalItems);
-        if (allItems.length > maxItems) {
+        if (read === 0) totalPages = response.total_pages;
+        assertSamePageCount(response, totalPages);
+        loaded += response.items.length;
+        if (loaded > maxItems) {
           throw new Error(
-            `${this.basePath}: item count (${allItems.length}) exceeds limit of ${maxItems}. ` +
+            `${this.basePath}: item count (${loaded}) exceeds limit of ${maxItems}. ` +
             `Use date filters to narrow the query.`
           );
         }
-        totalPages = response.total_pages;
-        if (forBase && page === 1 && canKeepListBase(this.basePath, totalPages)) lastIdsAtStart = await this.readPageIds(totalPages);
-        if (totalPages > 1 && page === 1) {
-          log("info", `${this.basePath}: fetching ${totalPages} pages...`);
+        if (totalPages > maxPages) {
+          throw new Error(
+            `Data exceeds ${maxPages} pages (${loaded} items loaded). ` +
+            `Use date filters to narrow the query.`
+          );
         }
         if (totalPages > 1) {
-          await reportProgress(page - 1, totalPages);
+          if (read === 0) log("info", `${this.basePath}: fetching ${totalPages} pages...`);
+          await reportProgress(read, totalPages);
         }
-        page++;
-      } while (page <= totalPages);
+      }
+      const seenIds = new Set<string>();
+      for (const response of [...observed].sort((a, b) => a.current_page - b.current_page)) {
+        appendPage(response, totalPages, seenIds, allItems, observed[0]!.total_items);
+      }
+      if (forBase && canKeepListBase(this.basePath, totalPages)) {
+        const firstNow = await this.readPageIds(1);
+        provenBase = firstNow !== undefined;
+        if (firstNow && !isDeepStrictEqual(firstNow, rowIds(observed[0]!.items))) throw new UnstablePageError(1, "its rows changed during the walk");
+      }
     } catch (error) {
       if (error instanceof PaginationMetadataError) {
         this.invalidateListCache();
@@ -401,14 +410,7 @@ export class BaseResource<T> {
     }
 
     cache.setIfSameGeneration(stitchedKey, { items: [...allItems], pages: totalPages }, gen, 120);
-    // A row deleted elsewhere during the walk moves the later ones up a place: the walk can keep the
-    // deleted row and miss another, with the right count. A deletion after the first read of the last
-    // page changes that page, an earlier one on page 1 changes page 1, and an earlier one on any other
-    // page came before that page was read. If either page changed, the walk is no base.
-    if (lastIdsAtStart && isDeepStrictEqual(lastIdsAtStart, rowIds(observed.at(-1)!.items)) &&
-      isDeepStrictEqual(await this.readPageIds(1), rowIds(observed[0]!.items))) {
-      rememberListBase(this.client.cacheNamespace, this.basePath, allItems, totalPages, answerTime(observed[0]), gen);
-    }
+    if (provenBase) rememberListBase(this.client.cacheNamespace, this.basePath, allItems, totalPages, answerTime(observed[0]), gen);
     return allItems;
   }
 
