@@ -456,7 +456,7 @@ OpenAPI spec: `GET /openapi.yaml` on the API server. HTML docs: `/api.html`.
   C 1210 / D revenue / D VAT and sets the note `PAID`, the original `PAID` or, for a part, `PARTIALLY_PAID`. The original's
   `credit_invoices` lists drafts too. A discounted line has a negative `discount_amount`.
 - RIK refuses (409) an item that is not on the original, a quantity or line value above it, and notes that together (drafts included) exceed it.
-- `"CREDIT_INVOICE"` is stored verbatim and booked as an ordinary sale (D 1210 / C revenue); with an original it gives 500.
+- `"CREDIT_INVOICE"` is stored verbatim and booked as an ordinary sale (D 1210 / C revenue); with an original it gives 500. The annual related-party total and EMTAK split therefore keep its sign (`hasWrongSaleInvoiceType` before `signedByInvoiceType`).
 - Both create routes go through `resolveSaleInvoiceCreate` (`src/sales/credit-note.ts`): type spelling, original, line signs and number
   are settled before the write; a draft stored with another type than `INVOICE`/`CREDIT-INVOICE` is not confirmed.
 

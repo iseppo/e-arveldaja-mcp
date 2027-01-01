@@ -18,6 +18,7 @@ import { logAudit } from "../audit-log.js";
 import type { Account, Client, Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { computeAllBalances, type AccountBalance } from "./financial-statements.js";
 import { roundMoney, effectiveGross, signedByInvoiceType } from "../money.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { readOnly, batch, mutate } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
@@ -1805,14 +1806,31 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   );
 
   // EUR net only: a foreign invoice's net_price is in its own currency.
-  const eurNet = (invoice: { id?: number; base_net_price?: number; net_price?: number; cl_currencies_id?: string }, kind: string) => {
-    const amount = invoice.base_net_price ?? ((invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR" ? invoice.net_price : undefined);
-    if (amount == null && invoice.net_price != null) {
-      warnings.push(`Related-party ${kind} invoice ${invoice.id ?? "unknown"} is in ${invoice.cl_currencies_id} with no EUR base_net_price; it is left out of the related-party ${kind} total.`);
+  let relatedTotalsComplete = true;
+  const eurNet = (invoice: SaleInvoice | PurchaseInvoice, kind: string) => {
+    const euro = (invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR";
+    const gross = invoice.base_gross_price ?? (euro ? invoice.gross_price : undefined);
+    // Only a purchase invoice carries its VAT as one total; a sale has it split by rate.
+    const vat = "sale_invoice_type" in invoice ? undefined : (invoice as PurchaseInvoice).base_vat_price ?? (euro ? (invoice as PurchaseInvoice).vat_price : undefined);
+    const amount = invoice.base_net_price ?? (euro ? invoice.net_price : undefined) ??
+      (gross != null && vat != null ? roundMoney(gross - vat) : undefined);
+    if (amount == null) {
+      relatedTotalsComplete = false;
+      warnings.push(`Related-party ${kind} invoice ${invoice.id ?? "unknown"} ` + (euro
+        ? "has no net amount" : `is in ${invoice.cl_currencies_id} with no EUR base_net_price`) +
+        `; it is left out of the related-party ${kind} total.`);
     }
     return amount ?? 0;
   };
-  const relatedSalesNetTotal = roundMoney(relatedSales.reduce((sum, invoice) => sum + signedByInvoiceType(eurNet(invoice, "sale"), invoice), 0));
+  // RIK books any type other than INVOICE or CREDIT-INVOICE as an ordinary sale, so its sign stays.
+  const wrongTypeSales = relatedSales.filter(hasWrongSaleInvoiceType);
+  if (wrongTypeSales.length > 0) {
+    warnings.push(`Related-party sale invoice(s) ${wrongTypeSales.map((invoice) => invoice.id ?? "unknown").join(", ")} have a wrong type and are booked as ordinary sales, so the related-party sale total counts them as sales. Check whether a credit note was meant.`);
+  }
+  const relatedSalesNetTotal = roundMoney(relatedSales.reduce((sum, invoice) => {
+    const net = eurNet(invoice, "sale");
+    return sum + (hasWrongSaleInvoiceType(invoice) ? net : signedByInvoiceType(net, invoice));
+  }, 0));
   const relatedPurchasesNetTotal = roundMoney(relatedPurchases.reduce((sum, invoice) => sum + eurNet(invoice, "purchase"), 0));
 
   // Read-only flag: never throws. Unknown status is null; a registration that
@@ -2157,6 +2175,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
         })),
         sale_invoices_net_total: relatedSalesNetTotal,
         purchase_invoices_net_total: relatedPurchasesNetTotal,
+        net_totals_complete: relatedTotalsComplete,
         sale_invoice_count: relatedSales.length,
         purchase_invoice_count: relatedPurchases.length,
         related_journal_count: relatedJournals.length,

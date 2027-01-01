@@ -2895,7 +2895,26 @@ describe("annual report / year-end close real-chart MINORs", () => {
     });
   });
 
-  it.each([["CREDIT_INVOICE", 10000], ["CREDIT-INVOICE", -10000], ["CREDIT-INVOICE", 10000]])("nets a related-party %s of %i, never sums foreign net_price as EUR and skips deleted invoices", async (sale_invoice_type, creditNet) => {
+  it("counts a related-party sale of the wrong type as the ordinary sale RIK booked, and never values a missing net at zero silently", async () => {
+    const clients = [{ id: 2, name: "Seotud OÜ", is_related_party: true, is_deleted: false }];
+    const row = { clients_id: 2, journal_date: "2025-03-01", status: "CONFIRMED", cl_currencies_id: "EUR" };
+    const sale = { ...row, sale_invoice_type: "INVOICE" };
+    const run = async (saleInvoices: unknown[], purchaseInvoices: unknown[]) => {
+      const report = await buildAnnualReportData(createApi(makeM20BaseJournals(), { clients, saleInvoices, purchaseInvoices }), 2025);
+      return { note: (report.notes as { related_party_transactions: Record<string, unknown> }).related_party_transactions, warnings: (report.warnings as string[]).join(" ") };
+    };
+    const complete = await run(
+      [{ ...sale, id: 11, net_price: 10000 }, { ...sale, id: 12, sale_invoice_type: "CREDIT_INVOICE", net_price: 10000 }, { ...sale, id: 13, net_price: 400 }],
+      [{ ...row, id: 21, gross_price: 124, vat_price: 24 }]);
+    expect(complete.note).toMatchObject({ sale_invoices_net_total: 20400, purchase_invoices_net_total: 100, net_totals_complete: true });
+    expect(complete.warnings).toContain("Related-party sale invoice(s) 12 have a wrong type");
+    const partial = await run([{ ...sale, id: 14, gross_price: 124 }], [{ ...row, id: 22, gross_price: 124 }]);
+    expect(partial.note).toMatchObject({ sale_invoices_net_total: 0, purchase_invoices_net_total: 0, net_totals_complete: false });
+    expect(partial.warnings).toContain("sale invoice 14 has no net amount");
+    expect(partial.warnings).toContain("purchase invoice 22 has no net amount");
+  });
+
+  it.each([["CREDIT-INVOICE", -10000], ["CREDIT-INVOICE", 10000]])("nets a related-party %s of %i, never sums foreign net_price as EUR and skips deleted invoices", async (sale_invoice_type, creditNet) => {
     const clients = [{ id: 2, name: "Seotud OÜ", is_related_party: true, is_deleted: false }];
     const sale = { clients_id: 2, journal_date: "2025-03-01", status: "CONFIRMED", cl_currencies_id: "EUR" };
     const saleInvoices = [
