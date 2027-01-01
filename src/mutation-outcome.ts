@@ -77,6 +77,20 @@ export class MutationIndeterminateError extends Error {
 }
 
 /**
+ * The ID of the record a create answer names. An answer that looks successful but
+ * names none proves nothing the caller could show or check: the outcome is unknown.
+ */
+export function requireCreatedId(response: { created_object_id?: number } | undefined, entity: string, find: string): number {
+  const id = response?.created_object_id;
+  if (typeof id === "number" && Number.isSafeInteger(id) && id > 0) return id;
+  throw new MutationIndeterminateError({
+    operation: "create", entity, businessKey: entity, affectedCaches: [],
+    cause: new Error("The create answer contained no usable ID"),
+    nextAction: `e-arveldaja answered without the ID of the new ${entity}, so it is not known whether it exists. ${find} Do not repeat the creation before that.`,
+  });
+}
+
+/**
  * A pre-send guard refused the write right before the request would have
  * been sent (after any rate-limit wait or retry delay): nothing was sent.
  */

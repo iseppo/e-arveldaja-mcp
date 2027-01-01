@@ -9,7 +9,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { type ApiContext, coerceId } from "./crud-tools.js";
 import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../company-vat-status.js";
 import { recordOwnerReceipt, reserveOwnerReceipt, releaseRejectedOwnerReceipt } from "../receipts/owner-booking.js";
-import { classifyMutationFailure } from "../mutation-outcome.js";
+import { classifyMutationFailure, requireCreatedId } from "../mutation-outcome.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
 import { isSaleCreditNote, roundMoney, roundMoneyExact, signedByInvoiceType } from "../money.js";
 import { eurosWithinTolerance, toCents } from "../money-cents.js";
@@ -593,6 +593,7 @@ export async function bookOwnerExpenseFromProjection(
         document_number: p.document_number ?? undefined,
         postings: apiPostings,
       });
+      requireCreatedId(result, "owner expense journal", "Look for it in the journals of the same date and title.");
     } catch (error) {
       // Only a definitive rejection of the POST itself can release the reservation.
       if (options?.receiptKey && classifyMutationFailure(error) === "definitive") {
