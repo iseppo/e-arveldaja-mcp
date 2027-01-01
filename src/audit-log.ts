@@ -300,6 +300,10 @@ function getAuditLabel(connectionName: string): string {
   if (mapped) return mapped;
   const fingerprint = auditFingerprintByConnection.get(connectionName);
   if (!fingerprint) return connectionName;
+  return pendingAuditLabel(fingerprint);
+}
+
+function pendingAuditLabel(fingerprint: string): string {
   // A raw alias such as "env" may have belonged to any company. Keep
   // unresolved writes stable across restarts without publishing key metadata.
   const token = createHash("sha256").update("audit:").update(fingerprint).digest("hex");
@@ -1047,7 +1051,7 @@ export class AuditLogReadError extends Error {
   }
 }
 
-interface AuditLogPage { content: string; matched: number }
+interface AuditLogPage { content: string; matched: number; pendingLabel?: string }
 
 function getAuditLogFromFile(filePath: string, filter?: AuditLogFilter): AuditLogPage {
   const dateFromMs = filter?.date_from ? parseFilterBoundary(filter.date_from, "from") : undefined;
@@ -1204,10 +1208,21 @@ function getConnectionAuditPage(connectionName: string, filter?: AuditLogFilter)
   loadAuditLabelMap();
   const mappedPath = getLogFilePathForConnection(connectionName);
   if (auditFingerprintByConnection.has(connectionName) || existsSync(mappedPath)) {
-    return getAuditLogFromFile(mappedPath, filter);
+    return withPendingNotice(getAuditLogFromFile(mappedPath, filter), connectionName);
   }
 
   return getAuditLogFromFile(getLogFilePathForLabel(normalizeAuditLabel(connectionName)), filter);
+}
+
+// A restart with unreadable bindings can leave a separate file even when
+// the original binding is restored. Never merge or count it on a read.
+function withPendingNotice(page: AuditLogPage, connectionName: string): AuditLogPage {
+  const fingerprint = auditFingerprintByConnection.get(connectionName);
+  if (!fingerprint || !auditLabelByConnection.has(connectionName)) return page;
+  const pendingLabel = pendingAuditLabel(fingerprint);
+  const pendingPath = getLogFilePathForLabel(pendingLabel);
+  if (pendingPath !== getLogFilePathForConnection(connectionName) && existsSync(pendingPath)) page.pendingLabel = pendingLabel;
+  return page;
 }
 
 /** Read an audit log by its human-readable label / file stem. */
@@ -1219,9 +1234,23 @@ export function getAuditLogByLabel(label: string, filter?: AuditLogFilter): stri
 export function getSessionAuditPage(selector?: string, filter?: AuditLogFilter): AuditLogPage {
   if (!selector) {
     loadAuditLabelMap();
-    return getAuditLogFromFile(getLogFilePath(), filter);
+    const name = activeConnectionNameGetter();
+    return withPendingNotice(getAuditLogFromFile(getLogFilePathForConnection(name), filter), name);
   }
   if (selector.startsWith("connection:")) return getConnectionAuditPage(selector.slice("connection:".length), filter);
   const labelled = getAuditLogFromFile(getLogFilePathForLabel(selector), filter);
-  return labelled.content ? labelled : getConnectionAuditPage(selector, filter);
+  if (!labelled.content) return getConnectionAuditPage(selector, filter);
+  // Direct file reads remain available even with broken bindings. Offer
+  // the extra file only for a unique, verified connection identity.
+  try {
+    loadAuditLabelMap();
+  } catch (error) {
+    if (error instanceof AuditLogReadError) return labelled;
+    throw error;
+  }
+  const bindings = new Map<string, string>();
+  for (const [name, fingerprint] of auditFingerprintByConnection) {
+    if (auditLabelByConnection.get(name) === selector) bindings.set(fingerprint, name);
+  }
+  return bindings.size === 1 ? withPendingNotice(labelled, [...bindings.values()][0]!) : labelled;
 }

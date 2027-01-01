@@ -340,7 +340,7 @@ export interface SkippedAlreadyHandledRow {
    * reviewable plan; never a bare delete_transaction on stale evidence. */
   next_action?: {
     tool: "reconcile_bank_transactions";
-    args: { mode: "inter_account_dry_run"; max_date_gap?: number; target_accounts_dimensions_id?: number; delete_proposed_mirrors: true };
+    args: { mode: "inter_account_dry_run"; max_date_gap?: number; target_accounts_dimensions_id?: number; keep_side?: "incoming" | "outgoing"; delete_proposed_mirrors: true };
     approval_required: false;
   };
   /** Execute only: the plan's opt-in proposed-mirror deletion completed. */

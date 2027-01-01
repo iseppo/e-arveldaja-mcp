@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import * as rules from "../accounting-rules.js";
 import { annualReviewSchema, attachAnnualReview, type AnnualReviewInput } from "./annual-review.js";
 import { runYearCheck } from "./year-check/report.js";
+import { projectYearCheck } from "./year-check/grouping.js";
+import type { Finding } from "./year-check/types.js";
 import { account, ledger } from "../__fixtures__/year-check.js";
 import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
 
@@ -25,7 +27,122 @@ function one(source: Source) {
   return review({scope, evidence:[{...base,source}]}).schedules.rows[0];
 }
 
+describe("annual finding checkpoints", () => {
+  const books = { ...data, journals: data.journals.filter(j => j.registered).map(j => j.id === 8 ? {...j, effective_date:to} : j) };
+  const issue = (id: number, amount = 100): Finding => ({
+    check_id: 7, level: "question", code: "journal_imbalance", message: "Kontrolli", action: "Võrdle",
+    journal_ids: [id], cause_ids: ["journal:" + id], party: "Väline ettevõte", amounts: { amount },
+  });
+  function run(findings: Finding[], input: AnnualReviewInput = {}, opts: {
+    gap?: boolean; pending?: boolean; partial?: boolean; ledger?: typeof books; company?: string; connection?: string;
+  } = {}) {
+    const source = opts.ledger ?? books;
+    const result = runYearCheck(source);
+    result.coverage = { mode: "complete", status: opts.partial ? "pending" : "complete", sources: {} };
+    result.findings = findings;
+    result.checks[6] = { id: 7, name: "Lõpetamine", count: findings.length, status: findings.length ? "found" : "clean",
+      gaps: opts.gap ? ["Andmelünk"] : [], ...(opts.pending && { pending: "Mustand" }) };
+    attachAnnualReview(result, source, annualReviewSchema.parse(input), opts.company ?? "Test OÜ", opts.connection ?? "conn");
+    const page = projectYearCheck(result, "compact", 0);
+    return { page, review: page.annual_review! };
+  }
+  it.each([true, false])("ignores only the generated VAT end date across reads (owner setting %s)", owner => {
+    function check(asOf: string, input: AnnualReviewInput, saved: boolean, until = asOf, start = from) {
+      return review(input, "Test OÜ", { ...books, asOf, end: asOf < to ? asOf : to,
+        vatHistory: [{ from: start, to: until, status: "full" }], vatFromOwnerSetting: saved ? owner : undefined });
+    }
+    const first = "2026-11-28", next = "2026-11-29";
+    const previous = check(first, {}, true).checkpoint!;
+    const changed = { status: "unavailable", reason: "review_inputs_changed" };
+    for (const date of [next, "2026-12-01"]) {
+      expect(check(date, { previous }, true).finding_changes?.status).toBe("compared");
+    }
+    expect(check(next, { previous }, true, next, "2025-12-02").finding_changes).toMatchObject(changed);
+    const manual = check(first, {}, false, to).checkpoint!;
+    expect(check(next, { previous: manual }, false, to).finding_changes?.status).toBe("compared");
+    expect(check(next, { previous: manual }, false, next).finding_changes).toMatchObject(changed);
+    const closed = check("2026-12-01", {}, false, to).checkpoint!;
+    expect(check("2026-12-02", { previous: closed }, false, "2026-12-02").finding_changes?.status).toBe("compared");
+  });
+  it("uses the report's IDs despite reordering and keeps names and amounts out of the checkpoint", () => {
+    const prior = run([issue(5, 4321.67), issue(6, 25), issue(8, 10)]);
+    const previous = prior.review.checkpoint!;
+    expect(JSON.stringify(previous)).not.toMatch(/Väline|4321\.67|Kontrolli/);
+    expect(prior.page.findings.map(f => f.journal_ids)).toEqual([[5], [6], [8]]);
+    const now = run([issue(6, 25), issue(5, 1)], { previous });
+    expect(now.page.findings.map(f => f.journal_ids)).toEqual([[6], [5]]);
+    expect(now.review.finding_changes).toMatchObject({ status: "compared",
+      counts: { changed: 1, unchanged: 1, resolved: 1, new: 0, uncertain: 0 },
+      rows: [{ status: "changed", previous_finding_id: 1, finding_id: 2 },
+        { status: "resolved", previous_finding_id: 3 }, { status: "unchanged", previous_finding_id: 2, finding_id: 1 }] });
+    expect(run([issue(6), issue(5), issue(8)], { previous: now.review.checkpoint! }).review.finding_changes)
+      .toMatchObject({ counts: { new: 1, changed: 2 } });
+  });
+  it("does not resolve a lost source, draft, gap, duplicate or unidentifiable finding", () => {
+    const previous = run([issue(5)]).review.checkpoint!;
+    const unknown = { status: "compared", counts: { resolved: 0, uncertain: 1 } };
+    for (const opts of [{gap:true}, {pending:true}, {ledger:{...books, journals: books.journals.slice(1)}}]) {
+      expect(run([], { previous }, opts).review.finding_changes).toMatchObject(unknown);
+    }
+    const later = { ...books, journals: books.journals.map(j => ({ ...j, effective_date:"2026-12-01" })) };
+    expect(run([], { previous }, {ledger:later}).review.finding_changes).toMatchObject(unknown);
+    const accountOnly = run([{ ...issue(5), cause_ids: ["balance:1000/"], account_ids: [1000] }]).review.checkpoint!;
+    expect(run([], {previous:accountOnly}, {ledger:later}).review.finding_changes).toMatchObject(unknown);
+    const incomplete = run([issue(5)], {}, { gap: true }).review.checkpoint!;
+    expect(run([], {previous:incomplete}).review.finding_changes).toMatchObject({ ...unknown,
+      unresolved_checks: expect.arrayContaining([7]) });
+    const duplicate = run([issue(5),issue(5,1)]).review.checkpoint!;
+    expect(run([], {previous:duplicate}).review.finding_changes).toMatchObject({ counts: { resolved: 0, uncertain: 2 } });
+    for (const cause_ids of [[], ["journal:5", "journal:6"]]) {
+      const prior = run([{ ...issue(5), cause_ids, journal_ids: [] }]).review.checkpoint!;
+      expect(run([], { previous: prior }).review.finding_changes).toMatchObject(unknown);
+    }
+  });
+  it("retains check-only legacy support and refuses partial, stale, corrupted and cross-scope comparisons", () => {
+    const previous = run([issue(5)]).review.checkpoint!;
+    const legacy = {scope:previous.scope, checks:previous.checks};
+    expect(run([issue(5)], {previous:legacy}).review).toMatchObject({changed_checks:[],
+      finding_changes:{status:"unavailable",reason:"legacy_checkpoint"}});
+    for (const opts of [{partial:true}, {company:"Other OÜ"}, {connection:"other"},
+      {ledger:{...books, asOf:to}}, {ledger:{...books, assetThreshold:200}}]) {
+      expect(run([], {previous}, opts).review.finding_changes).toMatchObject({status:"unavailable"});
+    }
+    expect(run([], {previous, scope:"a".repeat(24)}).review.finding_changes).toMatchObject({reason:"scope_mismatch"});
+    const broken = { ...previous, findings: { ...previous.findings!, rows: [] } };
+    expect(run([], {previous:broken}).review).toMatchObject({changed_checks:null,
+      finding_changes:{status:"unavailable",reason:"invalid_checkpoint"}});
+    expect(() => run([], {previous:{...broken,findings:{...broken.findings,rows:["wrong"]}}})).toThrow();
+  });
+  it("pages changes separately and never presents a truncated baseline as complete", () => {
+    const previous = run([]).review.checkpoint!;
+    const list = Array.from({length:65}, (_,i) => issue(i+1));
+    const first = run(list.slice(0,7), { previous, offset: 2 }).review.finding_changes;
+    expect(first).toMatchObject({offset:0, next_offset:6, counts:{new:7}});
+    expect(run(list.slice(0,7), {previous,finding_offset:6}).review.finding_changes)
+      .toMatchObject({offset:6,rows:[{finding_id:7,status:"new"}]});
+    const large = run(list, {previous}).review;
+    expect(large.checkpoint?.findings?.rows).toBeNull();
+    expect(large.finding_changes).toMatchObject({status:"unavailable",reason:"finding_limit"});
+    expect(run([], {previous:large.checkpoint!}).review.finding_changes).toMatchObject({reason:"finding_limit"});
+  });
+});
+
 describe("annual evidence", () => {
+  it("holds prepayment and later-payment issues independently of dated balances", () => {
+    const side = { from, as_of_date:to, currency:"EUR", control_account_gap:false,
+      verified_open:100, total_open:100, ledger:100, unresolved_partners:0, status_conflicts:0 };
+    const result = runYearCheck(data);
+    result.coverage = { mode:"complete", status:"complete", sources:{} };
+    result.open_balances = { payables:{...side, prepayment_gap_partners:1},
+      receivables:{...side, subsequent_gap_partners:2, subsequent_status_conflicts:1} };
+    attachAnnualReview(result, data, {}, "Test OÜ");
+    const review = result.annual_review!;
+    expect(review.holds).toEqual(expect.arrayContaining(["prepayment_gaps","subsequent_payment_gaps","subsequent_status_conflicts"]));
+    expect(review.holds).not.toContain("check_open_balances");
+    expect(review.holds).not.toContain("payment_status_conflicts");
+    expect(result.open_balances.receivables?.total_open).toBe(100);
+    expect(review.checkpoint?.findings?.unresolved_checks).toContain(5);
+  });
   it("distinguishes a non-calendar micro transfer from a registry submission", () => {
     const andmesild = { from, to, status: "OK" as const, transferred_on:"2026-12-04", type:"ANNUAL-ACCOUNTS-MICRO" as const };
     expect(review({scope,andmesild})).toMatchObject({transfer_status:"transferred_per_user",filing_verified:false});

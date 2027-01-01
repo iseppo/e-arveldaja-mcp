@@ -10,7 +10,7 @@ Inspect the current credential setup, import credentials from an `apikey*.txt` f
 ## Secrets
 
 - Never read, print, or quote the contents of `apikey*.txt` or `.env` files, and never ask the user to paste the API password or public value into chat. The tools show only `masked_api_key_id`.
-- Never `git add` or commit `.env` or `apikey*.txt`. Before a `local` import in a git repository, check that both are git-ignored (for example `git check-ignore .env apikey.txt`); if not, have the user add them to `.gitignore` or choose `global`.
+- Never `git add` or commit `.env` or `apikey*.txt`. Before a `local` import in a git repository, verify each actual path separately with `git check-ignore -- <path>` for the destination and any source inside the repository. A match for one file says nothing about the other. If either is tracked or not ignored, stop and explain how to protect it before proceeding.
 
 ## Step 1: Inspect the current setup state
 
@@ -66,7 +66,7 @@ By default, different credentials are projected as an additional stored connecti
 
 ### Review and execute
 
-Show the user the previewed `action` (`created`, `appended`, `replaced`, or `profile_updated`), `company_name`, `masked_api_key_id`, `env_file`, `storage_scope`, `target`, any `profile`, and any `legacy_exposure_keys_removed`. Include `profile` in the preview only when the user explicitly asks to store a tool profile. This selection also removes legacy exposure flags (such as `EARVELDAJA_DISABLE_*`) from that `.env`. After explicit approval, call `import_apikey_credentials` with the complete `suggested_execute_args` from that preview, unchanged. They include `execute: true`, the `plan_handle`, the reviewed `storage_scope` and `overwrite`, and any supplied `file_path` and `profile`.
+Show the user the previewed `action` (`created`, `appended`, `replaced`, or `profile_updated`), `company_name`, `masked_api_key_id`, `env_file`, `storage_scope`, `target`, any `profile`, and any `legacy_exposure_keys_removed`. Include `profile` in the preview only when the user explicitly asks to store a tool profile. Explain any `profile_warning` before approval. Only the listed legacy tool exposure keys are removed from that `.env`. After explicit approval, call `import_apikey_credentials` with the complete `suggested_execute_args` from that preview, unchanged. They include `execute: true`, the `plan_handle`, the reviewed `storage_scope` and `overwrite`, and any supplied `file_path` and `profile`.
 
 If execute returns `plan_drift`, `plan_handle_consumed`, or `plan_handle_expired`, obtain a fresh preview and compare its effects with the reviewed ones. Obtain approval again if any effect changed and use only the fresh preview's `suggested_execute_args`.
 

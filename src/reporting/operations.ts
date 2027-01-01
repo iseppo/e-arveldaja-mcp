@@ -11,7 +11,7 @@ import {
   monthEndSummary,
 } from "../tools/financial-statements.js";
 import { agingComputationWarnings, historicalAgingWarnings, agingWithCutoff, type AgingInvoiceInput } from "../tools/aging-analysis.js";
-import { loadCutoffBooks, reconstructInvoices, type Cutoff } from "./invoice-cutoff.js";
+import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type Cutoff } from "./invoice-cutoff.js";
 import { computeMissingDocuments } from "../tools/document-audit.js";
 import { computeReceiptClientAlignment } from "./receipt-client-alignment.js";
 import { todayInTallinn } from "../local-date.js";
@@ -113,14 +113,16 @@ class ReportingOperationsImpl implements ReportingOperations {
       this.api.purchaseInvoices.listAll(),
     ]);
     const dateWarnings: string[] = [];
-    const books = await loadCutoffBooks(this.api, this.enableSales ? allSales : null, allPurchases, undefined, dateWarnings);
-    if (!books || today > actualToday) dateWarnings.push(...historicalAgingWarnings(input.asOfDate, actualToday));
+    const read: BalanceRead = { scope: `aging|${today}|${this.enableSales}`, handle: input.balanceHandle };
+    const books = await loadCutoffBooks(this.api, this.enableSales ? allSales : null, allPurchases, undefined, dateWarnings, read);
+    if (!read.progress && (!books || today > actualToday)) dateWarnings.push(...historicalAgingWarnings(input.asOfDate, actualToday));
     const payables = computeAgingSide(allPurchases, today, "supplier", dateWarnings, reconstructInvoices(books, allPurchases, false, today));
     const receivables = this.enableSales ? computeAgingSide(allSales, today, "client", dateWarnings,
       reconstructInvoices(books, allSales, true, today)) : undefined;
     return ok({
       report: "aging",
       as_of_date: today,
+      ...(read.progress && { balance_progress: read.progress, balance_warnings: dateWarnings }),
       ...(receivables ? { receivables } : {}),
       payables,
     });
@@ -131,7 +133,8 @@ class ReportingOperationsImpl implements ReportingOperations {
     if (!month || !parseStrictMonth(month)) {
       return fail("month_required", "month_end requires month in YYYY-MM format.");
     }
-    const { scan, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes } = await loadMonthEndScan(this.api, month, this.enableSales, "guided");
+    const { scan, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes } = await loadMonthEndScan(
+      this.api, month, this.enableSales, "guided", input.balanceHandle);
     const {
       unconfirmedJournals,
       unconfirmedTransactions: unconfirmedTx,

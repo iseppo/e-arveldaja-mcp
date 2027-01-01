@@ -2,11 +2,30 @@ import { describe, expect, it } from "vitest";
 import { buildWorkflowPromptSourceText } from "./workflow-prompt-source.js";
 import type { ToolProfile } from "./tool-profile.js";
 
-function render(slug: "import-wise" | "reconcile-bank" | "lightyear-booking", toolProfile: ToolProfile) {
+function render(slug: "import-camt" | "import-wise" | "reconcile-bank" | "lightyear-booking", toolProfile: ToolProfile) {
   return buildWorkflowPromptSourceText(slug, {}, undefined, { toolProfile });
 }
 
 describe("bank workflow approval and execution checks", () => {
+  it.each(["standard", "full", "guided", "guided-sales"] as const)("checks statement coverage and the scope of mirror approval on %s", profile => {
+    const bank = render("reconcile-bank", profile);
+    const camt = render("import-camt", profile);
+    expect(camt).toMatch(/metadata_not_kept.*partial=true or cleaned=false inspect both rows/);
+    const wise = buildWorkflowPromptSourceText("import-wise", { source: "csv_file" }, undefined, { toolProfile: profile });
+    for (const prompt of [bank, wise]) {
+      expect(prompt).toContain("Both inter-account modes reject `transaction_ids`");
+      expect(prompt).toMatch(/review every command on every page.*Approval for one mirror never authorises a wider plan/);
+    }
+    expect(bank).toMatch(/transfer_leg_outside_date_gap.*verified PROJECT rows/);
+    if (profile.startsWith("guided")) {
+      expect(bank).toMatch(/summary.next_action.args.mode.*inter_account_dry_run.*preview only.*keep_side/);
+      expect(bank).toContain("Hand off all inline confirmations and deletions to standard/full");
+      expect(camt).toMatch(/summary.warnings.*camt_incomplete_day/);
+    } else {
+      expect(camt).toMatch(/result.statement_metadata.incomplete_day.*incomplete_from/);
+    }
+  });
+
   it.each(["standard", "full", "guided", "guided-sales"] as const)("separates Wise MCP review from CSV import on %s", profile => {
     const review = buildWorkflowPromptSourceText("import-wise", { source: "wise_mcp" }, undefined, { toolProfile: profile });
     const csv = buildWorkflowPromptSourceText("import-wise", { source: "csv_file" }, undefined, { toolProfile: profile });

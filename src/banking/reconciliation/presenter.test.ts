@@ -880,6 +880,8 @@ describe("renderInterAccountCompact", () => {
     expect(summary.counts?.duplicates).toBe(2);
     expect(summary.warnings).toContainEqual({ item_id: "71", code: "mirror_proposal", message: "Likely mirror" });
     expect(summary.message).toContain("1 proposed mirror deletion(s)");
+    const incoming = renderInterAccountCompact({ mode: "DRY_RUN", match, planHandle: "P", keepSide: "incoming" });
+    expect(incoming.summary.next_action).toMatchObject({ args: { mode: "inter_account_dry_run", keep_side: "incoming" } });
     const clean = renderInterAccountCompact({ mode: "DRY_RUN", match: makeInterAccount(1), planHandle: "P" });
     expect(clean.summary.counts?.proposed_mirrors).toBe(0);
   });

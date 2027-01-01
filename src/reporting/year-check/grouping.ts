@@ -73,6 +73,12 @@ function order(findings: Finding[]) {
   return { errors, info, groups, ordered: [...errors, ...groups.flat(), ...info] };
 }
 
+// Snapshot positions must match the public finding IDs, including groups
+// deferred beyond the first page. Informational rows always come last.
+export function orderedIssues(findings: Finding[]) {
+  return order(findings).ordered.filter(f => f.level !== "info");
+}
+
 // Keep references typed: the same number can identify both a bill and a journal.
 export function yearEvidence(result: YearCheckResult, findingId: number, offset: number) {
   const finding = order(result.findings).ordered[findingId - 1];

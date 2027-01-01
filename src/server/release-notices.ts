@@ -5,6 +5,7 @@
 // external/OCR content, so callers emit them UNWRAPPED (no wrapUntrustedOcr).
 
 import { getAuthBrakeStates, type AuthBrakeState } from "../api-health.js";
+import { whatsNew } from "./whats-new.js";
 
 export type ReleaseFlow = "camt" | "wise" | "bank";
 export type ReleaseSeverity = "info" | "warning";
@@ -29,6 +30,7 @@ export interface ActiveNotice {
 }
 
 export interface ServerStatus {
+  readonly whats_new: ReturnType<typeof whatsNew>;
   readonly version: string;
   readonly profile: string;
   readonly active_notices: readonly ActiveNotice[];
@@ -83,6 +85,7 @@ export function getServerStatus(input: { version: string; profile: string; now?:
   const brakes = getAuthBrakeStates(now.getTime());
   return {
     version: input.version,
+    whats_new: whatsNew(input.version),
     profile: input.profile,
     active_notices: getActiveNotices(now),
     ...(brakes.length > 0 ? { auth_brakes: brakes } : {}),

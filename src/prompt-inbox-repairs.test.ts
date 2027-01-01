@@ -32,6 +32,23 @@ describe.each(["standard", "guided", "guided-sales", "full"] as const)("inbox an
     expect(prepare).toMatch(/ready_for_approval.*low_field_ocr_confidence_warning.*original receipt image.*discard the plan.*prepare_action.*booking_preview/);
   });
 
+  it("discloses destructive review effects and uses the standalone tools", () => {
+    const body = render("prepare-accounting-review-action");
+    expect(body).toMatch(/keep_transaction_id.*delete_transaction_id.*metadata_not_kept.*before approval/);
+    expect(body).toMatch(/partial: true.*applied_patch.*inspect both IDs/);
+    expect(body).toMatch(/whole rule.*explicitly approves losing.*replace_existing/);
+    expect(body).toMatch(/proposed_action.tool.*directly.*Do not use .execute_review_action/);
+  });
+
+  it("reopens invoice approval for a newly computed booking and checks e-invoices", () => {
+    const body = render("book-invoice");
+    expect(body).toMatch(/einvoice_supplier.owner_sentence_et.*before booking or confirming/);
+    if (toolProfile.startsWith("guided")) {
+      expect(body).toMatch(/booking_computed_at_create.*fresh explicit approval before confirmation/);
+      expect(body).toMatch(/reading_create_indeterminate.*Never switch to prepare/);
+    }
+  });
+
   it("blocks earlier drafts even if the single month passed and uses the fiscal start", () => {
     const body = render("month-end", "2026-01");
     const checklist = body.split("## Step 1:")[1]!.split("## Step 2:")[0]!;

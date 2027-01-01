@@ -63,8 +63,9 @@ export function compareMonth(group: BookedGroup, activity: LightyearActivity, ex
 }
 
 /** Bank transactions never establish coverage or authorise a booking. Require a one-to-one match in both directions. */
-export function transferChecks(movements: readonly Movement[], journals: Iterable<Journal>, accounts: RebuildAccounts,
-  banks: ReadonlySet<string>, coverage: Coverage, corrected: ReadonlySet<number>) {
+export function transferChecks(movements: readonly Movement[], journals: Iterable<Journal>,
+  accounts: Pick<RebuildAccounts, "broker_account" | "broker_dimension_id" | "investment_account">,
+  banks: ReadonlySet<string>, coverage: Coverage, corrected: ReadonlySet<number>, mode: "individual" | "multiset" = "individual") {
   const byDay = new Map<string, Journal[]>(), occurrences = new Map<string, number>();
   const key = (day: string, signed: number) => day + "/" + signed;
   for (const m of movements) if (m.transfer && m.eur !== undefined) {
@@ -85,13 +86,18 @@ export function transferChecks(movements: readonly Movement[], journals: Iterabl
     }
   }
   const assigned = new Set(coverage.groups.flatMap(group => group.ids));
+  // A reconciliation may need only a proof that every row has a distinct
+  // counterpart. Never use that pairing for the individual entry report.
+  const consumed = new Map<string, number>();
   return (m: Movement) => {
-    const k = m.eur === undefined ? "" : key(m.date, m.eur), candidates = byDay.get(k) ?? [], [j] = candidates;
+    const k = m.eur === undefined ? "" : key(m.date, m.eur), candidates = byDay.get(k) ?? [];
+    const index = consumed.get(k) ?? 0, j = candidates[index];
     const details = { signed_eur_cents: m.eur, candidate_count: candidates.length, candidate_journal_ids: candidates.slice(0, 5).map(c => c.id!) };
     const unknown = (reason: string) => ({ ...details, status: "unverified" as const, reason });
     if (!k || !m.eur) return unknown("Check the original currency and EUR carrying amount separately.");
     if (!j) return unknown("No bank transaction on this day has the same signed EUR amount.");
-    if (occurrences.get(k) !== 1 || candidates.length !== 1) return unknown("Multiple transfers or bank journals have the same date and amount.");
+    if (occurrences.get(k) !== candidates.length || (mode === "individual" && candidates.length !== 1))
+      return unknown("Multiple transfers or bank journals have the same date and amount.");
     if (j.registered !== true || hasCorrectionMarker(j) || corrected.has(j.id!) ||
         !isEurJournal(j) || !balancedEuroPostings(j.postings))
       return unknown("Check registration, currency, exact amounts and corrections.");
@@ -104,6 +110,7 @@ export function transferChecks(movements: readonly Movement[], journals: Iterabl
       return unknown("The broker document number conflicts with the transfer direction.");
     if (coverage.of(m.reference).state !== "none" || assigned.has(j.id!) || coverage.journalStates.get(j.id!) !== "assigned" ||
         claimOf(number) || legacyNumber(number)) return unknown("Check competing claims on this bank transaction.");
+    if (mode === "multiset") consumed.set(k, index + 1);
     return { ...details, status: "matches" as const, journal_id: j.id! };
   };
 }

@@ -14,6 +14,8 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 | [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) | Current balances and up to 90 days of activity. A full import requires the Wise **Transactions** CSV. |
 | [Lightyear](https://lightyear.com/docs/mcp/connect) | Account activity for trades, income and USD holdings. If you use Lightyear’s cost figures for sales, you also need its **Capital Gains** CSV. |
 
+> **What's new? / Mis on uut? (0.78.0)** Ask the assistant about the installed version. Every profile supports `get_setup_instructions` with `{"whats_new":true}`. Where available, `get_server_status` includes the same Estonian and English highlights. No credentials or network needed. During January 2027 the server can append one short hint to the first relevant report in a server session. Clients decide whether to display it. Restarting clears the in-memory flag. Set `EARVELDAJA_DISABLE_RELEASE_HINTS=1` for quiet operation. This leaves operational warnings and on-demand news available.
+
 > **Annual report review (0.77.0).** Compare a preview, transferred figures or filed rows, follow one difference through subtotals and check closing balances against documents. [Annual checklist](#annual-checklist) · [Lightyear annual review](#lightyear-annual-review).
 
 > **Continue FIFO after a period already booked (0.76.0).** Match the original Account Statement to fresh Lightyear activity and registered purchases. Review old differences and other holdings on a shared account before saving a starting point. [How to check the opening](#review-a-period-already-in-the-books).
@@ -57,7 +59,7 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 ### Annual checklist
 
 1. Use `year-end-check` with the actual financial period. For `run_accounting_report` use `report: "year_check"`, `coverage: "complete"`, `annual_review: {}` and follow the handle. Optional `coverage_batch_size` (100–200 per source, 100 by default, 400 total per call) trades longer calls for fewer list reloads. Restart after edits. Read `coverage_summary`, each check's gaps and `next_evidence` even when all data was read.
-2. Request `generate_annual_report_data` with `fresh: true` and `worksheet: {}`. Review `worksheet.preparation`. Inventory includes accounts with a nonzero opening or closing position in the listed balance sections. Check the year's result and omitted accounts separately. For evidence use the example below, replacing all values with owner-confirmed data. Signed amounts use worksheet signs. The difference is supplied minus ledger. A mismatch suppresses the distribution wording. Equal amounts cannot authenticate documents.
+2. Request `generate_annual_report_data` with `fresh: true` and `worksheet: {}`. Review `worksheet.preparation`. Inventory includes accounts with period activity or a nonzero opening or closing position in the listed balance sections. Check the year's result and omitted accounts separately. For evidence use the example below, replacing all values with owner-confirmed data. Signed amounts use worksheet signs. The difference is supplied minus ledger. A mismatch suppresses the distribution wording. Equal amounts cannot authenticate documents.
 
 ```json
 {
@@ -76,6 +78,12 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 
 3. Check `followup` against the bank and both subledgers. The 45-day review lists invoices currently unpaid or of unknown status and visible later links, up to five per invoice. Paid invoices without visible later links are omitted. Use `preparation.followup_offset` with `next_offset` for more. Restart after any change. Review missing transaction details in the complete year check. Today's status alone cannot establish the balance at year end.
 4. Review the financial summary, management facts, unanswered notes and the proposed allocation. Supply the actual document as normalized rows in `worksheet.rik`, including `stage` (draft, transferred or filed) and optional `emtak` entries with code and whole EUR amount. Review raw differences alongside `comparison.explanation`. A shared amount suggests a possible reclassification. Verify transactions and rounding before accepting it. Verify the filed document separately after transfer. This workflow never closes, signs or submits.
+
+### Repeat a review
+
+Copy the entire `annual_review.checkpoint` to `annual_review.previous` on a new complete year check. Read `finding_changes` and `unresolved_checks`. A missing finding is not proof of correction. The individual comparison supports up to 64 non-informational findings. If the compact view says `finding_checkpoint_omitted: "retry_full"`, request full detail before keeping the checkpoint. Older checkpoints still compare checks.
+
+For `generate_annual_report_data`, paste tab-separated rows or supply arrays. See [the table headers and examples](docs/aastaaruanne.md). Use `worksheet.differences_only: true` with `worksheet.rik` for the focused view. Check `review_queue` for unverified figures and stale explanations. Send owner explanations in `worksheet.rik.reviews` each time. The server does not persist them. Use `worksheet.postings: {"row":"revenue"}` separately to page through current-period postings of a source row. Copy the fingerprint and next offset from the matching row's `movements.page`. Recheck subtotals through `sum_of`.
 
 ### Lightyear annual review
 

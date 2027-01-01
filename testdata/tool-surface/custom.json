@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 87,
-    "toolsListBytes": 120064,
-    "descriptionsBytes": 17567,
-    "inputSchemasBytes": 81606,
+    "toolsListBytes": 120205,
+    "descriptionsBytes": 17678,
+    "inputSchemasBytes": 81636,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9675
@@ -22,14 +22,18 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Show how to configure e-arveldaja API credentials when the server is running without connections.",
+      "description": "Show how to configure e-arveldaja API credentials when the server is running without connections. For Mis on uut? / What's new? pass whats_new=true for local release highlights only.",
       "execution": {
         "taskSupport": "forbidden"
       },
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "whats_new": {
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "name": "get_setup_instructions",
@@ -42,7 +46,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Report the running e-arveldaja MCP server version, the active tool profile, any active point-of-use release notices, and any active per-server 401 cooldown (in-memory; no API call). Read-only; needs no credentials.",
+      "description": "Report the running e-arveldaja MCP server version, what's new (Mis on uut?), the active tool profile, any active point-of-use release notices, and any active per-server 401 cooldown (in-memory; no API call). Read-only; needs no credentials.",
       "execution": {
         "taskSupport": "forbidden"
       },

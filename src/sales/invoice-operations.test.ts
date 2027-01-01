@@ -1114,6 +1114,23 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
   }
   const newClientPayload = { ...DATES, client: { name: "New Buyer OÜ", reg_code: "17133416", country: "EST" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] };
 
+  it("reports an unverified new buyer as a partial write and stops before the sale", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+    try {
+      const saleCreate = vi.fn();
+      const api = newClientCreateApi({ saleCreate });
+      vi.mocked(api.clients.get).mockRejectedValue(new Error("readback unavailable"));
+      const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+      const prepared = await ops.run({ mode: "prepare", action: "create", payload: newClientPayload });
+      if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
+      const result = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: newClientPayload });
+      expect(result).toMatchObject({ ok: false, error: {
+        code: "client_readback_failed", mutationOccurred: true, mutatedObjects: [{ type: "client", id: 77 }],
+      } });
+      expect(saleCreate).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it("P2 §9: created client + invoice create fails + cleanup succeeds → deactivate called, structured rollback failure, no active orphan", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false, headers: { get: () => "0" }, text: () => Promise.resolve("") });
     vi.stubGlobal("fetch", fetchMock);

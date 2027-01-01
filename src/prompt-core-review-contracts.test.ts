@@ -158,6 +158,9 @@ describe("setup prompts handle secrets (core prompt review 2026-10-30)", () => {
     const body = render("setup-credentials", "standard", NORMAL_EXPOSURE, true);
     expect(body).toContain("`masked_api_key_id`, `env_file`, `storage_scope`, `target`, any `profile`, and any `legacy_exposure_keys_removed`");
     expect(body).toContain("Include `profile` in the preview only when the user explicitly asks");
+    expect(body).toContain("verify each actual path separately");
+    expect(body).toContain("Explain any `profile_warning` before approval");
+    expect(body).not.toContain("EARVELDAJA_DISABLE_*");
     expect(body).toContain("the complete `suggested_execute_args` from that preview, unchanged");
     expect(body).toContain("This workflow can inspect, append, replace, or remove stored `.env` credentials.");
     // An explicit key file wins over the stored .env and fails startup once it is gone,

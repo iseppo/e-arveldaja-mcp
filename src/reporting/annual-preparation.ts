@@ -3,7 +3,9 @@ import { addUtcDays } from "../date-utils.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { toCents } from "../money-cents.js";
 import { isStrictDate } from "../strict-date.js";
-import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
+import type { Account, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
+import { loanRole } from "./year-check/loans.js";
+import { isStockAccount } from "./year-check/stock.js";
 import type { AnnualWorksheet } from "./annual-worksheet.js";
 import { uniqueRows, WorksheetError, type WorksheetInput } from "./annual-worksheet-input.js";
 
@@ -59,8 +61,30 @@ export function invoiceFollowup(to: string, asOf: string, sales: SaleInvoice[], 
   };
 }
 
+// Prioritise questions, never infer a disclosure exemption from missing activity.
+function noteEvidence(sheet: AnnualWorksheet, chart: Account[], relatedActivity: boolean) {
+  const active = new Set(sheet.rows.flatMap(row => [
+    ...(row.movements?.active_accounts ?? []),
+    ...(row.sources ?? []).filter(a => a.amount !== 0).map(a => a.account_id),
+    ...(row.opening_sources ?? []).filter(a => a.amount !== 0).map(a => a.account_id),
+  ]));
+  const accounts = chart.filter(a => active.has(a.id));
+  const ids = (row: string) => sheet.rows.find(r => r.id === row)?.movements?.active_accounts ?? [];
+  const topics = [
+    { topic: "inventory", accounts: accounts.filter(isStockAccount).map(a => a.id), evidence_et: "Inventuurileht, kogused, omahind ja allahindlused" },
+    { topic: "fixed_assets", accounts: [...new Set([...accounts.filter(a => a.is_fixed_asset).map(a => a.id), ...ids("depreciation")])],
+      evidence_et: "Põhivarakaardid ja kasutuselevõtu kuupäevad" },
+    { topic: "employees", accounts: ids("staff"), evidence_et: "Palgaarvestus ja aasta keskmine töötajate arv" },
+    { topic: "loans", accounts: accounts.filter(a => loanRole(a)).map(a => a.id), evidence_et: "Lepingud, intressiarvestus ja tagasimaksegraafikud" },
+    { topic: "related_parties", accounts: [], evidence_et: "Seose kehtivus tehingu päeval, kokkulepped ja saldokinnitused" },
+  ];
+  return topics.filter(t => t.accounts.length || (t.topic === "related_parties" && relatedActivity))
+    .map(t => ({ ...t, status: sheet.questions.find(q => q.topic === t.topic)?.status }));
+}
+
 export function annualPreparation(sheet: AnnualWorksheet, input: WorksheetInput["preparation"],
-  name: string | null | undefined, asOf: string, sales: SaleInvoice[], purchases: PurchaseInvoice[], transactions: Transaction[]) {
+  name: string | null | undefined, asOf: string, sales: SaleInvoice[], purchases: PurchaseInvoice[], transactions: Transaction[],
+  chart: Account[], relatedActivity: boolean) {
   const { from, to } = sheet.period;
   if (input && (input.company !== name?.trim() || input.from !== from || input.to !== to)) {
     throw new WorksheetError("Confirm the active company and exact reporting period for preparation.");
@@ -71,7 +95,7 @@ export function annualPreparation(sheet: AnnualWorksheet, input: WorksheetInput[
     const row = sheet.rows.find(r => r.id === id)!;
     const start = new Map(row.opening_sources?.map(a => [a.account_id, a.amount]));
     const end = new Map(row.sources?.map(a => [a.account_id, a.amount]));
-    const accounts = Array.from(new Set([...start.keys(), ...end.keys()]), account_id => {
+    const accounts = Array.from(new Set([...start.keys(), ...end.keys(), ...(row.movements?.active_accounts ?? [])]), account_id => {
       const supplied = evidence.get(account_id);
       evidence.delete(account_id);
       const closing = end.get(account_id) ?? 0;
@@ -89,7 +113,7 @@ export function annualPreparation(sheet: AnnualWorksheet, input: WorksheetInput[
     .map(topic => ({ topic, owner_text: wrapUntrustedOcr(input?.management?.[topic]) }));
   const stage = sheet.comparison?.stage;
   return {
-    inventory, balance_differences: differences,
+    inventory, balance_differences: differences, priority_notes: noteEvidence(sheet, chart, relatedActivity),
     missing: {
       account_evidence: accounts.filter(a => a.status === "missing").map(a => a.account_id),
       notes: sheet.questions.filter(q => q.status === "open").map(q => q.topic),

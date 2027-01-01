@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.78.0] - 2027-01-01
+
+- **Review the full effect before approving.** Workflow prompts explain when a bank cleanup can lose information, when confirming a draft needs a new decision and when to leave an account open for review.
+- **Keep the reviewed Lightyear opening usable.** Resolve drafts, income and transfers before advancing lots. The annual comparison supports a long first financial year and identifies settlements from the preceding period.
+- **Recover after partial changes.** A failed customer check after creation reports the new customer. The session log points to separate entries retained while company labels were unreadable.
+- **Compare repeat annual checks.** See new, changed, resolved, unchanged and uncertain findings. Missing evidence stays visible. Older checkpoints and reviews above 64 findings retain check-level comparison.
+- **Trace report figures to postings.** Paste spreadsheet rows, compare revenue by activity and review differences separately. Attach an explanation and evidence reference to an exact comparison. Changed inputs invalidate earlier explanations.
+- **Check accounts even at zero closing balance.** Period activity can prompt questions about loans, stock and other notes. Past month-end reviews now catch manual balances without invoices and flag advances with missing partner evidence. For longer histories, resume `run_accounting_report` in batches of 100 additional payment and settlement reads.
+- **Ask “Mis on uut?”** Read the installed version’s highlights in Estonian and English without connecting to an accounting service. A short optional notice accompanies the first relevant report in a session during January.
+
 ## [0.77.0] - 2027-01-01
 
 - **Trace annual report differences.** Compare a draft, transferred figures or a filed report. See source accounts, possible shifts between revenue and other income, EMTAK amounts, offsetting differences and linked subtotals. Keep raw differences visible.

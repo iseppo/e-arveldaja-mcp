@@ -847,6 +847,12 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         const { before, eur: fx } = valued;
         if (before.usd_cents !== expected) return stop("usd_pool_quantity_mismatch", `replayed ${usd(before.usd_cents)} USD`);
         if (!outcome.ok && before.usd_cents !== 0) return stop(outcome.code);
+        if (fx !== 0 && run.start.historical_review?.closed_period) {
+          const cutoff = factsOf("lots", scope)[0]?.as_of;
+          if (!cutoff || as_of <= cutoff)
+            return stop({ code: "usd_pool_checkpoint_after_date",
+              message: `A new valuation journal would change the reconciled lots through ${cutoff ?? as_of}. Repeat the historical review at the original opening before correcting that period.` });
+        }
         const shown: Shown = { ...more, status: fx === 0 ? "would_record_checkpoint" : "would_create", usd_amount: before.usd_cents / 100, carrying_eur: before.eur_cents / 100, target_eur: (before.eur_cents + fx) / 100, fx_amount: fx / 100,
           note: "Set dry_run=false and pass the plan_handle from this reviewed dry run. The plan handle is not approval — review the plan first." };
         const bound = { ...approvedEvidence(run), before, fx }, fact = (has_journal: boolean) => ({ ...scope, kind: "valuation" as const, day: as_of, has_journal, ...(!has_journal ? { usd_cents: before.usd_cents, eur_cents: before.eur_cents, ledger_sha256: balanceDigest(before) } : {}) });

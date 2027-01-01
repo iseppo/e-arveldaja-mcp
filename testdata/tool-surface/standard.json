@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 262714,
-    "descriptionsBytes": 32190,
-    "inputSchemasBytes": 198215,
+    "toolsListBytes": 266330,
+    "descriptionsBytes": 32301,
+    "inputSchemasBytes": 201720,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21312
@@ -22,14 +22,18 @@
         "openWorldHint": true,
         "readOnlyHint": true
       },
-      "description": "Show how to configure e-arveldaja API credentials when the server is running without connections.",
+      "description": "Show how to configure e-arveldaja API credentials when the server is running without connections. For Mis on uut? / What's new? pass whats_new=true for local release highlights only.",
       "execution": {
         "taskSupport": "forbidden"
       },
       "inputSchema": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "whats_new": {
+            "type": "boolean"
+          }
+        },
         "type": "object"
       },
       "name": "get_setup_instructions",
@@ -42,7 +46,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Report the running e-arveldaja MCP server version, the active tool profile, any active point-of-use release notices, and any active per-server 401 cooldown (in-memory; no API call). Read-only; needs no credentials.",
+      "description": "Report the running e-arveldaja MCP server version, what's new (Mis on uut?), the active tool profile, any active point-of-use release notices, and any active per-server 401 cooldown (in-memory; no API call). Read-only; needs no credentials.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -5322,6 +5326,10 @@
                 ],
                 "type": "object"
               },
+              "differences_only": {
+                "description": "With rik, return comparison and outstanding review items without full statements. Does not verify submission.",
+                "type": "boolean"
+              },
               "emtak": {
                 "additionalProperties": false,
                 "properties": {
@@ -5406,39 +5414,71 @@
                 "maxItems": 12,
                 "type": "array"
               },
+              "postings": {
+                "additionalProperties": false,
+                "description": "Fresh postings for a source row. Copy next_offset and fingerprint for later pages. Opening and current result close excluded. Prior profit transfers can remain.",
+                "properties": {
+                  "fingerprint": {
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "offset": {
+                    "maximum": 9007199254740991,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "row": {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "row"
+                ],
+                "type": "object"
+              },
               "preparation": {
                 "additionalProperties": false,
                 "description": "Owner-confirmed company and period. Compare signed closing balances (worksheet signs) with separate evidence. Supply only verified management facts.",
                 "properties": {
                   "balances": {
-                    "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "account_id": {
-                          "exclusiveMinimum": 0,
-                          "maximum": 9007199254740991,
-                          "type": "integer"
+                    "anyOf": [
+                      {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "account_id": {
+                              "exclusiveMinimum": 0,
+                              "maximum": 9007199254740991,
+                              "type": "integer"
+                            },
+                            "closing_eur": {
+                              "maximum": 1000000000000,
+                              "minimum": -1000000000000,
+                              "type": "number"
+                            },
+                            "evidence": {
+                              "maxLength": 240,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "account_id",
+                            "closing_eur",
+                            "evidence"
+                          ],
+                          "type": "object"
                         },
-                        "closing_eur": {
-                          "maximum": 1000000000000,
-                          "minimum": -1000000000000,
-                          "type": "number"
-                        },
-                        "evidence": {
-                          "maxLength": 240,
-                          "minLength": 1,
-                          "type": "string"
-                        }
+                        "maxItems": 400,
+                        "type": "array"
                       },
-                      "required": [
-                        "account_id",
-                        "closing_eur",
-                        "evidence"
-                      ],
-                      "type": "object"
-                    },
-                    "maxItems": 400,
-                    "type": "array"
+                      {
+                        "description": "Paste TSV with header account_id\tclosing_eur\tevidence. Signed EUR, no grouping, decimal point or comma. Blank comparative means unknown.",
+                        "maxLength": 160000,
+                        "type": "string"
+                      }
+                    ]
                   },
                   "company": {
                     "maxLength": 240,
@@ -5521,54 +5561,63 @@
                     "type": "string"
                   },
                   "rows": {
-                    "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "amount": {
-                          "maximum": 1000000000000,
-                          "minimum": -1000000000000,
-                          "type": "number"
-                        },
-                        "correction": {
+                    "anyOf": [
+                      {
+                        "items": {
                           "additionalProperties": false,
                           "properties": {
-                            "delta": {
+                            "amount": {
                               "maximum": 1000000000000,
                               "minimum": -1000000000000,
                               "type": "number"
                             },
-                            "evidence": {
-                              "maxLength": 240,
-                              "minLength": 1,
-                              "type": "string"
+                            "correction": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "delta": {
+                                  "maximum": 1000000000000,
+                                  "minimum": -1000000000000,
+                                  "type": "number"
+                                },
+                                "evidence": {
+                                  "maxLength": 240,
+                                  "minLength": 1,
+                                  "type": "string"
+                                },
+                                "reason": {
+                                  "maxLength": 240,
+                                  "minLength": 1,
+                                  "type": "string"
+                                }
+                              },
+                              "required": [
+                                "delta",
+                                "reason",
+                                "evidence"
+                              ],
+                              "type": "object"
                             },
-                            "reason": {
-                              "maxLength": 240,
-                              "minLength": 1,
+                            "id": {
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$",
                               "type": "string"
                             }
                           },
                           "required": [
-                            "delta",
-                            "reason",
-                            "evidence"
+                            "id",
+                            "amount"
                           ],
                           "type": "object"
                         },
-                        "id": {
-                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$",
-                          "type": "string"
-                        }
+                        "maxItems": 400,
+                        "minItems": 1,
+                        "type": "array"
                       },
-                      "required": [
-                        "id",
-                        "amount"
-                      ],
-                      "type": "object"
-                    },
-                    "maxItems": 400,
-                    "minItems": 1,
-                    "type": "array"
+                      {
+                        "description": "Paste TSV with header id\tamount. Signed EUR, no grouping, decimal point or comma. Blank comparative means unknown.",
+                        "maxLength": 160000,
+                        "type": "string"
+                      }
+                    ]
                   },
                   "source": {
                     "maxLength": 240,
@@ -5691,61 +5740,120 @@
                     "type": "boolean"
                   },
                   "emtak": {
-                    "description": "Sales by EMTAK from this same document, one signed whole EUR amount per code.",
-                    "items": {
-                      "additionalProperties": false,
-                      "properties": {
-                        "amount": {
-                          "maximum": 1000000000000,
-                          "minimum": -1000000000000,
-                          "type": "integer"
+                    "anyOf": [
+                      {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "amount": {
+                              "maximum": 1000000000000,
+                              "minimum": -1000000000000,
+                              "type": "integer"
+                            },
+                            "code": {
+                              "pattern": "^\\d{4,5}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "code",
+                            "amount"
+                          ],
+                          "type": "object"
                         },
-                        "code": {
-                          "pattern": "^\\d{4,5}$",
-                          "type": "string"
-                        }
+                        "maxItems": 400,
+                        "minItems": 1,
+                        "type": "array"
                       },
-                      "required": [
-                        "code",
-                        "amount"
-                      ],
-                      "type": "object"
-                    },
-                    "maxItems": 400,
-                    "minItems": 1,
-                    "type": "array"
+                      {
+                        "description": "Paste TSV with header code\tamount. Signed EUR, no grouping, decimal point or comma. Blank comparative means unknown.",
+                        "maxLength": 160000,
+                        "type": "string"
+                      }
+                    ],
+                    "description": "Sales by EMTAK from this same document, one signed whole EUR amount per code."
                   },
                   "from": {
                     "type": "string"
                   },
-                  "rows": {
+                  "reviews": {
+                    "description": "Owner explanations only. Copy review_id from comparison.review_queue.items for the exact comparison. Changed figures or source require fresh review. No approval or filing.",
                     "items": {
                       "additionalProperties": false,
                       "properties": {
-                        "amount": {
-                          "maximum": 1000000000000,
-                          "minimum": -1000000000000,
-                          "type": "integer"
+                        "category": {
+                          "enum": [
+                            "rounding",
+                            "reclassification",
+                            "correction",
+                            "missing_data",
+                            "other"
+                          ],
+                          "type": "string"
                         },
-                        "comparative": {
-                          "maximum": 1000000000000,
-                          "minimum": -1000000000000,
-                          "type": "integer"
+                        "evidence": {
+                          "maxLength": 240,
+                          "minLength": 1,
+                          "type": "string"
                         },
-                        "id": {
-                          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$",
+                        "reason": {
+                          "maxLength": 240,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        "review_id": {
+                          "pattern": "^[0-9a-f]{64}$",
                           "type": "string"
                         }
                       },
                       "required": [
-                        "id",
-                        "amount"
+                        "review_id",
+                        "category",
+                        "reason",
+                        "evidence"
                       ],
                       "type": "object"
                     },
-                    "maxItems": 400,
-                    "minItems": 1,
+                    "maxItems": 1600,
                     "type": "array"
+                  },
+                  "rows": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "amount": {
+                              "maximum": 1000000000000,
+                              "minimum": -1000000000000,
+                              "type": "integer"
+                            },
+                            "comparative": {
+                              "maximum": 1000000000000,
+                              "minimum": -1000000000000,
+                              "type": "integer"
+                            },
+                            "id": {
+                              "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "id",
+                            "amount"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 400,
+                        "minItems": 1,
+                        "type": "array"
+                      },
+                      {
+                        "description": "Paste TSV with header id\tamount\tcomparative. Signed EUR, no grouping, decimal point or comma. Blank comparative means unknown.",
+                        "maxLength": 160000,
+                        "type": "string"
+                      }
+                    ]
                   },
                   "source": {
                     "maxLength": 240,
@@ -8957,6 +9065,10 @@
                 "maximum": 9007199254740991,
                 "type": "integer"
               },
+              "period_start": {
+                "description": "Owner-confirmed financial year start (YYYY-MM-DD) for a long first year. Must agree with native closing entries.",
+                "type": "string"
+              },
               "reporting_method": {
                 "enum": [
                   "efs_micro_abridged_cost",
@@ -8971,7 +9083,7 @@
                   "maximum": 9007199254740991,
                   "type": "integer"
                 },
-                "maxItems": 50,
+                "maxItems": 500,
                 "type": "array"
               },
               "usd_carrying_eur_cents": {
@@ -10020,6 +10132,12 @@
                 "maxItems": 200,
                 "type": "array"
               },
+              "finding_offset": {
+                "description": "With previous, page finding_changes independently of schedule and report pages.",
+                "maximum": 9007199254740991,
+                "minimum": 0,
+                "type": "integer"
+              },
               "offset": {
                 "maximum": 9007199254740991,
                 "minimum": 0,
@@ -10027,6 +10145,7 @@
               },
               "previous": {
                 "additionalProperties": false,
+                "description": "Copy the whole checkpoint from the earlier complete review. Legacy checkpoints compare checks only.",
                 "properties": {
                   "checks": {
                     "items": {
@@ -10036,6 +10155,59 @@
                     "maxItems": 15,
                     "minItems": 15,
                     "type": "array"
+                  },
+                  "findings": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "as_of": {
+                        "type": "string"
+                      },
+                      "basis": {
+                        "pattern": "^[a-f0-9]{24}$",
+                        "type": "string"
+                      },
+                      "checksum": {
+                        "pattern": "^[a-f0-9]{24}$",
+                        "type": "string"
+                      },
+                      "rows": {
+                        "anyOf": [
+                          {
+                            "items": {
+                              "pattern": "^[1-9a-f][smu][A-Za-z0-9_-]{40}$",
+                              "type": "string"
+                            },
+                            "maxItems": 64,
+                            "type": "array"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "unresolved_checks": {
+                        "items": {
+                          "maximum": 15,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "maxItems": 15,
+                        "type": "array"
+                      },
+                      "version": {
+                        "const": 1,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "version",
+                      "as_of",
+                      "basis",
+                      "unresolved_checks",
+                      "rows",
+                      "checksum"
+                    ],
+                    "type": "object"
                   },
                   "scope": {
                     "pattern": "^[a-f0-9]{24}$",
@@ -10099,6 +10271,12 @@
             "description": "year_check only. Company capitalisation threshold in EUR confirmed by the owner.",
             "exclusiveMinimum": 0,
             "type": "number"
+          },
+          "balance_handle": {
+            "description": "aging or month_end only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required.",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
+            "type": "string"
           },
           "coverage": {
             "description": "year_check only. Default sample. Complete reads bounded batches. Reuse coverage_handle with unchanged inputs until no pending details remain.",

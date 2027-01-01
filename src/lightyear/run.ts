@@ -37,6 +37,9 @@ import { usdCentsToEurCents } from "./usd-pool.js";
  */
 export interface Run {
   scope: AccountScope;
+  /** Plain EUR transfers deliberately fall out of coverage.movements. Keep
+   * the full list, including repeats, to check a successor reconciliation. */
+  closedSettlement?: { banks: ReadonlySet<string>; rows: ReturnType<typeof movements> };
   chart: Account[];
   start: StartFact;
   startIssue?: string;
@@ -291,6 +294,10 @@ export async function openRun(input: {
   } });
   const digest = reading?.closedActivityDigest;
   return {
+    // Keep repeated transfers, but match the replay's owner-confirmed
+    // replacements. A linked conversion follows its superseded parent.
+    closedSettlement: review?.closed_period ? { banks: bank.banks, rows: knownRows.filter(m =>
+      !coverage.superseded.has(m.reference) && !(m.part_of && coverage.superseded.has(m.part_of))) } : undefined,
     ...parts, hints, evidence, scope, chart, start, startIssue, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, outdated, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
     bindLots: review?.closed_period && digest ? fact => bindClosedLots(start, fact, journals, digest(fact.as_of), accounts) : undefined,
     save: (facts = []) => {

@@ -1049,6 +1049,7 @@ const SkippedAlreadyHandledRowSchema = z.strictObject({
   mode: z.literal("inter_account_dry_run"),
   max_date_gap: z.number().optional(),
   target_accounts_dimensions_id: z.number().optional(),
+  keep_side: z.enum(["incoming", "outgoing"]).optional(),
   delete_proposed_mirrors: z.literal(true),
 }),
   approval_required: z.literal(false),

@@ -206,7 +206,13 @@ export function compareClosing({ activity, input, accounts, ledger, coverage, mo
   if (!Number.isSafeInteger(assets)) throw new CostBasisError("The Lightyear investment balance exceeds exact EUR cents.");
   const investment_balance = {
     accounts_id: accounts.investment_account, accounts_dimensions_id: accounts.investment_dimension_id ?? null,
-    ...(share && { ...share, raw_registered_cents: books.assets, adjustment_applied: adjusted }),
+    ...(share && { ...share, raw_registered_cents: books.assets, adjustment_applied: adjusted,
+      ...(annual && {
+        opening_unrelated_journal_count: share.opening_unrelated_journal_ids.length,
+        opening_unrelated_journal_ids: share.opening_unrelated_journal_ids.slice(0, SAMPLE),
+        later_unrelated_journal_count: share.later_unrelated_journal_ids.length,
+        later_unrelated_journal_ids: share.later_unrelated_journal_ids.slice(0, SAMPLE),
+      }) }),
     ...(allocation?.issue && !overdrawn ? unverified(allocation.issue)
       : compareBalance(assets, ready ? ready.holdings.reduce((total, h) => total + h.carrying_cents, 0) : undefined, books.invalid)),
     ...(overdrawn && { status: "needs_review" as const,

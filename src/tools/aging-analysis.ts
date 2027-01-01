@@ -248,6 +248,7 @@ export function agingComputationWarnings(c: AgingComputation, unmatchedAdvice: s
     if (cutoff.summary.unresolved_partners) warnings.push("Unresolved partners excluded from aging totals. Review cutoff.partners in the full aging report before confirming balances.");
     if (cutoff.unverified.count) warnings.push("cutoff.unverified lists face values for held invoices, including those now paid. These are not verified outstanding amounts.");
     if (cutoff.summary.subsequent_gap_partners) warnings.push("Later activity needs review. See cutoff.partners[].subsequent_gaps in the full report.");
+    if (cutoff.summary.prepayment_gap_partners) warnings.push("Prepayments need partner or journal evidence. Invoice balances are separate. See cutoff.partners[].prepayment_gaps in the full report.");
     if (cutoff.summary.status_conflicts) warnings.push("Fully settled invoices still marked NOT_PAID need review. The ledger balance is retained. Confirmation drafts are withheld for those partners.");
   } else if (c.partially_paid_count > 0) {
     warnings.push(`${c.partially_paid_count} partially paid invoice(s) shown at full face value — actual outstanding balance is lower. The API does not expose remaining balance.`);

@@ -33,7 +33,7 @@ Show matches first. Confirm, delete or journalize only when the user approves th
 - `review` — start with manual review. Any later confirmation needs separate approval and an available tool.
 - `transaction` with `transaction_id` — go directly to Single transaction mode. Use `target_accounts_dimensions_id` only for an explicitly selected target dimension.
 
-All steps use `reconcile_bank_transactions`; its `mode` selects the phase (`suggest`, `dry_run_auto_confirm` / `execute_auto_confirm`, `inter_account_dry_run` / `execute_inter_account`). Every execute mode REQUIRES the `plan_handle` from its reviewed dry run and consumes it once.
+Use `reconcile_bank_transactions`. Every execute mode requires the single-use `plan_handle` from its reviewed dry run.
 
 ## Step 1: Get matches
 
@@ -283,6 +283,8 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 ## Step 4: Inter-account transfers
 
+Both inter-account modes reject `transaction_ids`. Always review every command on every page. Approval for one mirror never authorises a wider plan.
+
 For transfers between your own bank accounts (counterparty matches company name or IBAN matches another own account), use the merged inter-account modes — never confirm both legs of a transfer by hand.
 
 Check both sides before approving a pair. The outgoing payment must be to the company and the incoming payment must be from it. Leave a supplier payment or customer receipt separate even when its date and amount match the transfer.
@@ -291,15 +293,7 @@ Call `reconcile_bank_transactions` with `mode: "inter_account_dry_run"` (add `ta
 
 For a foreign-currency pair, both legs need an explicit EUR `base_amount` agreeing with any supplied `currency_rate`. Missing or conflicting EUR evidence is a `conflicting_transfer_amounts` review; do not substitute nominal currency or calculate a replacement from the rate alone.
 
-The dry run returns a `plan_handle` (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
-Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
-
-`result.plan_handle`
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard --><!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:guided -->
-Capability condition for `guided`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `reconcile_bank_transactions`, and none of these is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
-
-`summary.plan_handle`
-<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->) bound to exactly the reviewed transfer pairs, one-sided confirms, mirror-row deletes, and any explicit company-client update commands. It is not approval — any drift is refused with `plan_drift` and zero mutations. Apply the complete-command review and profile-specific paging instructions from Auto mode above to this plan before approval or execution.
+The dry run returns a `plan_handle` (same field as in Auto mode) bound to exactly the reviewed transfer pairs, one-sided confirms, mirror-row deletes, and any explicit company-client update commands. It is not approval — any drift is refused with `plan_drift` and zero mutations. Apply the complete-command review and profile-specific paging instructions from Auto mode above to this plan before approval or execution.
 
 Review the results:
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
@@ -317,7 +311,7 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 
 - `summary.counts` gives the pairs, one-sided confirms, already-handled rows (`duplicates`), proposed mirror deletions (`proposed_mirrors`), and transfers needing review; `summary.samples`, `summary.warnings`, and `summary.blockers` carry the detail. Warnings show at most 3 rows per category; when a category has more, a `<category>_more` warning reports how many are not shown, and when the response size limit trims further a `warnings_truncated` warning counts the dropped rows per code: tell the owner those counts and never present the shown rows as the complete list.
 - Already-handled rows are only listed. A `mirror_proposal` warning names a row that is the sole proven mirror of a journal-booked transfer; to delete them, re-run the dry run with `delete_proposed_mirrors: true` (the summary's `next_action` says so when the plan is otherwise empty), review `proposed_mirror_deletes`, and execute with the same argument only after the owner's explicit approval; execute deletes only rows still matching the reviewed row and journal. Never offer to delete an already-handled row that has no mirror proposal.
-- `summary.next_action` is the ready-to-send execute call (`mode: "execute_inter_account"` with the `plan_handle` and the dry run's `max_date_gap` / `target_accounts_dimensions_id` / `delete_proposed_mirrors` / `keep_side`); send its `args` unchanged, only after approval.
+- Check `summary.next_action.args.mode`. `inter_account_dry_run` is a preview only. Preserve `keep_side` if omitted and review again. Only for `execute_inter_account`, `summary.next_action` is the ready-to-send execute call (`mode: "execute_inter_account"` with the `plan_handle` and the dry run's `max_date_gap` / `target_accounts_dimensions_id` / `delete_proposed_mirrors` / `keep_side`); send its `args` unchanged, only after approval.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 - Ambiguous transfers (including `direction_unresolved`) are never auto-confirmed — present them for a decision.
 - Transfers needing review (<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
@@ -336,7 +330,7 @@ Capability condition for `standard`: inspect the connected MCP server's advertis
 
  If the other account is set up in e-arveldaja, the owner confirms it, and no statement will follow, confirm the row inline against that account after approval (`confirm_transaction` with `block_on_duplicate: true`). An own account not set up in e-arveldaja has nothing to confirm against; the owner adds it first.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:standard -->
-  - `transfer_leg_outside_date_gap` (also in ambiguous pairs): the other leg may be a row or journal beyond `max_date_gap` but within 7 days. If the `reason` names a journal, first check whether it already books this transfer: if so, never confirm its rows; after approval delete each row whose account it moves. Rows both statements show unbooked: one transfer → re-run with larger `max_date_gap` or confirm one leg; separate transfers → confirm each; inline, with `block_on_duplicate: true`.
+  - `transfer_leg_outside_date_gap` (also in ambiguous pairs): the other leg may be a row or journal beyond `max_date_gap` but within 7 days. The following actions apply only to verified PROJECT rows after explicit owner approval. On guided profiles, Hand off all inline confirmations and deletions to standard/full with the exact IDs. Never perform them on this profile. On standard/full only, If the `reason` names a journal, first check whether it already books this transfer: if so, never confirm its rows; after approval delete each row whose account it moves. Rows both statements show unbooked: one transfer → re-run with larger `max_date_gap` or confirm one leg; separate transfers → confirm each; inline, with `block_on_duplicate: true`.
   - `camt_marker_unverified` means the marker does not prove direction or counterparty. Check the original bank statement, amount, date, parties and possible duplicates with the owner. Never guess from the stored type.<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:standard -->
 Capability condition for `standard`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `confirm_transaction`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
 

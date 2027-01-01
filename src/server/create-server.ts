@@ -1,5 +1,6 @@
 import { assertInvocationMayWrite, hasWritten, isShuttingDown, runInvocation, stopCauseOf, type InvocationRun } from "../invocation-stop.js";
 import { createFeedbackSuggestion } from "./feedback-suggestion.js";
+import { createReleaseHint } from "./whats-new.js";
 import { installShutdownHandlers } from "../shutdown.js";
 import { createHash } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -361,6 +362,7 @@ export async function createMcpServer(
   const toolExposure = exposureForProfile(toolProfile, options.toolExposure ?? resolvedProfile.exposure);
   const exposeSetupTools = setupMode || toolExposure.exposeSetupTools;
   const suggestFeedback = createFeedbackSuggestion(isToolVisibleForProfile("send_feedback", toolProfile));
+  const releaseHint = createReleaseHint(PKG_VERSION);
   // Setup-mode errors name import_apikey_credentials only when it is actually
   // registered (same rule as get_setup_instructions).
   const setupCredentialTools = {
@@ -574,7 +576,7 @@ export async function createMcpServer(
           // A confirmed call too: one that only read leaves the same switch pending.
           return withFeedback(snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
             ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0], snapshot.issuedPlanHandle === true)
-            : result);
+            : setupMode || extra?.signal?.aborted || isShuttingDown() ? result : releaseHint(toolName, args[0], result));
         }));
       } catch (error) {
         if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);

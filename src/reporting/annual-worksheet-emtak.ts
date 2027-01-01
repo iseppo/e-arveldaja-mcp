@@ -42,29 +42,56 @@ async function readDetails(api: ApiContext, input: NonNullable<WorksheetInput["e
     unavailable: sales.length - present - found.size - (pending.length - read), stopped } };
 }
 
+/** Compare only assigned revenue. A missing code on either side is not zero. */
+export function compareActivities(groups: { code: string; eur: number }[],
+  supplied: NonNullable<WorksheetInput["rik"]>["emtak"]) {
+  if (!supplied) return null;
+  const entries = new Map(groups.map(g => [g.code, g.eur]));
+  const form = new Map(supplied.map(g => [g.code, g.amount]));
+  const codes = [...new Set([...entries.keys(), ...form.keys()])].sort();
+  const differences = codes.flatMap(code => {
+    const assigned = entries.get(code);
+    const filed = form.get(code);
+    const cents = assigned == null ? null : toCents(assigned);
+    const rounded = cents == null ? null : Math.sign(cents) * Math.round(Math.abs(cents) / 100);
+    if (rounded === filed) return [];
+    return [{ code, assigned_eur: assigned ?? null, rounded_eur: rounded, supplied_eur: filed ?? null,
+      difference_eur: rounded == null || filed == null ? null : filed - rounded }];
+  });
+  return { codes: codes.length, matching: codes.length - differences.length, differences,
+    scope_et: "Ainult kinnitatud tootejaotusega read. Vaata eraldi jaotamata tulu, muid kandeid ja puuduvaid arveridu. Puuduv kood ei tähenda nulli." };
+}
+
 // Andmesild line codes are not returned by the REST API. Current product codes
 // are suggestions only. Do not mix them into the owner-confirmed subtotals.
 export async function revenueReview(api: ApiContext, input: NonNullable<WorksheetInput["emtak"]>,
-  sales: SaleInvoice[], journals: Journal[], revenueAccounts: Set<number>, revenue: number) {
+  sales: SaleInvoice[], journals: Journal[], revenueAccounts: Set<number>, revenue: number,
+  supplied?: NonNullable<WorksheetInput["rik"]>["emtak"]) {
   const confirmed = new Map(input.products?.map(p => [p.product_id, p.code]));
   const hints = new Map<number, string>();
   let productStatus = "not_needed";
   const invoiceAmounts = new Map<number, number>();
-  let other = 0;
+  let other = 0, otherCount = 0, otherAbsolute = 0;
   for (const journal of journals) {
+    let counted = false;
     for (const p of journal.postings) {
       if (p.is_deleted || !revenueAccounts.has(p.accounts_id)) continue;
       const n = (p.type === "C" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, journal));
       const id = journal.operations_id;
       if (journal.operation_type === "SALE_INVOICE" && id) invoiceAmounts.set(id, (invoiceAmounts.get(id) ?? 0) + n);
-      else other += n;
+      else {
+        other += n;
+        otherAbsolute += Math.abs(n);
+        if (!counted) otherCount++;
+        counted = true;
+      }
     }
   }
   const lines: { invoice_id: number; product_id: number; eur: number; code: string | null; product_hint: string | null }[] = [];
   const gaps: { invoice_id: number | null; reason: string }[] = [];
   const groups = new Map<string, number>();
   const { found, coverage, stopped } = await readDetails(api, input, sales);
-  let unclassified = 0, classified = 0;
+  let unclassified = 0, classified = 0, unclassifiedCount = 0, unclassifiedAbsolute = 0;
   const seen = new Set<number>();
   for (const header of sales) {
     const id = header.id;
@@ -99,15 +126,18 @@ export async function revenueReview(api: ApiContext, input: NonNullable<Workshee
         } catch (error) { checkInterruption(error); productStatus = "unavailable"; }
       }
       if (code) { groups.set(code, (groups.get(code) ?? 0) + n); classified += n; }
-      else unclassified += n;
+      else { unclassified += n; unclassifiedCount++; unclassifiedAbsolute += Math.abs(n); }
       lines.push({ invoice_id: id, product_id: item.products_id, eur: n / 100, code, product_hint: hints.get(item.products_id) ?? null });
     }
   }
   for (const id of invoiceAmounts.keys()) if (!seen.has(id)) gaps.push({ invoice_id: id, reason: "ledger_without_invoice" });
+  const assigned = [...groups].map(([code,n]) => ({ code, eur: n / 100 })).sort((a,b) => b.eur - a.eur);
   return { status: "review", revenue_eur: revenue, classified_eur: classified / 100,
     unclassified_lines_eur: unclassified / 100, other_journals_eur: other / 100,
+    unclassified_line_count: unclassifiedCount, unclassified_absolute_eur: unclassifiedAbsolute / 100,
+    other_journal_count: otherCount, other_absolute_eur: otherAbsolute / 100,
     unexplained_eur: (toCents(revenue) - classified - unclassified - other) / 100,
-    groups: [...groups].map(([code,n]) => ({ code, eur: n / 100 })).sort((a,b) => b.eur - a.eur),
+    groups: assigned, comparison: compareActivities(assigned, supplied),
     coverage, line_count: lines.length, lines: lines.slice(0, 200), detail_reads: coverage.detail_reads, product_status: productStatus,
     gap_count: gaps.length, gaps: gaps.slice(0, 100), truncated: lines.length > 200 || gaps.length > 100,
     guidance: "Kontrolli jaotust RIKi vormil. Tänane tootekood ei tõenda Andmesilla ajaloolist liigitust. Nulltulu korral täpsusta, kas tegevus toimus.",

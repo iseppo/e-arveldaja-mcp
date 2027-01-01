@@ -1457,7 +1457,8 @@ export function renderInterAccountCompact(input: InterAccountCompactInput): Reco
           next_action: previewMirrorDeletes
             ? {
                 tool: "reconcile_bank_transactions",
-                args: { mode: "inter_account_dry_run", ...matchingArgs, delete_proposed_mirrors: true },
+                args: { mode: "inter_account_dry_run", ...matchingArgs, delete_proposed_mirrors: true,
+                  ...(input.keepSide !== undefined ? { keep_side: input.keepSide } : {}) },
                 approval_required: false,
               }
             : {

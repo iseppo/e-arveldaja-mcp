@@ -1201,10 +1201,10 @@ const CASH_FLOW_24XX_EXPLANATION =
   "väiksema osa valesti. Ära salvesta reeglit: konto jääb ülevaatusse, kuni laen ja ärivõlg on eri kontodel.";
 
 function cashFlowAccountAction(accountId: number): string {
-  return `Kui kõik konto liikumised on ühte liiki, küsi omanikult valik ja salvesta see tööriistaga save_annual_report_account_rule ` +
+  return `Kui kõik konto liikumised on ühte liiki, küsi omanikult valik ja selgesõnaline luba salvestada reegel selle ettevõtte kogu kontole tööriistaga save_annual_report_account_rule ` +
     `{ rule_type: "cash_flow_category", account_id: ${accountId}, value: "operating" } (põhitegevus) või ` +
     `value: "financing" (finantseerimine). Seejärel käivita generate_annual_report_data uuesti. ` +
-    `Alternatiiv käsitsi: rida "| ${accountId} | operating |" või "| ${accountId} | financing |" tabelisse "account_id | category" — ` +
+    `Keeldumise korral jäta konto ülevaatusse. Ära muuda faili keeldumisest möödumiseks. Omanik saab ise hallata rida "| ${accountId} | operating |" või "| ${accountId} | financing |" tabelis "account_id | category" — ` +
     `bundle'is fail annual-report/cash-flow-category.md, ühefailirežiimis accounting-rules.md jaotis "## Cash Flow Category".`;
 }
 
@@ -1251,9 +1251,39 @@ export type AnnualReportWorksheet = AnnualWorksheet & {
   emtak: Awaited<ReturnType<typeof revenueReview>> | null;
   preparation: ReturnType<typeof annualPreparation>;
 };
+/** Preserve evidence gaps even when all supplied numbers agree. */
+function annualDifferences(sheet: AnnualReportWorksheet) {
+  const { preparation, comparison, rows } = sheet;
+  if (!comparison) throw new WorksheetError("A comparison requires RIK figures.");
+  const differs = (amount: number | null | undefined) => amount != null && amount !== 0;
+  const { lines: _lines, groups: _groups, ...emtak } = sheet.emtak ?? { lines: [], groups: [] };
+  return {
+    view: "differences_only" as const, period: sheet.period, status: sheet.status, scope: sheet.scope,
+    source: comparison.source, previous: sheet.previous, stage: comparison.stage, taxonomy: sheet.taxonomy,
+    ledger_issues: sheet.ledger_issues, category_questions: sheet.category.attention,
+    unmapped_rows: sheet.unmapped_rows, detail_gaps: sheet.detail_gaps, missing: preparation.missing,
+    priority_notes: preparation.priority_notes.filter(n => n.status === "open"),
+    balances: preparation.inventory.flatMap(group => group.accounts.filter(a => a.status === "difference")),
+    opening_and_subtotals: rows.filter(r => differs(r.opening_difference_eur) ||
+      differs(r.subtotal_difference_eur) || differs(r.comparative_subtotal_difference_eur)).map(r => ({
+      id: r.id, opening_difference_eur: r.opening_difference_eur, subtotal_difference_eur: r.subtotal_difference_eur,
+      comparative_subtotal_difference_eur: r.comparative_subtotal_difference_eur,
+    })),
+    comparative_balance_difference_eur: sheet.comparative_balance_difference_eur,
+    retained_difference_eur: sheet.retained_bridge.difference_before_reserves_eur,
+    emtak: sheet.emtak ? emtak : null, explanation: comparison.explanation, review_queue: comparison.review_queue,
+    followup: { through: preparation.followup.through, until: preparation.followup.until,
+      window_open: preparation.followup.window_open, candidates: preparation.followup.total,
+      transactions_without_details: preparation.followup.transactions_without_details,
+      unidentified_invoices: preparation.followup.unidentified_invoices },
+    allocation_exceeds_balance: sheet.allocation_draft.exceeds_positive_balance,
+  };
+}
+export type AnnualDifferences = ReturnType<typeof annualDifferences>;
+
 export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string,
   worksheet?: WorksheetInput, fresh = false): Promise<Record<string, unknown>> {
-  const cache = fresh || worksheet?.rik || worksheet?.allocation || worksheet?.preparation ? clearRuntimeCaches() : undefined;
+  const cache = fresh || worksheet?.rik || worksheet?.allocation || worksheet?.preparation || worksheet?.postings ? clearRuntimeCaches() : undefined;
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases, allTransactions] = await Promise.all([
     api.readonly.getAccounts(),
     loadJournalsWithOpeningBalance(api, { reportOnly: true, ...(cache && { fresh: true }) }),
@@ -1429,9 +1459,11 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     incomeTaxLine,
   ]);
   const namedPredicates = [...eligible.values()];
+  const isUnmappedProfitAndLoss = (balance: AccountBalance) =>
+    isProfitAndLossAccount(balance) && !namedPredicates.some(matches => matches(balance));
   const unmappedProfitAndLossLine = classifiedLine(
     "Kaardistamata tulud ja kulud (vajab ülevaatust)",
-    (balance) => isProfitAndLossAccount(balance) && !namedPredicates.some(matches => matches(balance)), true,
+    isUnmappedProfitAndLoss, true,
   );
 
   const operatingProfit = roundMoney(
@@ -1728,13 +1760,16 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   const liabilityCoverage = !hasUnclassifiedLiabilities && liabilityDifference === 0;
   let work: AnnualReportWorksheet | undefined;
   if (worksheet) {
-    const detailIds = new Set(worksheet.taxonomy?.details?.flatMap(d => d.accounts));
-    const chart = accounts.filter(a => detailIds.has(a.id)).map(a => ({
+    // Keep active accounts even if debits and credits net to zero.
+    const chart = accounts.map(a => ({
       account_id: a.id, account_type_est: a.account_type_est, balance_type: a.balance_type,
       name_est: a.name_est, name_eng: a.name_eng, debit_total: 0, credit_total: 0, balance: 0,
     }));
     const detailAccounts = (predicate: (a: AccountBalance) => boolean) => chart.filter(predicate).map(a => a.account_id);
-    const includeUnmapped = unmappedProfitAndLossAccounts.length > 0 || worksheet.previous?.rows.some(r => r.id === "unmapped") ||
+    const activeUnmapped = yearProfitAndLossBalances.some(a => isUnmappedProfitAndLoss(a)
+      && (a.debit_total !== 0 || a.credit_total !== 0));
+    const includeUnmapped = activeUnmapped || worksheet.postings?.row === "unmapped" ||
+      unmappedProfitAndLossAccounts.length > 0 || worksheet.previous?.rows.some(r => r.id === "unmapped") ||
       worksheet.taxonomy?.details?.some(d => d.parent === "unmapped") || worksheet.taxonomy?.mappings.some(m => m.id === "unmapped");
     // Reuse the published statement lines. Only here are expense rows signed
     // as negative numbers to make form arithmetic and comparisons additive.
@@ -1788,15 +1823,19 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
         !openingBalanceApiIncomplete && !resultReconciliationDifference && !balanceDifference ? endRetained : null,
       transfers: journalRows.filter(j => j.id && j.postings.some(p => !p.is_deleted && p.accounts_id === currentYearProfitAccountId) &&
         j.postings.some(p => !p.is_deleted && p.accounts_id === closeAccounts.retainedEarnings)).map(j => j.id!),
-      journals: journalRows, rows, ledgerIssues: finalWarnings,
+      // The applied INITIAL status is informational. Keep it on the report
+      // without blocking an allocation on otherwise clean books.
+      journals: journalRows, rows, ledgerIssues: openingBalanceApiIncomplete ? finalWarnings : warnings,
     });
     const revenueAccounts = new Set(accounts.filter(a => a.account_type_est === "Tulud" && inRange(a.id, 3100, 3799)).map(a => a.id));
     const preparation = annualPreparation(basis, worksheet.preparation, invoiceInfo.invoice_company_name,
-      asOf, allSales, allPurchases, allTransactions);
+      asOf, allSales, allPurchases, allTransactions, accounts,
+      relatedJournals.length + relatedSales.length + relatedPurchases.length > 0);
     if (preparation.balance_differences.length) basis.allocation_draft.proposal_et = null;
     work = { ...basis, preparation, emtak: worksheet.emtak ? await revenueReview(api, worksheet.emtak,
       allSales.filter(i => !i.is_deleted && i.status === "CONFIRMED" && i.journal_date >= from && i.journal_date <= to),
-      journalRows, revenueAccounts, revenueLine.amount) : null };
+      journalRows, revenueAccounts, revenueLine.amount, worksheet.rik?.emtak) : null };
+    if (worksheet.differences_only) return { ...cacheClearMetadata(cache), ...annualDifferences(work) };
   }
 
   return {

@@ -3,6 +3,7 @@ import type { ApiContext } from "../tools/crud/shared.js";
 import { controlAccount, controlRole, indexBy, isPaidZeroInvoice, paymentLinks, postingCents } from "./year-check/invoices.js";
 import { ConnectionSwitchInterruptedError } from "../connection-safety.js";
 import { InvocationStoppedError } from "../invocation-stop.js";
+import { reportProgress } from "../progress.js";
 import { isSetupModeError } from "../server/setup-mode.js";
 import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { exactCents } from "../money-cents.js";
@@ -14,6 +15,8 @@ import { todayInTallinn } from "../local-date.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { YearLedger } from "./year-check/types.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
+import { balanceSession, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
+export type { BalanceRead, BalanceProgress } from "./cutoff-session.js";
 
 type Invoice = SaleInvoice | PurchaseInvoice;
 type Kind = "invoices" | "credits" | "payments" | "refunds" | "settlements" | "write_offs" | "other";
@@ -28,6 +31,7 @@ interface Movement {
   amount: number;
 }
 interface Books {
+  unverifiedDetails?: number;
   accounts: Account[];
   journals: Journal[];
   transactions: Transaction[];
@@ -91,7 +95,8 @@ export function verifiedOffsets(inv: Invoice, detail: Invoice): number[] | undef
 }
 
 export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | null, purchases: PurchaseInvoice[] | null,
-  knownTransactions?: Transaction[], warnings: string[] = []): Promise<Books | undefined> {
+  knownTransactions?: Transaction[], warnings: string[] = [], read?: BalanceRead): Promise<Books | undefined> {
+  if (read) delete read.progress;
   if (!api.readonly?.getAccounts || !api.journals?.listAllWithPostings || !api.transactions?.listAll) return;
   let limited = false;
   async function attempt<T>(read: () => Promise<T>) {
@@ -99,50 +104,115 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
     catch (error) {
       if (error instanceof ConnectionSwitchInterruptedError || isSetupModeError(error) ||
         error instanceof InvocationStoppedError || (error instanceof Error && error.name === "AbortError")) throw error;
-      limited ||= (error as { status?: number } | null)?.status === 429;
+      const failure = error as { status?: number; code?: string } | null;
+      limited ||= failure?.status === 429 || failure?.code === "auth_cooldown";
       return undefined;
     }
   }
   const [accounts, ledger, transactions] = await Promise.all([
-    attempt(() => api.readonly.getAccounts()), attempt(() => loadJournalsWithOpeningBalance(api, { reportOnly: true })),
+    attempt(() => read ? api.readonly.getAccounts({ fresh: true }) : api.readonly.getAccounts()),
+    attempt(() => loadJournalsWithOpeningBalance(api, { reportOnly: true })),
     knownTransactions ?? attempt(() => api.transactions.listAll({ reportOnly: true })),
   ]);
-  if (!accounts || !ledger || !transactions) {
+  if (!accounts?.length || !ledger || !transactions || (ledger.opening && (!ledger.opening.journal.registered ||
+    ledger.opening.journal.is_deleted || !ledger.opening.journal.postings.some(p => !p.is_deleted)))) {
+    if (read?.handle !== undefined) {
+      if (limited) {
+        waitForBalance(api, read, warnings);
+        return;
+      }
+      read.progress = { status: "incomplete", total: 0, verified: 0, remaining: 0 };
+      warnings.push("Balance continuation could not verify the current source lists. Counts are unavailable. Restart without balance_handle.");
+      return;
+    }
     warnings.push("Ledger or transaction reads failed. Aging uses current invoice statuses and face values only.");
     return;
   }
-  const { journals, opening } = ledger;
-  if (!accounts.length || (opening && (!opening.journal.registered || opening.journal.is_deleted ||
-    !opening.journal.postings.some(p => !p.is_deleted)))) return;
+  const { journals } = ledger;
   const need = matchingControlTransactions(accounts, journals, sales, purchases, transactions);
   const candidates = offsetCandidates(journals, [...(sales ?? []), ...(purchases ?? [])]).filter(inv => inv.settlements == null);
   const detailBudget = 100;
-  if (need.length + candidates.length > detailBudget) {
-    warnings.push("Cutoff needs more than 100 additional reads. Aging uses current invoice statuses and face values only. Use year_check with complete coverage for a resumable review.");
+  const total = need.length + candidates.length;
+  if (!read && total > detailBudget) {
+    warnings.push(`Cutoff needs more than ${detailBudget} additional reads (${need.length} payments, ${candidates.length} possible settlement links across the full history, including later dates). ` +
+      "Historical balances and advances are unverified. Aging uses current invoice statuses and face values only. " +
+      "Use run_accounting_report for the same month_end or aging report and continue with balance_handle.");
     return;
   }
-  const merged = new Map<number, Transaction>();
-  if (api.transactions.get) for (let i = 0; !limited && i < need.length; i += 5) {
-    await Promise.all(need.slice(i, i + 5).map(async t => {
-      const detail = await attempt(() => api.transactions.get(t.id!));
-      const match = detail && mergeControlTransaction(t, detail);
-      if (match) merged.set(t.id!, match);
-    }));
+  // Even if a changed ledger now fits one page, reject a stale continuation.
+  const paged = read && (total > detailBudget || read.handle !== undefined);
+  const session = paged ? balanceSession(api, read, total, [accounts, journals, sales, purchases, transactions], warnings) : undefined;
+  if (paged && !session) return;
+  const items = session?.items ?? new Map<number, NonNullable<Transaction["items"]>>();
+  const links = session?.offsets ?? new Map<number, number[]>();
+  const priorVerified = items.size + links.size;
+  const failures = session?.failures ?? new Map<number, string>();
+  let sizeLimit = false;
+  function unresolved(index: number, reason: string) {
+    // Never mark an unavailable row as attempted during a 429 batch.
+    if (limited && reason === "unavailable") return;
+    if (session && reason === "unavailable" && !session.retry.has(index)) {
+      if (!storeDetail(session, session.retry, index, reason)) sizeLimit = true;
+      return;
+    }
+    if (!session) failures.set(index, reason);
+    else if (!storeDetail(session, failures, index, reason)) sizeLimit = true;
   }
-  const offsets = new Map<Invoice, number[]>();
-  for (let i = 0; !limited && i < candidates.length; i += 5) {
-    await Promise.all(candidates.slice(i, i + 5).map(async inv => {
+  async function fetchDetail(index: number) {
+    const tx = need[index];
+    if (tx) {
+      const detail = api.transactions.get && await attempt(() => api.transactions.get(tx.id!));
+      const match = detail && mergeControlTransaction(tx, detail);
+      if (!match?.items) return unresolved(index, !detail ? "unavailable" : !detail.items?.length ? "missing allocations" : "payment mismatch");
+      if (!session) items.set(index, match.items);
+      else if (!storeDetail(session, items, index, match.items)) sizeLimit = true;
+    } else {
+      const inv = candidates[index - need.length];
       const resource = "sale_invoice_type" in inv ? api.saleInvoices : api.purchaseInvoices;
-      if (!resource?.get) return;
-      const detail = await attempt<Invoice>(() => resource.get(inv.id!));
-      const links = detail && verifiedOffsets(inv, detail);
-      if (links) offsets.set(inv, links);
-    }));
+      const detail = resource?.get && await attempt<Invoice>(() => resource.get(inv.id!));
+      const ids = detail && verifiedOffsets(inv, detail);
+      if (!ids) return unresolved(index, detail ? "unverified settlement links" : "unavailable");
+      if (!session) links.set(index, ids);
+      else if (!storeDetail(session, links, index, ids)) sizeLimit = true;
+    }
   }
-  if (merged.size < need.length || offsets.size < candidates.length) {
-    warnings.push("Some payment or settlement details could not be verified. Check unresolved links and subsequent events.");
+  const pending: number[] = [];
+  for (let i = 0; i < total && pending.length < detailBudget; i++) {
+    if (!items.has(i) && !links.has(i) && !failures.has(i) && !session?.retry.has(i)) pending.push(i);
   }
-  return { accounts, journals, transactions: transactions.map(t => merged.get(t.id!) ?? t), ...(offsets.size && { offsets }) };
+  // Retry a transient read once, after all still unread rows have priority.
+  if (session) for (const i of session.retry.keys()) {
+    if (pending.length >= detailBudget) break;
+    if (!items.has(i) && !links.has(i) && !failures.has(i)) pending.push(i);
+  }
+  for (let i = 0; !limited && i < pending.length; i += 5) {
+    if (session) await reportProgress(priorVerified + i, total);
+    await Promise.all(pending.slice(i, i + 5).map(fetchDetail));
+    if (sizeLimit) break;
+  }
+  const unverifiedDetails = total - items.size - links.size;
+  if (session && read && unverifiedDetails > failures.size) {
+    pauseBalance(session, read, priorVerified, warnings, limited, sizeLimit);
+    return;
+  }
+  if (unverifiedDetails) {
+    const examples: string[] = [];
+    for (const [index, reason] of failures) {
+      const tx = need[index], inv = candidates[index - need.length];
+      const kind = tx ? "payment" : "sale_invoice_type" in inv ? "sale invoice" : "purchase invoice";
+      const id = (tx ?? inv).id;
+      examples.push(`${kind} #${Number.isSafeInteger(id) ? id : "unknown"} (${reason})`);
+      if (examples.length === 10) break;
+    }
+    warnings.push(`${unverifiedDetails} payment or settlement detail(s) could not be verified. Check unresolved links and subsequent events. ` +
+      examples.join(", ") + (limited ? " Rate limited. Wait for the cooldown before retrying." : ""));
+  }
+  const merged = new Map<Transaction, Transaction>();
+  for (const [index, allocations] of items) merged.set(need[index], { ...need[index], items: allocations });
+  const offsets = new Map<Invoice, number[]>();
+  for (const [index, ids] of links) offsets.set(candidates[index - need.length], ids);
+  return { accounts, journals, transactions: transactions.map(t => merged.get(t) ?? t), ...(offsets.size && { offsets }),
+    ...(unverifiedDetails && { unverifiedDetails }) };
 }
 
 function bridge(entries: Movement[], from: string, end: string) {

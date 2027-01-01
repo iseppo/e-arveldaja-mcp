@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { annualWorksheet, type WorksheetLine } from "./annual-worksheet.js";
 import { worksheetSchema } from "./annual-worksheet-input.js";
+import { UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 
 const period = { from: "2025-01-01", to: "2025-12-31" };
 const rows: WorksheetLine[] = [
@@ -84,5 +85,73 @@ describe("annual report explanation", () => {
     expect(() => report(oneEuro, { stage: "sent" })).toThrow();
     expect(() => report(oneEuro, { emtak: [emtak[0], emtak[0]] })).toThrow(/Duplicate/);
     expect(() => report(oneEuro, { emtak: [{ code: "68201", amount: 40.1 }] })).toThrow();
+  });
+});
+
+describe("final comparison review queue", () => {
+  const rik = { ...period, company: basis.name, source: "draft A", confirmed: true, unit: "EUR", taxonomy: "form",
+    stage: "draft", emtak, rows: [
+      { id: "form.revenue", amount: 141, comparative: 98 },
+      { id: "form.other_income", amount: 20 },
+      { id: "form.finance", amount: -5, comparative: 0 },
+      { id: "extra", amount: 0, comparative: 0 },
+    ] };
+  const previous = { ...period, from: "2024-01-01", to: "2024-12-31", company: basis.name, source: "approved",
+    confirmed: true, approved: true, unit: "EUR", rows: [
+      { id: "revenue", amount: 97.1 }, { id: "other_income", amount: 0 },
+    ] };
+  const compare = (changes = {}, ledger = rows, prior = previous) => annualWorksheet(
+    worksheetSchema.parse({ taxonomy, rik: { ...rik, ...changes }, previous: prior }), { ...basis, rows: ledger }).comparison!;
+  const review = (review_id: string) => ({ review_id, category: "reclassification", reason: "Owner reason", evidence: "Owner source" });
+  it("covers every raw difference, including omitted values, unknown concepts and both comparative cases", () => {
+    const c = compare();
+    const q = c.review_queue;
+    expect(q.total).toBe(c.differences.length);
+    expect(q.open).toBe(q.total);
+    expect(new Set(q.items.map(i => i.review_id)).size).toBe(q.total);
+    expect(q.items.map(({ id, field, expected, supplied }) => ({ id, field, expected, supplied }))).toEqual(c.differences);
+    expect(q.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: "form.assets", field: "current", expected: 160, supplied: null }),
+      expect.objectContaining({ id: "form.revenue", worksheet_id: "revenue", field: "comparative", expected: 97, supplied: 98 }),
+      expect.objectContaining({ id: "form.other_income", field: "comparative", expected: 0, supplied: null }),
+      expect.objectContaining({ id: "form.finance", field: "unverified_comparative", expected: null, supplied: 0 }),
+      expect.objectContaining({ id: "extra", worksheet_id: null, field: "unknown_row", supplied: 0 }),
+      expect.objectContaining({ id: "extra", worksheet_id: null, field: "unknown_comparative", supplied: 0 }),
+    ]));
+    const annotated = compare({ reviews: q.items.map(item => review(item.review_id)) });
+    expect(annotated.review_queue).toMatchObject({ open: 0, owner_explained: q.total, stale_reviews: [] });
+    expect(annotated.differences).toEqual(c.differences);
+    expect(annotated.explanation).toEqual(c.explanation);
+  });
+  it("retains a single owner explanation across reordering, sandboxing both supplied texts", () => {
+    const before = compare();
+    const id = before.review_queue.items.find(i => i.id === "form.revenue" && i.field === "current")!.review_id;
+    const q = compare({ reviews: [review(id)], rows: [...rik.rows].reverse(), emtak: [...emtak].reverse() },
+      [...rows].reverse(), { ...previous, rows: [...previous.rows].reverse() }).review_queue;
+    expect(q).toMatchObject({ open: q.total - 1, owner_explained: 1, stale_reviews: [] });
+    const note = q.items.find(i => i.status === "owner_explained")!;
+    expect(note).toMatchObject({ review_id: id, field: "current", worksheet_id: "revenue" });
+    expect(note.owner_review?.reason).toContain(UNTRUSTED_OCR_START_PREFIX);
+    expect(note.owner_review?.evidence).toContain(UNTRUSTED_OCR_START_PREFIX);
+  });
+  it("reopens after changed forms, prior source, account split, or even one cent under unchanged whole euros", () => {
+    const id = compare().review_queue.items.find(i => i.id === "form.revenue" && i.field === "current")!.review_id;
+    const reviews = [review(id)];
+    for (const c of [
+      compare({ reviews, source: "draft B" }), compare({ reviews, stage: "filed" }),
+      compare({ reviews, rows: [{ ...rik.rows[0], amount: 142 }, ...rik.rows.slice(1)] }),
+      compare({ reviews }, rows, { ...previous, source: "updated previous" }),
+      compare({ reviews }, rows.map(r => r.id === "revenue" ? { ...r, amount: 100.01 } : r)),
+      compare({ reviews }, rows.map(r => r.id === "other_income" ? { ...r,
+        components: [{ account_id: 3850, amount: 40.01 }, { account_id: 3890, amount: 19.99 }] } : r)),
+    ]) {
+      expect(c.review_queue).toMatchObject({ open: c.differences.length, owner_explained: 0, stale_reviews: [id] });
+    }
+  });
+  it("rejects duplicate reviews, empty evidence and ad hoc categories", () => {
+    const note = review(compare().review_queue.items[0].review_id);
+    expect(() => compare({ reviews: [note, note] })).toThrow(/Duplicate/);
+    expect(() => compare({ reviews: [{ ...note, evidence: " " }] })).toThrow();
+    expect(() => compare({ reviews: [{ ...note, category: "accepted" }] })).toThrow();
   });
 });

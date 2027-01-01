@@ -181,6 +181,60 @@ describe("Lightyear annual reconciliation", () => {
     savePeriods([{ method: "weighted_average", from: null }], new Date().toISOString());
     expect((await tool.run()).payload).toMatchObject(refused);
   });
+  it("keeps last year's late EUR settlement in the opening, including on cached replay", async () => {
+    const tool = await annual();
+    const late = twinOrder("2025-12-03T10:00:00Z", "Buy", "SAP", 1, 10, 0, "2026-01-02T10:00:00Z");
+    const pages = activity([sale, secondSale, income], [prior[0]!, prior[1]!, late, prior[3]!]).pages;
+    const { payload } = await tool.run({ mcp_activity: { ...mcp_activity, pages } });
+    expect(payload).toMatchObject({ opening_settlements: { count: 1 }, movement_count: 3, reconciliation: { status: "matches" } });
+    const again = (await tool.run({ mcp_activity: { activity_ref: payload.activity_ref } })).payload;
+    expect(again.comparison_id).toBe(payload.comparison_id);
+  });
+  it("accepts a confirmed long first year only with its full activity and opening", async () => {
+    const tool = await annual(), from = "2025-10-01";
+    tool.ledger.set(7, hand(7, "2025-11-20", posting(8335, 1), posting(1020, -1)));
+    const options = { ...simulate_year, period_start: from, as_of: "2025-09-30", lots: [], usd_cents: 0, usd_carrying_eur_cents: 0 };
+    expect((await tool.run()).payload).toMatchObject({ category: "lightyear_simulation_refused" });
+    expect((await tool.run({ simulate_year: options })).payload).toMatchObject({ category: "lightyear_simulation_refused" });
+    const { payload } = await tool.run({ mcp_activity: { ...mcp_activity, from }, simulate_year: options });
+    expect(payload).toMatchObject({ financial_year: { source: "period_start", from, to: date } });
+  });
+  it("checks all 51 independent transactions on an annual shared balance and returns only a sample", async () => {
+    const tool = await annual(), to = "2027-09-30", booked_through = "2027-10-12";
+    vi.setSystemTime(new Date(booked_through + "T12:00:00Z"));
+    const input = { ...reviewedActivity([sale, secondSale, income]), through: to, booked_through };
+    tool.ledger.set(1, opening);
+    tool.ledger.set(7, { ...hand(7, to, posting(9000, 86), posting(2970, -86)),
+      operation_type: "YEAR_CLOSING", title: "Tulemus (periood: 01.10.2026-30.09.2027)" });
+    await reviewedOpening(tool, input);
+    const ids = Array.from({ length: 51 }, (_, i) => 100 + i);
+    for (const id of ids) tool.ledger.set(id, { ...outside, id, effective_date: "2027-04-04" });
+    const options = { ...reviewedArgs, unrelated_journal_ids: ids, closing: undefined };
+    const { payload } = await tool.run({ mcp_activity: input, simulate_year: options });
+    expect(payload).toMatchObject({ reconciliation: { investment_balance: { status: "matches",
+      later_unrelated_journal_count: 51, later_unrelated_journal_ids: ids.slice(0, 5), later_unrelated_cents: 204000 } } });
+    tool.ledger.set(ids[50]!, { ...outside, id: ids[50]!, effective_date: "2027-04-04", registered: false });
+    expect((await tool.run({ mcp_activity: input, simulate_year: options })).payload)
+      .toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+  it("accepts a mid-month first-year group only when full history proves the opening empty", async () => {
+    const tool = await annual(), from = "2025-12-12";
+    tool.ledger.delete(3);
+    tool.ledger.set(1, { ...hand(1, "2025-12-15", posting(1120, 50), posting(1020, -50, 71)), operation_type: "TRANSACTION" });
+    tool.ledger.set(2, withChart(posted({ ...hand(2, "2025-12-31", posting(1550, 10), posting(1120, -10)),
+      title: "Lightyear 2025-12 trades (1) efs_fair_value 7e9ad010b5a63056f749f106 (FIFO)" },
+      monthReference("TESTACCT1", "2025-12", ["OR-20251217T100000-BUY-EUR-SAP-1"]))));
+    const run = async (before: Twin[]) => (await tool.run({
+      mcp_activity: { ...mcp_activity, from, pages: activity([twinDeposit("2025-12-15T10:00:00Z", 50),
+        twinOrder("2025-12-17T10:00:00Z", "Buy", "SAP", 1, 10)], before).pages },
+      simulate_year: { ...simulate_year, period_start: from, as_of: "2025-12-11", lots: [], usd_cents: 0, usd_carrying_eur_cents: 0,
+        closing: { account_id, date, cash: cash(40, 0), holdings: [{ isin, quantity: "1" }], savings: [] } },
+    })).payload;
+    const valid = await run([]);
+    expect(valid, JSON.stringify(valid.movements)).toMatchObject({ reconciliation: { status: "matches",
+      entries: { matches: 2 }, financial_result: { status: "matches" } } });
+    expect((await run([twinDeposit("2025-12-10T10:00:00Z", 5)])).reconciliation.entries.grouped).toBe(1);
+  });
   it("uses a native non-calendar close instead of a calendar approximation", async () => {
     const tool = await annual(), from = "2026-02-01", to = "2027-01-31", booked_through = "2027-02-12";
     vi.setSystemTime(new Date(booked_through + "T12:00:00Z"));

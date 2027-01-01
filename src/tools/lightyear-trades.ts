@@ -17,7 +17,8 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
 import { PlanStoreError, type PlanData, type PlanRecord } from "../plan-store.js";
 import { toolError } from "../tool-error.js";
-import { ordersEvidence } from "../lightyear/coverage.js";
+import { ordersEvidence, reviewedDocuments } from "../lightyear/coverage.js";
+import { transferChecks } from "../lightyear/closing-entries.js";
 import { changed, factsOf } from "../lightyear/account-facts.js";
 import {
   costBasisArgument, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, lotsDigest, methodChangeSchema, openingLots,
@@ -116,6 +117,39 @@ function bookingFrequencyMismatch(history: readonly LightyearBookingFrequencyEnt
 
 const reviewedSplitRemedy = "For a confirmed split, review the preceding close with historical_review.positions.splits.";
 
+/** A successor binds all reviewed documents, including their registration
+ * status. Keep the prior opening usable until ordinary follow-up is complete. */
+function requireSettledSuccessor(run: Run, day: string) {
+  const review = run.start.historical_review;
+  if (!review?.closed_period || day <= review.as_of) return;
+  const documents = reviewedDocuments(run.journals, run.scope, day, review);
+  const remedy = "Omit cost_basis to continue using the saved opening. Reconcile all entries before advancing it.";
+  for (const j of documents) if (j.registered !== true)
+    throw new CostBasisError(`Review and register or resolve draft journal ${j.id} before saving lots at ${day}. ${remedy}`);
+  if (!run.closedSettlement) throw new CostBasisError(`The settlement evidence is missing. ${remedy}`);
+  const rows = run.closedSettlement.rows.filter(m => m.date > review.as_of && m.date <= day);
+  if (rows.some(m => m.kind === "income" && run.coverage.of(m.reference).state !== "booked"))
+    throw new CostBasisError(`Book and register outstanding income through ${day} first. ${remedy}`);
+  // With no planned writes the replay only values an open conversion when
+  // both its fee and its exchange result are zero. A linked conversion is
+  // settled with its parent instead of being booked independently.
+  const replay = run.replay(new Set());
+  for (const m of rows) {
+    if (m.transfer || (m.kind !== "conversion" && m.kind !== "other")) continue;
+    const key = m.part_of ?? m.reference;
+    if (replay.state(key).state === "booked" || (!m.part_of && m.kind === "conversion" && replay.of(key)?.ok)) continue;
+    throw new CostBasisError(`Resolve conversions and other unbooked movements through ${day} first. ${remedy}`);
+  }
+  const transfers = rows.filter(m => m.transfer && replay.state(m.reference).state !== "booked");
+  if (!transfers.length) return;
+  const corrected = new Set([...documents].flatMap(j => j.parent_id ? [j.parent_id] : []));
+  const check = transferChecks(transfers, documents, { broker_account: run.scope.broker_account,
+    broker_dimension_id: run.scope.broker_dimension_id ?? undefined, investment_account: review.investment_account },
+    run.closedSettlement.banks, run.coverage, corrected, "multiset");
+  if (transfers.some(m => check(m).status !== "matches"))
+    throw new CostBasisError(`Reconcile bank transfers through ${day} against both statements. A changed timestamp can leave two references for one deposit. Never book a second transfer just to clear this hold. For different dates, use a closed_period review covering both dates with the printed transfer reference and timing evidence in links. ${remedy}`);
+}
+
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
 function openingOf(run: Run, given: CostBasisInput | undefined,
   target: { account: number; dimension: number | null; gainAccount: number; fxAccount: number },
@@ -163,6 +197,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined,
   const opening = { as_of, method, reconciliation_id, lots, ledger_sha256, supporting };
   if (as_of < run.since) throw new CostBasisError(`The opening lots must be those of the start line (${run.since}) or of a later day.`);
   if (as_of > run.covered) throw new CostBasisError(`The opening lots cannot be later than ${run.covered}, the last complete day of the reading.`);
+  if (!saved || as_of > saved.as_of) requireSettledSuccessor(run, as_of);
   if (!saved || as_of > saved.as_of || given.method_change || method !== saved.method) {
     const early = orders.filter(row => row.date <= as_of && !["booked", "none"].includes(run.coverage.of(row.reference).state)), rows = new Map(run.rows.map(row => [row.reference, row]));
     if (early.length) throw new CostBasisError(`${early.length} trade(s) dated up to ${as_of}, the day of the opening lots, are not booked: ${early.slice(0, 10).map(row => rowName(rows.get(row.reference)!)).join("; ")}. The lots do not cover them, so nothing is booked. ` +
@@ -388,6 +423,15 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };
         }
         const projection = planWith(opening, period);
+        if (run.start.historical_review?.closed_period && opening) {
+          if (projection.commands.some(command => command.date <= opening.as_of))
+            return { error: planErrorResult("lightyear_cost_basis_review", "A proposed entry would change the reviewed lots. Resolve it before advancing cost_basis or repeat the historical review.") };
+          if (cost_basis && opening.as_of > (factsOf("lots", run.scope)[0]?.as_of ?? run.since)) {
+            const balance = run.replay(new Set()).at(opening.as_of);
+            if (balance.usd_cents || balance.eur_cents || balance.residual_cents)
+              projection.warnings.push(`Complete and register any required USD revaluation through ${opening.as_of} before approving these lots. Afterwards, a new journal through that date requires a fresh historical review.`);
+          }
+        }
         // The plan must cover activity outside the displayed window through the
         // proposed reconciliation date, before its handle can be issued.
         const { bindLots } = run;

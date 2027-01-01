@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { wrapUntrustedOcr } from "../mcp-json.js";
+import { toCents } from "../money-cents.js";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { WorksheetInput } from "./annual-worksheet-input.js";
 
 type Row = {
@@ -5,10 +9,75 @@ type Row = {
   concept: string | null;
   whole_eur: number;
   sources?: { account_id: number; amount: number }[];
+  movements?: { source_fingerprint: string };
   sum_of?: string[];
   subtotal_difference_eur?: number;
   rounding_residual_eur?: number | null;
 };
+
+export type ComparisonDifference = {
+  id: string;
+  field: "current" | "comparative" | "unverified_comparative" | "unknown_row" | "unknown_comparative";
+  expected: number | null;
+  supplied: number | null;
+};
+
+function action(d: ComparisonDifference) {
+  switch (d.field) {
+    case "unknown_row":
+    case "unknown_comparative": return "Kontrolli tundmatu rea seost valitud vormi ja taksonoomiaga.";
+    case "unverified_comparative": return "Kontrolli kinnitatud eelmist aruannet või esimese aasta valikut.";
+    case "comparative": return d.supplied == null
+      ? "Kontrolli puuduvat võrdlusarvu vormil."
+      : "Võrdle eelmise aruande summat ja dokumenteeritud parandusi.";
+    case "current": return d.supplied == null
+      ? "Kontrolli puuduvat rida vormil. Puuduv summa ei tähenda nulli."
+      : "Kontrolli lähtekontosid, vormi liigitust ja ümardust.";
+  }
+}
+
+const digest = (data: unknown) => createHash("sha256").update(canonicalPlanJson(data)).digest("hex");
+const byId = (a: { id: string }, b: { id: string }) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+const accountCents = (sources: Row["sources"]) => sources?.map(a => [a.account_id, toCents(a.amount)])
+  .sort(([a], [b]) => a - b);
+
+// An explanation can depend on other rows (offsets, subtotals, EMTAK).
+// Bind every note to the whole comparison, excluding the notes themselves
+// and presentation data such as wrapped text with random nonces.
+export function comparisonQueue(rows: (Row & { cents: number; opening_sources?: Row["sources"] })[],
+  differences: ComparisonDifference[], rik: NonNullable<WorksheetInput["rik"]>, input: WorksheetInput) {
+  const { reviews, rows: supplied, emtak, ...source } = rik;
+  const { previous, taxonomy } = input;
+  const snapshot = digest({
+    source, supplied: [...supplied].sort(byId),
+    emtak: emtak?.slice().sort((a, b) => Number(a.code) - Number(b.code) || a.code.length - b.code.length),
+    first_year: input.profile?.first_year,
+    previous: previous && { ...previous, rows: [...previous.rows].sort(byId) },
+    details: taxonomy?.details?.map(d => ({ ...d, accounts: [...d.accounts].sort((a,b) => a - b) })).sort(byId),
+    ledger: rows.map(r => ({ id: r.id, concept: r.concept, cents: r.cents, postings: r.movements?.source_fingerprint,
+      sources: accountCents(r.sources), opening: accountCents(r.opening_sources) })).sort(byId),
+  });
+  const byConcept = new Map(rows.map(r => [r.concept, r.id]));
+  const pending = new Map(reviews?.map(r => [r.review_id, r]));
+  const items = differences.map(d => {
+    const review_id = digest({ snapshot, difference: d });
+    const note = pending.get(review_id);
+    pending.delete(review_id);
+    return {
+      ...d, worksheet_id: byConcept.get(d.id) ?? null, review_id,
+      status: note ? "owner_explained" as const : "open" as const,
+      owner_review: note ? { category: note.category, reason: wrapUntrustedOcr(note.reason),
+        evidence: wrapUntrustedOcr(note.evidence) } : null,
+      action_et: action(d),
+    };
+  });
+  const open = items.filter(i => i.status === "open").length;
+  return {
+    total: items.length, open, owner_explained: items.length - open, items,
+    stale_reviews: [...pending.keys()],
+    scope_et: "Iga arvuline erinevus ja puuduv väärtus jääb nähtavaks. Omaniku selgitus ei kinnita tõendit ega esitamisvalmidust. Muutunud võrdluse korral kontrolli selgitusi uuesti. Lisade ja kaardistamata ridade kontroll on eraldi.",
+  };
+}
 
 // Keep the raw differences intact. Only the working copy below nets a
 // possible revenue reclassification before following the subtotal chain.

@@ -3136,15 +3136,23 @@ ${entryXml}
     expect(payload).toMatchObject({
       cleaned: false,
       updated_keep_transaction: true,
-      deleted: false,
+      deleted: null,
+      deletion_status: "indeterminate",
       partial: true,
       error: expect.stringContaining("Network timeout"),
     });
+    expect(payload.note).toContain("The kept transaction was updated.");
+    const unpatched = await handler({ keep_transaction_id: 77, delete_transaction_id: 9001 });
+    expect(parseMcpResponse(unpatched.content[0]!.text)).toMatchObject({
+      updated_keep_transaction: false, partial: true,
+      note: expect.stringContaining("No patch was applied. Deletion was not confirmed. Inspect both transaction IDs"),
+    });
 
-    // audit log has UPDATED entry and DELETE_FAILED entry
+    // Both timeouts are uncertain, only the first call updated the kept row.
     const actions = logAuditSpy.mock.calls.map(([entry]) => entry.action);
     expect(actions).toContain("UPDATED");
-    expect(actions).toContain("DELETE_FAILED");
+    expect(actions.filter(a => a === "MUTATION_INDETERMINATE")).toHaveLength(2);
+    expect(logAuditSpy.mock.calls.at(-1)?.[0].summary).toContain("77 unchanged");
   });
 
   // --- PR B: workflow-contract residuals (never name an unregistered tool) ---

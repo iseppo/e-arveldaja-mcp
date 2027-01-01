@@ -528,6 +528,53 @@ describe("buildAnnualReportData", () => {
       { id: "Other", amount: 17 }] };
   const taxonomy = { version: "2025", mappings: [{ id: "assets", concept: "Assets" }, { id: "revenue", concept: "Revenue" },
     { id: "bank", concept: "Cash" }], details: [{ id: "bank", parent: "current_assets", accounts: [1020] }] };
+  it("accepts spreadsheet rows and keeps review notes only for identical underlying postings", async () => {
+    const run = (journals: Journal[], reviews?: unknown[]) => buildAnnualReportData(createApi(journals), 2025,
+      undefined, undefined, worksheetSchema.parse({
+        differences_only: true, taxonomy,
+        previous: { ...previous, rows: "id\tamount\nassets\t150,00\nrevenue\t20" },
+        rik: { ...rik, rows: "id\tamount\tcomparative\nRevenue\t59\t20\nAssets\t220\t150", reviews,
+          emtak: "code\tamount\n01234\t59" },
+        preparation: { company: "Test Co", from: rik.from, to: rik.to, confirmed: true,
+          balances: "account_id\tclosing_eur\tevidence\n1020\t219,99\tBank" },
+      }));
+    const first = await run(makeM20BaseJournals());
+    expect(first).not.toHaveProperty("worksheet");
+    expect(first).toMatchObject({ view: "differences_only", balances: [{ difference_eur: -0.01 }],
+      explanation: { emtak: { total_eur: 59 } } });
+    const queue = first.review_queue as import("./annual-report.js").AnnualDifferences["review_queue"];
+    const review_id = queue.items.find(row => row.id === "Revenue")!.review_id;
+    const reviews = [{ review_id, category: "other", reason: "Pending", evidence: "File" }];
+    expect(await run(makeM20BaseJournals(), reviews)).toMatchObject({ review_queue: { owner_explained: 1 } });
+    const changed = makeM20BaseJournals();
+    changed[3].id = 9090;
+    expect(await run(changed, reviews)).toMatchObject({ review_queue: { owner_explained: 0, stale_reviews: [review_id] } });
+    const moved = makeM20BaseJournals();
+    moved[3].postings[1].accounts_dimensions_id = 900;
+    expect(await run(moved, reviews)).toMatchObject({ review_queue: { owner_explained: 0 } });
+  });
+  it("pages both sides of zero-net activity, rejecting missing or stale cursors", async () => {
+    const journals = Array.from({ length: 52 }, (_, i) => makeJournal("2025-03-01", [
+      makePosting(1020, i % 2 ? "D" : "C", 10), makePosting(3100, i % 2 ? "C" : "D", 10),
+    ], { id: 100 + i, registered: true }));
+    const run = async (row: string, offset = 0, fingerprint?: string) => {
+      const report = await buildAnnualReportData(createApi(journals), 2025, undefined, undefined,
+        { postings: { row, offset, fingerprint } });
+      return report.worksheet as AnnualReportWorksheet;
+    };
+    const first = await run("revenue");
+    const page = (sheet: AnnualReportWorksheet) => sheet.rows.find(r => r.id === "revenue")!.movements!.page!;
+    expect(first.preparation.inventory[0].accounts[0]).toMatchObject({ account_id: 1020, closing_eur: 0 });
+    expect(page(first).items).toHaveLength(50);
+    expect(page(first).next_offset).toBe(50);
+    const next = page(await run("revenue", 50, page(first).fingerprint));
+    expect(next.next_offset).toBeNull();
+    expect(next.items.map(i => i.eur)).toEqual([-10, 10]);
+    await expect(run("revenue", 50)).rejects.toThrow(/fingerprint/);
+    await expect(run("net_profit")).rejects.toThrow(/sum_of/);
+    journals[0].id = 12345;
+    await expect(run("revenue", 50, page(first).fingerprint)).rejects.toThrow(/fingerprint/);
+  });
   it("compares documented balances once per account and keeps management text sandboxed", async () => {
     const preparation = { company: "Test Co", from: rik.from, to: rik.to, confirmed: true,
       balances: [{ account_id: 1020, closing_eur: 219.99, evidence: "December statement" }],

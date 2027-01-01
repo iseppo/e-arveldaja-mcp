@@ -48,6 +48,13 @@ describe("EMTAK review", () => {
     [makePosting(3100, n < 0 ? "D" : "C", Math.abs(n)), makePosting(1200, n < 0 ? "C" : "D", Math.abs(n))],
     { operation_type: "SALE_INVOICE", operations_id: id, id: 100 + id });
   const api = { products: { listAll: async () => [{ id: 2, emtak_code: "12345" }] } } as unknown as ApiContext;
+  it("keeps offsetting unassigned invoice lines and manual postings visible", async () => {
+    const report = await revenueReview(api, {}, [invoice(1,100,1), invoice(2,100,2,"CREDIT-INVOICE")],
+      [journal(1,100), journal(2,-100), { ...journal(3,25), operation_type: "MANUAL" },
+        { ...journal(4,-25), operation_type: "MANUAL" }], new Set([3100]), 0);
+    expect(report).toMatchObject({ unclassified_lines_eur: 0, other_journals_eur: 0,
+      unclassified_line_count: 2, unclassified_absolute_eur: 200, other_journal_count: 2, other_absolute_eur: 50 });
+  });
   it("ties invoices and positive credit notes to revenue, separates hints and manual entries", async () => {
     const report = await revenueReview(api, { products: [{ product_id: 1, code: "6201" }] },
       [invoice(1,100,1), invoice(2,20,1,"CREDIT-INVOICE"), invoice(3,10,2)],

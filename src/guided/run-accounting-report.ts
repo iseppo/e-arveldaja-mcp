@@ -103,12 +103,18 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full",
       // JSON bounds the final wire encoding. Reserve space for next_offset
       // and the optional fresh-cache envelope, counting the sandbox markers.
       const budget = RESPONSE_BUDGETS[detail === "compact" ? "normal" : "detail"].hard;
+      const crowded = () => Buffer.byteLength(JSON.stringify({ ...page, findings: page.findings.slice(0, 1) })) + 512 > budget;
       // The questions repeat holder evidence from the paged findings.
       // Retain the largest holder, count and first_finding in a crowded
       // summary. The evidence page still ranks up to ten per account.
-      if (page.questions.some(q => q.holders) &&
-          Buffer.byteLength(JSON.stringify({ ...page, findings: page.findings.slice(0, 1) })) + 512 > budget) {
+      if (page.questions.some(q => q.holders) && crowded()) {
         for (const q of page.questions) if (q.holders) q.holders = q.holders.slice(0, 1);
+      }
+      // Preserve the first finding and its evidence. A shortened snapshot
+      // could falsely resolve findings, so fall back to check-only as a unit.
+      if (page.annual_review?.checkpoint?.findings && crowded()) {
+        const { scope, checks } = page.annual_review.checkpoint;
+        page.annual_review = { ...page.annual_review, checkpoint: {scope, checks}, finding_checkpoint_omitted: "retry_full" };
       }
       let bytes = Buffer.byteLength(JSON.stringify({ ...page, findings: [] })) + 512;
       const cut = page.findings.findIndex((row, i) => {
@@ -169,6 +175,10 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full",
       };
     }
     case "aging":
+      if (value.balance_progress) return {
+        report: "aging", as_of_date: value.as_of_date, balance_progress: value.balance_progress,
+        warnings: value.balance_warnings,
+      };
       return {
         report: "aging",
         as_of_date: value.as_of_date,
@@ -178,7 +188,8 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full",
     case "month_end":
       return {
         report: "month_end",
-        ...(value.open_balances ? { open_balances: value.open_balances } : {}),
+        ...(value.balance_progress ? { balance_progress: value.balance_progress }
+          : value.open_balances ? { open_balances: value.open_balances } : {}),
         earlier_unconfirmed_in_year: value.earlier_unconfirmed_in_year,
         emta_cit_double_expense: value.emta_cit_double_expense,
         year_end_hint: value.year_end_hint,
@@ -231,6 +242,7 @@ const approvedReport = z.object({
 }).strict();
 
 interface ReportArgs {
+  balance_handle?: string;
   annual_review?: AnnualReviewInput;
   coverage?: "sample" | "complete";
   coverage_handle?: string;
@@ -282,6 +294,7 @@ export function registerRunAccountingReportTool(
       date_from: z.string().optional().describe("Period start (YYYY-MM-DD). Required for profit_and_loss; optional for trial_balance."),
       date_to: z.string().optional().describe("Period end / balance date (YYYY-MM-DD). balance_sheet defaults to today; trial_balance without it counts every posting (period.to=\"unbounded\")."),
       as_of_date: z.string().optional().describe("aging only: cutoff date (YYYY-MM-DD, default today)."),
+      balance_handle: z.string().uuid().optional().describe("aging or month_end only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required."),
       month: z.string().optional().describe("month_end only: month (YYYY-MM)."),
       detail: z.enum(["compact", "full"]).optional().describe("compact caps lists, full returns every line. year_check pages both modes."),
       fresh: z.boolean().optional().describe("Clear the active connection's cached API/reference data before computing (use after web UI changes)."),
@@ -289,6 +302,10 @@ export function registerRunAccountingReportTool(
     { ...readOnly, title: "Run Accounting Report" },
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
+      const balanceRead = args.report === "aging" || args.report === "month_end";
+      if (args.balance_handle && !balanceRead) {
+        return textResult({ error: "balance_handle requires aging or month_end.", category: "invalid_report_options" }, true);
+      }
       const evidence = args.evidence_finding_id !== undefined;
       if (args.report !== "year_check" && (args.annual_review || args.coverage || args.coverage_handle || args.coverage_batch_size != null ||
         evidence || args.evidence_offset != null || args.evidence_fingerprint)) {
@@ -335,13 +352,14 @@ export function registerRunAccountingReportTool(
       }
       // Active-connection scope, like clear_cache's default: a guided user
       // refreshing one company's report must not drop the other companies' caches.
-      const refresh = args.fresh || args.coverage === "complete";
+      const refresh = args.fresh || args.coverage === "complete" || balanceRead;
       const activeConnectionIndex = refresh ? options.getActiveConnectionIndex?.() : undefined;
       const cacheClear = refresh
         ? clearRuntimeCaches(activeConnectionIndex !== undefined ? { connectionIndex: activeConnectionIndex } : {})
         : undefined;
       const outcome = await operations.run({
         report: args.report as AccountingReportResult["report"],
+        balanceHandle: args.balance_handle,
         year: args.year,
         annualReview: args.annual_review, coverage: args.coverage, coverageHandle: args.coverage_handle,
         readPage: evidence || args.offset !== undefined, coverageBatchSize: args.coverage_batch_size,

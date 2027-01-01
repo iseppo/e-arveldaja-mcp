@@ -32,7 +32,7 @@ import { gainsMethodFromFileName, lightyearAccountFromFileName, statementPeriodF
 import { resolveFinancialYearContaining } from "./annual-report.js";
 import { registerLightyearDistributions } from "./lightyear-distributions.js";
 import { registerLightyearFxRevaluation } from "./lightyear-fx-revaluation.js";
-import { simulateMonth, simulateMonthSchema } from "./lightyear-month-simulation.js";
+import { simulateMonth, simulateMonthSchema, simulateYearSchema } from "./lightyear-month-simulation.js";
 import { mcpPayloadBytes, RESPONSE_BUDGETS } from "../response-budget.js";
 import { renderPortfolioTicker, sandboxResultRow } from "./lightyear-payloads.js";
 import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, outstanding, planErrorResult, readActivity, readCsvSnapshot, readSource, resolvedDimension, runOf, type LightyearToolDeps } from "./lightyear-support.js";
@@ -630,7 +630,7 @@ export function registerLightyearTools(
       file_path: z.string().optional().describe(`AccountStatement path/base64 input. ${INLINE_INPUT_LIMIT_NOTE} Provide exactly one of file_path, file_ref or mcp_activity.`),
       file_ref: z.string().optional().describe("Opaque Lightyear AccountStatement file reference."),
       mcp_activity: activitySchema.optional().describe("Instead of the file: the whole history from 2020-01-01, or the simulation period with simulate_month or simulate_year."),
-      simulate_year: simulateMonthSchema.optional().describe("Read-only annual comparison of entries, financial results and investment cost before revaluation. Set mcp_activity.from and through to the full financial year, booked_through to today UTC. Supply the preceding day's opening lots and USD balances. Add closing with full history for cash and quantities. Omit simulate_month and compare_cost_methods."),
+      simulate_year: simulateYearSchema.optional().describe("Read-only annual comparison of entries, financial results and investment cost before revaluation. Set mcp_activity.from and through to the full financial year, booked_through to today UTC. Supply the preceding day's opening lots and USD balances. Add closing with full history for cash and quantities. Omit simulate_month and compare_cost_methods."),
       simulate_month: simulateMonthSchema.optional().describe("Read-only simulation from fresh MCP pages for one month or a from/through window within it. Supply the preceding day's opening lots and USD balances. Compares registered postings and investment cost. Add closing with full history for cash and quantities. No confirmation or booking. Omit compare_cost_methods."),
       compare_cost_methods: costComparisonSchema.optional().describe("Before a change of method: compare FIFO and weighted average over a complete history from the first purchase. Needs mcp_activity or the original file with the dates in its name, not base64. Kept USD is valued with ECB rates. Returns only this comparison and refuses incomplete history."),
     },
@@ -641,7 +641,7 @@ export function registerLightyearTools(
         return planErrorResult("lightyear_activity_review", (failure ? `${failure.code}: ${failure.reason} ` : "") + "Omit files. " + activityHelp);
       }
       if (simulate_month !== undefined || simulate_year !== undefined) {
-        const options = simulateMonthSchema.safeParse(simulate_year ?? simulate_month);
+        const options = simulate_year !== undefined ? simulateYearSchema.safeParse(simulate_year) : simulateMonthSchema.safeParse(simulate_month);
         const refused = (reason: string) => planErrorResult("lightyear_simulation_refused", reason);
         if (simulate_month !== undefined && simulate_year !== undefined) return refused("Choose only one simulation period.");
         if (!activity || !activityInput || !activity_ref || !options.success || compare_cost_methods !== undefined)

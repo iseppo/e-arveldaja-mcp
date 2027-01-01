@@ -137,9 +137,8 @@ export function reviewedDocumentDigest(journal: Journal) {
   return sha([journal.parent_id, journal.currency_rate, rates, brokerDigest(journal)]);
 }
 
-/** Recheck the documents used to resolve a historical conflict, including non-cash corrections. */
-export function reviewedLedgerDigest(journals: readonly Journal[], scope: AccountScope, day: string,
-  target: { investment_account: number; investment_dimension_id?: number | null; closed_period?: ClosedPeriodProof; account_digest?: string; reporting_method?: string }) {
+interface ReviewedTarget { investment_account: number; investment_dimension_id?: number | null; closed_period?: ClosedPeriodProof; account_digest?: string; reporting_method?: string }
+export function reviewedDocuments(journals: readonly Journal[], scope: AccountScope, day: string, target: ReviewedTarget) {
   const dimension = target.investment_dimension_id ?? null;
   const documents = new Set<Journal>(), children = new Map<number, Journal[]>();
   for (const j of journals) {
@@ -158,6 +157,13 @@ export function reviewedLedgerDigest(journals: readonly Journal[], scope: Accoun
   // A later reversal can have only result postings. Include all active descendants,
   // irrespective of listing order, without changing existing review fingerprints.
   for (const journal of documents) for (const child of children.get(journal.id!) ?? []) documents.add(child);
+  return documents;
+}
+
+/** Recheck the documents used to resolve a historical conflict, including non-cash corrections. */
+export function reviewedLedgerDigest(journals: readonly Journal[], scope: AccountScope, day: string, target: ReviewedTarget) {
+  const dimension = target.investment_dimension_id ?? null;
+  const documents = reviewedDocuments(journals, scope, day, target);
   const closed = target.closed_period;
   return sha([scope.lightyear_account, scope.broker_account, scope.broker_dimension_id, day, target.investment_account, dimension,
     [...documents].map(reviewedDocumentDigest).sort(), ...closed ? [target.account_digest, target.reporting_method, closed.activity_sha256, closed.allocation_sha256,

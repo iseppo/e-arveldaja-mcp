@@ -1761,6 +1761,8 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
 
   it("reports an EMTA JTM expensed on 5830 while 2655 is open, as a warning and an unbooked correction", async () => {
     const accounts = [
+      makeAccount(1210, "D", "Varad", "Ostjate arved"),
+      makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
       makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
       makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
       makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),
@@ -1784,6 +1786,8 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
 
   it("carries a December EMTA finding into January until corrected or the books are closed", async () => {
     const accounts = [
+      makeAccount(1210, "D", "Varad", "Ostjate arved"),
+      makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
       makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
       makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
       makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),
@@ -1828,7 +1832,7 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect((await run("2026-12", { accounts, journals: [...journals, close] })).summary.ready_to_close).toBe(false);
   });
 
-  it("reads postings only when the window has a registered EMTA journal, and turns a read failure into a warning", async () => {
+  it("skips reading postings for a draft-only month and reports a failed EMTA journal read", async () => {
     const checklistFor = (api: ApiContext) => {
       const registerTool = vi.fn<(name: string, config: unknown, callback: unknown) => unknown>();
       registerFinancialStatementTools({ registerTool } as unknown as Parameters<typeof registerFinancialStatementTools>[0], api);

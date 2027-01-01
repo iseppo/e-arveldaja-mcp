@@ -3,7 +3,7 @@ import { ConnectionSwitchInterruptedError } from "../connection-safety.js";
 import { account, ledger } from "../__fixtures__/year-check.js";
 import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import type { ApiContext } from "../tools/crud/shared.js";
-import { annualInvoiceBalances, loadCutoffBooks, mergeControlTransaction, reconstructInvoices, renderCutoff } from "./invoice-cutoff.js";
+import { annualInvoiceBalances, loadCutoffBooks, mergeControlTransaction, reconstructInvoices, renderCutoff, type BalanceRead } from "./invoice-cutoff.js";
 import { computeAgingBuckets } from "../tools/aging-analysis.js";
 import { checkInvoices } from "./year-check/invoices.js";
 import { createReportingOperations } from "./operations.js";
@@ -39,6 +39,209 @@ function books(sales = true) {
     ...transactions.map(t => entry(t.id! + 200, sales ? 1020 : account, sales ? account : 1020, t.amount, "TRANSACTION", t.id!, t.date))] };
 }
 describe("dated invoice control ledger", () => {
+  it.each([100, 101])("keeps the other partner verified when the first of %i payments has no allocations", async count => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(today + "T12:00:00Z"));
+    try {
+      const tx = Array.from({ length: count }, (_, i) => {
+        const row = payment(i + 1, 1, date, false);
+        if (i === 0) row.items = [];
+        else { row.clients_id = 13; row.items![0].relation_id = 2; }
+        return row;
+      });
+      const invoices = [{ ...purchase, gross_price: 1 }, { ...purchase, id: 2, number: "O2", clients_id: 13,
+        gross_price: count - 1 + 40, payment_status: "PARTIALLY_PAID" }];
+      const journals = [...invoices.map(inv => ({ ...entry(2000 + inv.id!, 5100, ap, inv.gross_price, "PURCHASE_INVOICE", inv.id!),
+        clients_id: inv.clients_id })), ...tx.map(t => ({ ...entry(t.id!, ap, 1020, t.amount, "TRANSACTION", t.id!), clients_id: t.clients_id }))];
+      const get = vi.fn(async (id: number) => tx[id - 1]);
+      const api = { journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
+        readonly: { getAccounts: async () => accounts }, transactions: { listAll: async () => tx.map(t => ({ ...t, items: undefined })), get },
+        purchaseInvoices: { listAll: async () => invoices } } as unknown as ApiContext;
+      const ops = createReportingOperations(api, false);
+      for (const report of ["month_end", "aging"] as const) {
+        get.mockClear();
+        const run = (balanceHandle?: string) => ops.run({ report, month: "2026-12", asOfDate: end, balanceHandle });
+        let output = await run();
+        if (count > 100) {
+          expect(output).toMatchObject({ value: { balance_progress: { verified: 99, unverified: 1, remaining: 1 } } });
+          if (!output.ok || !("balance_progress" in output.value)) throw new Error("Missing progress");
+          output = await run(output.value.balance_progress!.balance_handle);
+        }
+        const summary = { verified_open: 40, total_open: null, unresolved_partners: 1 };
+        const warnings = expect.arrayContaining([expect.stringContaining("payment #1 (missing allocations)")]);
+        expect(output).not.toHaveProperty("value.balance_progress");
+        expect(output).toMatchObject({ ok: true, value: report === "month_end"
+          ? { warnings, summary: { ready_to_close: false }, open_balances: { payables: summary } }
+          : { payables: { warnings, cutoff: { summary, unverified: { count: 1, rows: [{ invoice_id: 1 }] } } } } });
+        expect(get).toHaveBeenCalledTimes(count);
+      }
+    } finally { vi.useRealTimers(); }
+  });
+  it("resumes through 429 and a mismatch, renewing expiry only on verified progress", async () => {
+    const tx = Array.from({ length: 205 }, (_, i) => payment(i + 1, 1, date, false));
+    const journals = tx.map(t => entry(t.id!, ap, 1020, t.amount, "TRANSACTION", t.id!));
+    const get = vi.fn(async (id: number) => tx[id - 1]);
+    const list = vi.fn(async () => journals);
+    const api = { journals: { listAllWithPostings: list }, readonly: { getAccounts: async () => accounts },
+      transactions: { listAll: async () => tx.map(t => ({ ...t, items: undefined })), get } } as unknown as ApiContext;
+    const run = async (handle?: string, scope = "aging") => {
+      const read: BalanceRead = { scope, handle };
+      const warnings: string[] = [];
+      const result = await loadCutoffBooks(api, null, [purchase], undefined, warnings, read);
+      return { result, warnings, progress: read.progress };
+    };
+    get.mockRejectedValueOnce(Object.assign(new Error(), { status: 429 }));
+    const limited = await run();
+    expect(limited).toMatchObject({ result: undefined, progress: { status: "pending", verified: 4, remaining: 201 } });
+    expect(limited.warnings.join(" ")).toContain("Wait for the cooldown");
+    expect(get).toHaveBeenCalledTimes(5);
+    list.mockRejectedValueOnce({ status: 429 }).mockRejectedValueOnce({ status: 429 });
+    const wrong = await run(limited.progress!.balance_handle, "other");
+    expect(wrong.progress).toEqual({ status: "restart_required", total: 0, verified: 0, remaining: 0 });
+    const held = await run(limited.progress!.balance_handle);
+    expect(held.progress).toEqual(limited.progress);
+    expect(held.result).toBeUndefined();
+    expect(held.warnings.join(" ")).toContain("Wait for the cooldown");
+    const next = await run(limited.progress!.balance_handle);
+    expect(next.progress).toMatchObject({ status: "pending", verified: 104, remaining: 101 });
+    expect(next.progress!.balance_handle).not.toBe(limited.progress!.balance_handle);
+    expect(get.mock.calls[5]).toEqual([1]);
+    get.mockResolvedValueOnce({ ...tx[104], amount: 99 });
+    const mismatch = await run(next.progress!.balance_handle);
+    expect(mismatch).toMatchObject({ result: undefined, progress: { status: "pending", verified: 203, unverified: 1, remaining: 1 } });
+    const complete = await run(mismatch.progress!.balance_handle);
+    expect(complete.result?.unverifiedDetails).toBe(1);
+    expect(complete.warnings.join(" ")).toContain("payment #105 (payment mismatch)");
+    get.mockRejectedValueOnce({ status: 503 });
+    const transient = await run();
+    expect(transient.progress).toMatchObject({ verified: 99, remaining: 106 });
+    const missed = await run(transient.progress!.balance_handle);
+    expect(missed.progress).toMatchObject({ verified: 199, remaining: 6 });
+    // The response carrying the rotated handle was lost. Resume with its predecessor.
+    const recovered = await run(transient.progress!.balance_handle);
+    expect(recovered.result?.unverifiedDetails).toBeUndefined();
+    expect(recovered.result?.transactions.every(t => t.items?.length)).toBe(true);
+    expect((await run(missed.progress!.balance_handle)).progress?.status).toBe("restart_required");
+    const start = performance.now();
+    const now = vi.spyOn(performance, "now").mockReturnValue(start);
+    try {
+      const first = await run();
+      now.mockReturnValue(start + 25 * 60_000);
+      const second = await run(first.progress!.balance_handle);
+      now.mockReturnValue(start + 40 * 60_000);
+      list.mockRejectedValueOnce({ status: 429 });
+      expect((await run(second.progress!.balance_handle)).progress).toEqual(second.progress);
+      now.mockReturnValue(start + 56 * 60_000);
+      const expired = await run(second.progress!.balance_handle);
+      expect(expired).toMatchObject({ result: undefined, progress: { status: "restart_required" } });
+      expect(expired.warnings.join(" ")).toContain("expired");
+    } finally { now.mockRestore(); }
+  });
+  it("verifies 101 payments across pages and rejects changed or reused handles before reading details", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(today + "T12:00:00Z"));
+    try {
+      const payments = Array.from({ length: 101 }, (_, i) => payment(i + 1, i < 100 ? 9 : 100, i < 100 ? date : later, false));
+      const headers: Transaction[] = payments.map(t => ({ ...t, items: undefined }));
+      const journals = [entry(1000, 5100, ap, 1000, "PURCHASE_INVOICE", 1),
+        ...payments.map(t => entry(t.id! + 200, ap, 1020, t.amount, "TRANSACTION", t.id!, t.date))];
+      const get = vi.fn(async (id: number) => payments[id - 1]);
+      const api = { journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
+        readonly: { getAccounts: async () => accounts }, transactions: { listAll: async () => headers, get },
+        purchaseInvoices: { listAll: async () => [purchase] } } as unknown as ApiContext;
+      const ops = createReportingOperations(api, false);
+      const warnings: string[] = [];
+      expect(await loadCutoffBooks(api, null, [purchase], undefined, warnings)).toBeUndefined();
+      expect(warnings.join(" ")).toMatch(/101 payments.*full history.*run_accounting_report.*balance_handle/);
+      expect(get).not.toHaveBeenCalled();
+      const check = (balanceHandle?: string) => ops.run({ report: "month_end", month: "2026-12", balanceHandle });
+      const first = await check();
+      expect(first).toMatchObject({ ok: true, value: {
+        balance_progress: { status: "pending", total: 101, verified: 100, remaining: 1, balance_handle: expect.any(String) },
+        summary: { ready_to_close: false, balance_verification: "not_performed" } } });
+      expect(first).not.toHaveProperty("value.open_balances");
+      if (!first.ok || first.value.report !== "month_end") throw new Error("Missing month report");
+      const handle = first.value.balance_progress!.balance_handle!;
+      const restart = { ok: true, value: { balance_progress: { status: "restart_required", verified: 0 } } };
+      expect(await ops.run({ report: "aging", asOfDate: end, balanceHandle: handle })).toMatchObject(restart);
+      const other = createReportingOperations({ ...api }, false);
+      expect(await other.run({ report: "month_end", month: "2026-12", balanceHandle: handle })).toMatchObject(restart);
+      const originalApi = api.transactions;
+      api.transactions = { ...originalApi } as ApiContext["transactions"];
+      expect(await check(handle)).toMatchObject(restart);
+      api.transactions = originalApi;
+      journals[0].effective_date = "2026-12-24";
+      expect(await check(handle)).toMatchObject(restart);
+      journals[0].effective_date = date;
+      headers[100].date = "2027-01-20";
+      expect(await check(handle)).toMatchObject(restart);
+      headers[100].date = later;
+      expect(get).toHaveBeenCalledTimes(100);
+      const parallel = await Promise.all([check(handle), check(handle)]);
+      expect(parallel).toContainEqual(expect.objectContaining({ ok: true, value: expect.objectContaining({
+        open_balances: expect.objectContaining({ payables: expect.objectContaining({ total_open: 100 }) }) }) }));
+      expect(parallel.filter(r => r.ok && r.value.report === "month_end" && r.value.balance_progress?.status === "restart_required")).toHaveLength(1);
+      expect(await check(handle)).toMatchObject(restart);
+      expect(get).toHaveBeenCalledTimes(101);
+    } finally { vi.useRealTimers(); }
+  });
+  it("holds the month for a partnerless opening prepayment while preserving the verified invoice balance", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(today + "T12:00:00Z"));
+    try {
+      const data = books(false);
+      data.accounts = [...accounts, account(1320, "Ettemaksed tarnijatele", "Varad")];
+      data.journals.unshift({ ...entry(301, 1320, 1020, 100, "INITIAL", 1, "2026-01-01"), clients_id: undefined });
+      const api = { journals: { listAll: async () => data.journals, listAllWithPostings: async () => data.journals },
+        readonly: { getAccounts: async () => data.accounts }, transactions: { listAll: async () => data.transactions },
+        purchaseInvoices: { listAll: async () => [purchase] } } as unknown as ApiContext;
+      const ops = createReportingOperations(api, false);
+      const summary = { total_open: 700, prepayment_gap_partners: 1, unresolved_partners: 0 };
+      const warnings = expect.arrayContaining([expect.stringContaining("prepayment_gaps")]);
+      expect(await ops.run({ report: "month_end", month: "2026-12" })).toMatchObject({
+        ok: true, value: { warnings, open_balances: { payables: summary }, summary: { ready_to_close: false } } });
+      expect(await ops.run({ report: "aging", asOfDate: end })).toMatchObject({
+        ok: true, value: { payables: { warnings, cutoff: { summary } } } });
+      data.journals[0].clients_id = 12;
+      expect(await ops.run({ report: "month_end", month: "2026-12" })).toMatchObject({
+        ok: true, value: { summary: { ready_to_close: true }, open_balances: { payables: { total_open: 700 } } } });
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(["invoice", "journal", "opening"])("does not bypass historical checks with only a malformed %s date", async kind => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(today + "T12:00:00Z"));
+    try {
+      const bad = "2026-13-01";
+      const journals = kind === "invoice" ? [] : [entry(1, 5100, ap, 22, kind === "opening" ? "INITIAL" : "ENTRY", 1, bad)];
+      const api = { journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
+        readonly: { getAccounts: async () => accounts }, transactions: { listAll: async () => [] },
+        purchaseInvoices: { listAll: async () => kind === "invoice" ? [{ ...purchase, journal_date: bad }] : [] } } as unknown as ApiContext;
+      expect(await createReportingOperations(api, false).run({ report: "month_end", month: "2026-12" })).toMatchObject({
+        ok: true, value: { open_balances: { payables: { total_open: null, unresolved_partners: 1 } }, summary: { ready_to_close: false } } });
+    } finally { vi.useRealTimers(); }
+  });
+  it("flags both manual control balances without invoice headers at the same year, month and aging cutoff", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(today + "T12:00:00Z"));
+    try {
+      const journals = [entry(1, ar, 3100, 715, "ENTRY", 1), entry(2, 5100, ap, 338, "ENTRY", 2)];
+      const list = async () => [];
+      const api = { journals: { listAll: async () => journals.map(j => ({ ...j, postings: [] })), listAllWithPostings: async () => journals,
+        get: async (id: number) => journals.find(j => j.id === id) },
+        readonly: { getAccounts: async () => accounts, getAccountDimensions: list, getBankAccounts: list,
+          getInvoiceInfo: async () => ({ invoice_company_name: "Näidis OÜ" }) },
+        clients: { listAll: list }, transactions: { listAll: list }, saleInvoices: { listAll: list }, purchaseInvoices: { listAll: list } } as unknown as ApiContext;
+      const ops = createReportingOperations(api, true);
+      const year = await loadYearCheck(api, { year: 2026, coverage: "complete" }, true, today);
+      const balance = (ledger: number) => ({ as_of_date: end, total_open: null, ledger, unresolved_partners: 1 });
+      const sides = { receivables: balance(715), payables: balance(338) };
+      expect(year.open_balances).toMatchObject(sides);
+      expect(await ops.run({ report: "month_end", month: "2026-12" })).toMatchObject({
+        ok: true, value: { open_balances: sides, summary: { ready_to_close: false } } });
+      expect(await ops.run({ report: "aging", asOfDate: end })).toMatchObject({ ok: true, value: {
+        receivables: { cutoff: { summary: sides.receivables } }, payables: { cutoff: { summary: sides.payables } } } });
+    } finally { vi.useRealTimers(); }
+  });
   it("only withholds an overpaid balance if the excess was already present at cutoff", () => {
     const data = books();
     const check = () => reconstructInvoices(data, [sale()], true, end, undefined, today)!;
@@ -234,11 +437,18 @@ describe("dated invoice control ledger", () => {
       expect(sales[0].settlements).toBeUndefined();
       expect(final.open_balances).toMatchObject({ receivables: { total_open: 100000 }, payables: { total_open: 0 } });
       const ops = createReportingOperations(api, true);
-      // The one-shot report cannot issue 102 additional calls. It falls back
-      // to a list report. With two links already supplied it fits exactly.
-      expect(await ops.run({ report: "aging", asOfDate: end })).toMatchObject({ ok: true, value: {
-        payables: { cutoff: undefined, warnings: expect.arrayContaining([expect.stringContaining("100 additional reads")]) } } });
-      expect(getSale).toHaveBeenCalledTimes(101);
+      const age = await ops.run({ report: "aging", asOfDate: end });
+      expect(age).toMatchObject({ ok: true, value: {
+        balance_progress: { status: "pending", total: 102, verified: 100, remaining: 2 },
+        payables: { cutoff: undefined, warnings: expect.arrayContaining([expect.stringContaining("balance_handle")]) } } });
+      if (!age.ok || age.value.report !== "aging") throw new Error("Missing aging report");
+      expect(getSale).toHaveBeenCalledTimes(201);
+      expect(await ops.run({ report: "aging", asOfDate: end, balanceHandle: age.value.balance_progress!.balance_handle }))
+        .toMatchObject({ ok: true, value: {
+          receivables: { cutoff: { summary: { total_open: 100000 } } },
+          payables: { cutoff: { summary: { total_open: 0 } } } } });
+      expect(getSale).toHaveBeenCalledTimes(202);
+      expect(getPurchase).toHaveBeenCalledTimes(2);
       sales[1].settlements = [];
       sales[2].settlements = [];
       expect(await ops.run({ report: "month_end", month: "2026-12" })).toMatchObject({ ok: true, value: {

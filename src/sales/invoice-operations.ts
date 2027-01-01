@@ -887,7 +887,17 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         if (!mayCreate) this.api.clients.invalidateListCache();
         resolved = await this.resolveInvoiceClient(clientInput, mayCreate);
       }
-      catch (error) { recovery.abandonDefinitive(reservation); throw error; }
+      catch (error) {
+        recovery.abandonDefinitive(reservation);
+        if (isRecord(error) && error.code === "client_readback_failed" && error.created === true) {
+          const id = error.created_object_id;
+          const known = typeof id === "number" && Number.isSafeInteger(id) && id > 0;
+          return fail("client_readback_failed",
+            `Customer${known ? " #" + id : ""} was created but could not be verified. No invoice was submitted. Inspect the customer before continuing. Do not retry creation.`,
+            "never", { mutationOccurred: true, ...(known ? { mutatedObjects: [{ type: "client", id }] } : {}) });
+        }
+        throw error;
+      }
       if (resolved.status === "would_create" || (resolved.status === "existing" && resolved.clients_id !== reviewedClient)) {
         recovery.abandonDefinitive(reservation);
         return fail("plan_drift", "The customer resolution changed. Prepare and review the buyer again. Nothing was written.");

@@ -12,14 +12,14 @@ import { roundMoney, effectiveGross, eurGross, isSaleCreditNote } from "../money
 import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
-import { loadCutoffBooks, reconstructInvoices, type Cutoff } from "../reporting/invoice-cutoff.js";
+import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalanceProgress, type Cutoff } from "../reporting/invoice-cutoff.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import type { ToolExposureConfig } from "../config.js";
 import { todayInTallinn } from "../local-date.js";
 import { daysPastDue, getMonthLastDay } from "../date-utils.js";
-import { parseStrictMonth, validateOptionalStrictDate, validateOptionalStrictDateRange } from "../strict-date.js";
+import { isStrictDate, parseStrictMonth, validateOptionalStrictDate, validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
 import { closingProfitAndLossAccountIds, isYearEndClosingJournal } from "../year-end-closing-journal.js";
 import { resolveCalculatedResultAccount, resolveCurrentYearProfitAccount } from "../account-resolution.js";
@@ -469,6 +469,7 @@ export async function loadMonthEndScan(
   month: string,
   enableSales: boolean,
   hintMode: "standard" | "guided" | "off" = "standard",
+  balanceHandle?: string,
 ): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; emtaBlockers: number; payrollRoutes: Map<number, PayrollRemainderRoute> }> {
   const dateFrom = `${month}-01`;
   const lastDay = getMonthLastDay(month);
@@ -482,10 +483,23 @@ export async function loadMonthEndScan(
   ]);
 
   const today = todayInTallinn();
-  const needsAging = dateTo < today && [...allSales, ...allPurchases].some(inv =>
-    !inv.is_deleted && inv.status === "CONFIRMED" && inv.journal_date <= dateTo);
+  // Even an empty invoice list can hide a manual control-account entry or
+  // an opening balance. Journal headers alone cannot rule either one out.
+  // Keep the live month on its current-status path until the last day ends.
+  const mayAffectCutoff = (date: string) => !isStrictDate(date) || date <= dateTo;
+  const hasInvoices = [...allSales, ...allPurchases].some(inv =>
+    !inv.is_deleted && inv.status === "CONFIRMED" && mayAffectCutoff(inv.journal_date));
+  const needsAging = dateTo < today && (hasInvoices || allJournals.some(j =>
+    j.registered && !j.is_deleted && mayAffectCutoff(j.effective_date)));
   const balanceWarnings: string[] = [];
-  const books = needsAging ? await loadCutoffBooks(api, enableSales ? allSales : null, allPurchases, allTx, balanceWarnings) : undefined;
+  const read: BalanceRead | undefined = hintMode === "guided"
+    ? { scope: `month_end|${dateTo}|${enableSales}`, handle: balanceHandle } : undefined;
+  if (!needsAging && read?.handle) {
+    // The target or source lists changed since the pending read.
+    read.progress = { status: "restart_required", total: 0, verified: 0, remaining: 0 };
+    balanceWarnings.push("Balance continuation no longer applies to this month. Restart without balance_handle.");
+  }
+  const books = needsAging ? await loadCutoffBooks(api, enableSales ? allSales : null, allPurchases, allTx, balanceWarnings, read) : undefined;
   const ar = enableSales ? reconstructInvoices(books, allSales, true, dateTo, dateFrom, today) : undefined;
   const ap = reconstructInvoices(books, allPurchases, false, dateTo, dateFrom, today);
   const scan = gatherMonthEndScan({
@@ -506,14 +520,17 @@ export async function loadMonthEndScan(
   const warnings = monthEndWarnings(scan, month, dateTo, today, !!ap);
   warnings.push(...balanceWarnings);
   // A list can be empty because all its partners still require review.
-  scan.balanceReviewCount = [ap, ar].reduce((count, side) => count + (side &&
-    (side.summary.total_open == null || side.summary.status_conflicts > 0) ? 1 : 0), 0);
-  if (needsAging && !books) {
+  scan.balanceReviewCount = [ap, ar].filter(side => side &&
+    (side.summary.total_open == null || side.summary.status_conflicts > 0 || side.summary.prepayment_gap_partners)).length;
+  if (books?.unverifiedDetails) scan.balanceReviewCount++;
+  if (read?.progress || (needsAging && !books)) {
     scan.balanceCheckUnavailable = true;
     warnings.push("Historical open balances could not be reconstructed. Verify invoice balances at month-end before closing.");
   }
   if (ap?.summary.control_account_gap || ar?.summary.control_account_gap) warnings.push("Missing invoice control account. Empty overdue lists do not establish a zero balance. Review open_balances.");
   if (ap?.summary.status_conflicts || ar?.summary.status_conflicts) warnings.push("Fully settled invoices still marked NOT_PAID need review. Check the full aging report for this date.");
+  if (ap?.summary.prepayment_gap_partners || ar?.summary.prepayment_gap_partners)
+    warnings.push("Prepayments need partner or journal evidence before closing. Invoice balances are separate. Check cutoff.partners[].prepayment_gaps in the full aging report.");
   if (ap && (ap.summary.unresolved_partners || ar?.summary.unresolved_partners)) {
     warnings.push("Unresolved partners excluded from overdue totals. Review the full aging report for this date.");
   }
@@ -602,6 +619,7 @@ export async function loadMonthEndScan(
     }
   }
   const extras: MonthEndChecklistExtras = {
+    ...(read?.progress && { balance_progress: read.progress }),
     ...(ap && { open_balances: { payables: ap.summary, ...(ar && { receivables: ar.summary }) } }),
     ...(earlier.length > 0 && {
       earlier_unconfirmed_in_year: {
@@ -724,6 +742,7 @@ export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: stri
 
 /** Fields month_end_close_checklist adds beside the shared month-end lists (present only when non-empty). */
 export interface MonthEndChecklistExtras {
+  balance_progress?: BalanceProgress;
   open_balances?: { payables: Cutoff["summary"]; receivables?: Cutoff["summary"] };
   earlier_unconfirmed_in_year?: { count: number; oldest_date: string; ids: number[]; ids_truncated?: true };
   emta_cit_double_expense?: EmtaCitDoubleExpenseFinding[];

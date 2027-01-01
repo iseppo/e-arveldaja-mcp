@@ -1,6 +1,6 @@
 # Aastaaruande ettevalmistamine e-arveldaja MCP-ga
 
-Versioon 0.75.0. Esimene küsimus on, kas e-arveldaja on andmed juba edastanud. Ava **Aruandlus → Majandusaasta aruannete esitamine**. Kontrolli ettevõtet, perioodi, aruande tüüpi ja edastamise aega.
+Versioon 0.78.0. Esimene küsimus on, kas e-arveldaja on andmed juba edastanud. Ava **Aruandlus → Majandusaasta aruannete esitamine**. Kontrolli ettevõtet, perioodi, aruande tüüpi ja edastamise aega.
 
 - Kui olemasoleva perioodi real on **OK**, jätka olemasoleva aruandega aruandluskeskkonnas. Enne uut edastust selgita, mis eelmisega juhtus. Andmete ülekandmine ei kinnita registrile esitamist.
 - Kui rida puudub, kontrolli ka aruandluskeskkonnas pooleli või juba esitatud aruandeid. Mõni aruanne võib olla alustatud väljaspool e-arveldajat.
@@ -22,6 +22,8 @@ Selleks sobib `run_accounting_report` kõigis tavaprofiilides.
 
 Aasta on perioodi lõppemise aasta. Lühikese esimese perioodi korral anna mõlemad kinnitatud kuupäevad. Avatud aasta tulemus on esialgne.
 
+**Suurema makseajalooga ettevõte.** Kui ühe päringuga ei saa saldosid kontrollida, kasuta `run_accounting_report` aruannet `month_end` või `aging`. See loeb korraga kuni 100 makse või tasaarvelduse üksikasjad. Kui `balance_progress.status` on `pending`, korda sama päringut ja anna `balance_handle` väärtuseks viimase vastuse `balance_progress.balance_handle`. Piirangu korral oota enne jätkamist. `restart_required` või andmete muutumise korral alusta uuesti ilma tunnuseta. `incomplete` tähendab, et tõendeid jäi puudu. Pooleliolev kontroll ei kinnita saldo õigsust.
+
 | Vastuse väli | Mida teha |
 |---|---|
 | `coverage.status = pending` | Korda sama päringut, lisa `coverage.coverage_handle` väärtus sisendisse `coverage_handle`. Jätkamiseks jäta `offset` ära. |
@@ -30,6 +32,8 @@ Aasta on perioodi lõppemise aasta. Lühikese esimese perioodi korral anna mõle
 | `complete` | Päringud on lõpetatud. Kontrolli endiselt leide, mustandeid, puudusi ja järelkontrolli ajavahemikku. |
 | `next_offset` | Järgmised leiud saad sama tunnusega, andes selle väärtuse väljale `offset`. |
 | `annual_review.checkpoint` | Anna see pärast uut täiskontrolli väljale `annual_review.previous`. `changed_checks` näitab muutunud kontrollide numbreid. Vaata ka kõiki endiselt avatud küsimusi. |
+
+Kopeeri kogu kontrollpunkt. Väljal `finding_changes` näed uusi, muutunud, kadunud, muutumatuid ja ebakindlaid leide. Kasuta järgmise lehe saamiseks `annual_review.finding_offset` väärtusena välja `next_offset`. Vaata eraldi `unresolved_checks`. Kadunud leid ei tõenda parandust. Kui `finding_checkpoint_omitted` on `retry_full`, küsi enne kontrollpunkti säilitamist täisvaadet. Üle 64 leiu või vanema kontrollpunkti puhul jääb alles kontrollide võrdlus.
 
 Server hoiab ühes protsessis kuni nelja jätkatavat lugemist. Tunnus kehtib kuni 30 minutit. Kui muutusid ainult arveread, võib loendi päis jääda samaks. Alusta pärast muudatusi alati uut kontrolli. Väliste tõendite võrdlemiseks anna andmed uuesti kaasa. Vastuseid ei salvestata raamatupidamise reegliteks.
 
@@ -89,9 +93,26 @@ Esimese vastuse `worksheet.rows` annab kasutatavad rea tunnused. Lisa kinnitatud
 
 Kasuta ettevõtte täpset nime. Töölehel on kulu negatiivne. Eelmise aasta korrigeerimisel lisa põhjus ja tõend. Vormide andmed tuleb anda tabeliridadena. PDF-ist või XBRL-ist automaatset importi pole. Toote praegune EMTAK-kood on vihje, mitte tõend ajaloolise arverea koodi kohta.
 
+### Tabelist kleepimine ja erinevuste selgitamine
+
+Tabeli võib kleepida tekstina. Kopeeri päis ja kuni 400 andmerida. Veerge eraldab tabeldusmärk. Ära kasuta tuhandete eraldajat ega valemeid. Sendid võib eraldada koma või punktiga. RIKi arvud anna täiseurodes. Kui võrdlusarv puudub, jäta viimane lahter tühjaks ja säilita seda eraldav tabeldusmärk.
+
+| Töölehe väli | Veerud järjekorras |
+|---|---|
+| `previous.rows` | `id`, `amount` |
+| `rik.rows` | `id`, `amount`, `comparative` |
+| `rik.emtak` | `code`, `amount` |
+| `preparation.balances` | `account_id`, `closing_eur`, `evidence` |
+
+Näiteks asenda ülal `rik.rows` väärtus tekstiga `"id\tamount\tcomparative\nrevenue\t52000\t49000"`. Säilita allikas, ettevõte, periood ja kinnitus. Korrigeerimised sisesta struktureeritud ridadena. Kui annad nii kinnitatud tootejaotuse kui ka vormi EMTAK-i read, võrdle iga koodi eraldi väljal `emtak.comparison`.
+
+Valik `worksheet.differences_only=true` jätab välja täielikud põhiaruanded. Vaata üle `review_queue` ja tõendilüngad. Täisvaates asub järjekord väljal `worksheet.comparison.review_queue`. Iga omaniku selgituse jaoks lisa `worksheet.rik.reviews` loendisse vastava rea `review_id`, liik `category` (rounding, reclassification, correction, missing_data või other), põhjus `reason` ja tõend `evidence`. Selgitused tuleb järgmisel korral uuesti kaasa anda. Muutunud võrdluse korral näitab `stale_reviews` aegunud tunnuseid. Selgitus ei kaota erinevust ega kinnita kannet.
+
+Algkannete vaatamiseks küsi eraldi `worksheet.postings={"row":"revenue"}`. Otsi sama rea alt `movements.page`. Järgmised kuni 50 rida saad, kui annad koos rea tunnusega kaasa `fingerprint` ja väljale `offset` väärtuse `next_offset`. Muutuse korral alusta uuesti. Koondrea allikad leiad väljal `sum_of`. Algsaldo ja aruandeaasta tulemi sulgemiskanne jäävad välja. Eelmise aasta tulemi ülekanne võib jaotamata kasumi liikumistes olla nähtav.
+
 ### Saldod, hilisemad maksed ja juhtkonna selgitused
 
-Palu näidata töölehe jaotist `preparation`. Selles on kontod, mille alg- või lõppsaldo oli vastavas bilansiosas nullist erinev. Aasta tulemit ja puuduvaid kontosid kontrolli eraldi. Lisa näiteks järgmine objekt väljale `worksheet.preparation`. Asenda näidisandmed kontrollitud andmetega.
+Palu näidata töölehe jaotist `preparation`. Selles on kontod, millel oli aasta jooksul liikumisi või mille alg- või lõppsaldo oli vastavas bilansiosas nullist erinev. Aasta tulemit ja puuduvaid kontosid kontrolli eraldi. Lisa näiteks järgmine objekt väljale `worksheet.preparation`. Asenda näidisandmed kontrollitud andmetega.
 
 ```json
 {

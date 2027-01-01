@@ -1,4 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createMcpServer } from "../server/create-server.js";
+import { TOOL_SURFACE_SETUP_INFO } from "../__fixtures__/tool-surface.js";
+import { parseToolPayload } from "../__fixtures__/mcp-response.js";
+import { resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
+import { RequestPace } from "../api-health.js";
+import type { BalanceProgress } from "../reporting/invoice-cutoff.js";
 import { makeAccount, makeJournal, makePosting } from "../__fixtures__/accounting.js";
 import { registerRunAccountingReportTool } from "./run-accounting-report.js";
 import { runWithToolProfile } from "../tool-profile.js";
@@ -31,8 +39,90 @@ function setup(api: ApiContext, enableSales = true, getActiveConnectionIndex?: (
 const parse = (r: { content: Array<{ text: string }> }) => parseMcpResponse(r.content[0]!.text) as any;
 
 describe("run_accounting_report façade", () => {
+  it("rejects a balance continuation outside the two cutoff reports", async () => {
+    const result = await setup(makeApi())({ report: "trial_balance", balance_handle: "f67126d0-263b-400d-93b0-fbe81ac30f88" });
+    expect(result.isError).toBe(true);
+    expect(parse(result).category).toBe("invalid_report_options");
+  });
+
+  it.each(["aging", "month_end"])("resumes 101 payments over MCP without publishing interim %s balances", async report => {
+    resetApiCaches();
+    const day = "2022-05-04";
+    const headers = Array.from({ length: 101 }, (_, i) => ({
+      id: 88001 + i, status: "CONFIRMED", date: i === 100 ? "2022-06-02" : day, type: "C",
+      clients_id: 12, amount: i === 100 ? 100 : 9, accounts_dimensions_id: 1, cl_currencies_id: "EUR",
+    }));
+    const lists: Record<string, unknown[]> = {
+      "/transactions": headers,
+      "/purchase_invoices": [{ id: 1, number: "P1", status: "CONFIRMED", clients_id: 12, payment_status: "PAID",
+        cl_currencies_id: "EUR", create_date: day, journal_date: day, term_days: 15, gross_price: 1000, liability_accounts_id: 2110 }],
+      "/journals": [
+        makeJournal(day, [makePosting(5100, "D", 1000), makePosting(2110, "C", 1000)],
+          { id: 78900, clients_id: 12, operation_type: "PURCHASE_INVOICE", operations_id: 1 }),
+        ...headers.map(t => makeJournal(t.date, [makePosting(2110, "D", t.amount), makePosting(1020, "C", t.amount)],
+          { id: t.id + 1000, clients_id: 12, operation_type: "TRANSACTION", operations_id: t.id })),
+      ],
+    };
+    const accounts = [makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
+      makeAccount(5100, "D", "Kulud", "Ost"), makeAccount(1020, "D", "Varad", "Pank")];
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname.replace(/^\/v1/, "");
+      calls.push((init?.method ?? "GET") + " " + path);
+      const tx = headers.find(t => path === "/transactions/" + t.id);
+      const data = tx ? { ...tx, items: [{ amount: tx.amount, accounts_id: 2110, relation_table: "purchase_invoices", relation_id: 1 }] }
+        : path === "/accounts" ? accounts : path === "/invoice_info" ? { invoice_company_name: "Näidis OÜ" }
+        : path === "/account_dimensions" || path === "/bank_accounts" ? [] : { current_page: 1, total_pages: 1, items: lists[path] ?? [] };
+      return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+    });
+    const { server } = await createMcpServer({
+      configs: [{ name: "fixture", config: { apiKeyId: "fixture", apiPublicValue: "public-fixture",
+        apiPassword: "synthetic-only", baseUrl: "https://demo-rmp-api.rik.ee/v1" } }],
+      setupInfo: TOOL_SURFACE_SETUP_INFO, toolProfile: "guided", connect: false,
+    });
+    const client = new Client({ name: "balance-continuation", version: "1" });
+    // All HTTP responses are local fixtures. Skip upstream pacing in this test.
+    const pace = vi.spyOn(RequestPace.prototype, "reserve").mockReturnValue(0);
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    const read = async (balance_handle?: string) => {
+      const result = await client.callTool({ name: "run_accounting_report", arguments: {
+        report, balance_handle, ...(report === "aging" ? { as_of_date: "2022-05-31" } : { month: "2022-05" }),
+      } });
+      const text = (result.content as Array<{ text: string }>)[0]!.text;
+      expect(result.isError, text).not.toBe(true);
+      return parseToolPayload<{ balance_progress?: BalanceProgress }>(text);
+    };
+    const details = () => calls.filter(c => c.startsWith("GET /transactions/"));
+    try {
+      await Promise.all([client.connect(ct), server.connect(st)]);
+      const first = await read();
+      expect(first.balance_progress).toMatchObject({ status: "pending", total: 101, verified: 100, remaining: 1,
+        balance_handle: expect.any(String) });
+      expect(first).not.toHaveProperty("open_balances");
+      expect(first).not.toHaveProperty("payables");
+      expect(first).toMatchObject({ warnings: expect.arrayContaining([expect.stringContaining("balance_handle")]) });
+      if (report === "month_end") expect(first).toMatchObject({ summary: { ready_to_close: false, balance_verification: "not_performed" } });
+      expect(details()).toHaveLength(100);
+      const final = await read(first.balance_progress!.balance_handle);
+      expect(final.balance_progress).toBeUndefined();
+      expect(final).toMatchObject(report === "aging" ? { payables: { cutoff: { total_open: 100 } } }
+        : { open_balances: { payables: { total_open: 100 } } });
+      expect(details()).toHaveLength(101);
+      expect(new Set(details()).size).toBe(101);
+      for (const list of Object.keys(lists)) expect(calls.filter(c => c === "GET " + list).length).toBeGreaterThanOrEqual(2);
+      expect(calls.every(c => c.startsWith("GET "))).toBe(true);
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+      pace.mockRestore();
+      vi.unstubAllGlobals();
+      resetApiCaches();
+    }
+  });
+
   it("reports the EMTA double expense before declaring a month ready", async () => {
     const accounts = [
+      makeAccount(1210, "D", "Varad", "Ostjate arved"),
+      makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
       makeAccount(2650, "C", "Kohustused", "Dividendivõlad"),
       makeAccount(2655, "C", "Kohustused", "Dividenditulumaksu viitvõlg"),
       makeAccount(5830, "D", "Kulud", "Tulumaks ettevõtlusega mitteseotud kuludelt"),

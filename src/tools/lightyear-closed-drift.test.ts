@@ -4,7 +4,7 @@ import { forgetBooks, freshBooks, input, MARCH_FIRST, MARCH_LAST, TODAY, tool } 
 import { POOL_CONNECTION, poolOpening } from "../__fixtures__/lightyear-pool-harness.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
-import { twinDeposit, twinIncome, twinOrder, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 import { accountFacts, factsOf, ledgerDigest, type LotsFact, type StartFact } from "../lightyear/account-facts.js";
 import { bindClosedLots, closedActivityDigest, closedLotsIssue, closedPredecessorIssue, closedScopeIssue } from "../lightyear/closed-period.js";
 import { lotsDigest } from "../lightyear/cost-basis.js";
@@ -215,7 +215,10 @@ describe("closed-period history during later runs", () => {
     expect(env.create).not.toHaveBeenCalled();
   });
   it("binds the plan to activity after the start but before the displayed sale window", async () => {
-    const env = await setup("trades"), before = env.store.read();
+    const income = await setup("distributions");
+    const booked = await income.book(activity());
+    expect(income.create, JSON.stringify(booked.exec.payload)).toHaveBeenCalledTimes(1);
+    const env = tool("trades", { env: income, method: "fifo", lots: [], usd: null, text: "" }), before = env.store.read();
     const sale = twinOrder("2026-03-20T14:00:00Z", "Sell", "SAP", 1, 13);
     const next = (amount: number) => ({
       ...input({ source: "mcp", from: "2026-03-15", through: MARCH_LAST, readFrom: HISTORY_FROM, account },
@@ -237,13 +240,25 @@ describe("closed-period history during later runs", () => {
     const reporting_method = "efs_fair_value";
     const bought = await env.book({ ...activity([...original, buy()]), reporting_method });
     expect(bought.exec.payload.created, JSON.stringify(bought.exec.payload)).toBe(1);
-    const sales = tool("trades", { env, method: "fifo", lots: [], usd: null, text: "" });
     const next = (fee = 1) => ({ ...input({ source: "mcp", from: "2026-03-15", through: MARCH_LAST, readFrom: HISTORY_FROM, account },
       [], [...original, buy(fee), receipt, sale]), reporting_method });
     const remaining = bought.exec.payload.cost_basis!.closing_lots!;
     expect(remaining).toHaveLength(2);
     const cost_basis = { as_of: "2026-03-14", method: "fifo", reconciliation_id: "NEXT", complete_statement_confirmed: true,
       balances_and_fees_reconciled: true, lots: remaining };
+    const before = env.store.read();
+    const pending = (await env.run({ ...next(), cost_basis })).payload;
+    expect(pending).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
+    expect(JSON.stringify(pending)).toContain("draft journal");
+    expect(env.store.read()).toEqual(before);
+    const distributions = tool("distributions", { env, method: "fifo", lots: [], usd: null, text: "" });
+    const known = tool("trades", { env, method: "fifo", lots: [], usd: null, text: "" });
+    const withoutIncome = (await known.run({ ...next(), cost_basis })).payload;
+    expect(JSON.stringify(withoutIncome)).toContain("outstanding income");
+    expect(withoutIncome.plan_handle).toBeUndefined();
+    const paid = await distributions.book(activity([...original, buy()]));
+    expect(distributions.create, JSON.stringify(paid.exec.payload)).toHaveBeenCalledTimes(1);
+    const sales = tool("trades", { env: distributions, method: "fifo", lots: [], usd: null, text: "" });
     for (const index of [0, 1]) {
       const renamed = remaining.map((lot, i) => i === index ? { ...lot, reference: "OR-SUBSTITUTE" } : lot);
       const held = await sales.run({ ...next(), cost_basis: { ...cost_basis, lots: renamed } });
@@ -263,6 +278,96 @@ describe("closed-period history during later runs", () => {
     expect(drift).toMatchObject({ category: "lightyear_historical_review_changed", mutation_occurred: false });
     expect(drift.plan_handle).toBeUndefined();
     expect(sales.create).toHaveBeenCalledTimes(1);
+  });
+  it.each(["distributions", "trades"] as const)("advances lots after the owner identifies a corrected timestamp in %s", async name => {
+    const reporting_method = "efs_fair_value";
+    const read = (seconds: string, extra: Twin[] = []) => {
+      const time = "2026-03-10T09:00:" + seconds + "Z";
+      const row = name === "distributions" ? twinIncome(time, "Interest", "EUR", 5) : twinConversion(time, "EUR", 11, 12.5, 1);
+      return input({ source: "mcp", from: MARCH_FIRST, through: MARCH_LAST, readFrom: HISTORY_FROM, account },
+        [], [...original, row, ...extra]);
+    };
+    const options = name === "trades" ? { reporting_method } : {};
+    vi.setSystemTime(new Date("2026-10-30T12:00:00Z"));
+    const first = await setup(name);
+    await first.book({ ...read("02"), ...options });
+    expect(first.create).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(new Date(TODAY + "T12:00:00Z"));
+    const registered = tool(name, { env: first, method: "fifo", lots: [], usd: null, text: "" });
+    const corrected = { ...read("03"), ...options };
+    const asked = (await registered.run(corrected)).payload;
+    const question = asked.needs_decision?.find(q => q.journal_id === 9001);
+    expect(question?.question_id, JSON.stringify(asked)).toBeTruthy();
+    const replacement = name === "distributions" ? "IN-20260310T090003-INTEREST-EUR" : "CN-20260310T090003-CONVERSION-EUR-USD";
+    const answered = await registered.book({ ...corrected, own_entries: [{ journal_id: 9001, question_id: question!.question_id, books: [replacement] }] });
+    expect(answered.exec.payload.duplicates_skipped, JSON.stringify(answered.exec.payload)).toBe(1);
+    expect(registered.create).not.toHaveBeenCalled();
+    const trades = tool("trades", { env: registered, method: "fifo", lots: [], usd: null, text: "" });
+    const sale = twinOrder("2026-03-20T14:00:00Z", "Sell", "SAP", 1, 13);
+    const result = await trades.book({ ...read("03", [sale]), reporting_method, cost_basis: { as_of: "2026-03-14",
+      method: "fifo", reconciliation_id: "NEXT", complete_statement_confirmed: true, balances_and_fees_reconciled: true, lots } });
+    expect(result.exec.payload.created, JSON.stringify(result.dry.payload)).toBe(1);
+    expect(factsOf("lots")[0]?.as_of).toBe("2026-03-14");
+  });
+  it.each([MARCH_FIRST, "2026-03-15"])("holds a conversion requiring a journal before successor lots with the window starting %s", async from => {
+    const env = await setup("trades"), before = env.store.read();
+    const sale = twinOrder("2026-03-20T14:00:00Z", "Sell", "SAP", 1, 13);
+    const conversion = twinConversion("2026-03-05T10:00:00Z", "EUR", 11, 12.5, 1);
+    const held = (await env.run({ ...input({ source: "mcp", from, through: MARCH_LAST, readFrom: HISTORY_FROM, account },
+      [], [...original, conversion, sale]), reporting_method: "efs_fair_value", cost_basis: { as_of: "2026-03-14",
+      method: "fifo", reconciliation_id: "NEXT", complete_statement_confirmed: true, balances_and_fees_reconciled: true, lots } })).payload;
+    expect(held).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
+    expect(JSON.stringify(held)).toContain("conversions");
+    expect(held.plan_handle).toBeUndefined();
+    expect(env.store.read()).toEqual(before);
+    expect(env.create).not.toHaveBeenCalled();
+  });
+  it.each([10, 11])("accepts journal-free conversion and protects a successor against retroactive revaluation (cost %i)", async cost => {
+    const env = await setup("trades");
+    const sale = twinOrder("2026-03-20T14:00:00Z", "Sell", "SAP", 1, 13);
+    const conversion = twinConversion("2026-03-05T10:00:00Z", "EUR", cost, 12.5);
+    const source = input({ source: "mcp", from: MARCH_FIRST, through: MARCH_LAST, readFrom: HISTORY_FROM, account },
+      [], [...original, conversion, sale]);
+    const as_of = "2026-03-14";
+    const sold = await env.book({ ...source, reporting_method: "efs_fair_value", cost_basis: { as_of,
+      method: "fifo", reconciliation_id: "NEXT", complete_statement_confirmed: true, balances_and_fees_reconciled: true, lots } });
+    expect(sold.exec.payload.created, JSON.stringify(sold.exec.payload)).toBe(1);
+    expect(factsOf("lots")[0]?.as_of).toBe(as_of);
+    const valuation = tool("revaluation", { env, method: "fifo", lots: [], usd: null, text: "" });
+    const args = { ...source, as_of, expected_usd_holding: 12.5 };
+    const result = (await valuation.run(args)).payload;
+    if (cost === 10) expect(result).toMatchObject({ status: "would_record_checkpoint" });
+    else {
+      expect(result).toMatchObject({ status: "review", review_reason: { code: "usd_pool_checkpoint_after_date" } });
+      expect(result.plan_handle).toBeUndefined();
+      expect((await valuation.run({ ...args, as_of: MARCH_LAST })).payload).toMatchObject({ status: "would_create" });
+    }
+    expect(valuation.create).not.toHaveBeenCalled();
+  });
+  it("requires a registered bank transfer before binding later lots", async () => {
+    const env = await setup("trades");
+    const transfer = twinDeposit("2026-03-04T10:00:00Z", 35);
+    const sale = twinOrder("2026-03-20T14:00:00Z", "Sell", "SAP", 1, 13);
+    const args = { ...input({ source: "mcp", from: "2026-03-15", through: MARCH_LAST, readFrom: HISTORY_FROM, account },
+      [], [...original, transfer, sale]), reporting_method: "efs_fair_value", cost_basis: { as_of: "2026-03-14",
+      method: "fifo", reconciliation_id: "NEXT", complete_statement_confirmed: true, balances_and_fees_reconciled: true, lots } };
+    const pending = (await env.run(args)).payload;
+    expect(JSON.stringify(pending)).toContain("bank transfers");
+    expect(pending.plan_handle).toBeUndefined();
+    env.ledger.set(8005, { ...hand(8005, "2026-03-04", posting(1120, 35), posting(1020, -35, 71)), operation_type: "TRANSACTION" });
+    const ready = (await env.run(args)).payload;
+    expect(ready.plan_handle, JSON.stringify(ready)).toBeTruthy();
+    const second = twinDeposit("2026-03-04T10:03:00Z", 35);
+    const two = { ...args, ...input({ source: "mcp", from: "2026-03-15", through: MARCH_LAST, readFrom: HISTORY_FROM, account },
+      [], [...original, transfer, second, sale]) };
+    expect((await env.run(two)).payload.plan_handle).toBeUndefined();
+    env.ledger.set(8006, { ...env.ledger.get(8005)!, id: 8006 });
+    expect((await env.run(two)).payload.plan_handle).toBeTruthy();
+    env.ledger.get(8006)!.effective_date = "2026-03-06";
+    const differentDay = (await env.run(two)).payload;
+    expect(differentDay.plan_handle).toBeUndefined();
+    expect(JSON.stringify(differentDay)).toContain("timing evidence");
+    expect(env.create).not.toHaveBeenCalled();
   });
   it("requires the same account identity and permits an independent one", async () => {
     const env = await setup();

@@ -174,8 +174,15 @@ export function buildWorkflowPromptSourceText(
   // Each capability section renders only when its tools are on the active
   // surface, so the MCP prompt names only tools that are in tools/list.
   const hasTool = typeof surface === "function" ? surface : promptToolAvailability(surface);
+  const source = readWorkflowPromptSource(slug);
+  // The read-only route already returned above. Its instruction to stop before
+  // booking contradicts the booking route and wastes the two-file input budget.
+  const body = slug === "lightyear-booking"
+    ? source.replace(/^## Read-only Lightyear review\n[\s\S]*?(?=^#+ )/m,
+      "For balance or activity questions only, use mode=review and stop before booking. Verify company, account and period. Never place orders.\n\n")
+    : source;
   const workflowBody = renderRuntimeFeatureSections(
-    renderVatMetadataTokens(readWorkflowPromptSource(slug)),
+    renderVatMetadataTokens(body),
     promptVariants.map(variant => ({
       name: variant.name,
       advertisedTools: variant.advertisedTools,

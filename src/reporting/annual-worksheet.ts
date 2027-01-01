@@ -3,10 +3,11 @@ import { dayBefore, earliestStartFor } from "../financial-period.js";
 import { roundMoney } from "../money.js";
 import { toCents } from "../money-cents.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
+import { createHash } from "node:crypto";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { type WorksheetInput, WorksheetError, uniqueRows } from "./annual-worksheet-input.js";
 import { noteReview, screenProfile } from "./annual-worksheet-profile.js";
-import { explainComparison } from "./annual-worksheet-comparison.js";
+import { comparisonQueue, explainComparison, type ComparisonDifference } from "./annual-worksheet-comparison.js";
 
 type Component = { account_id: number; amount: number };
 export interface WorksheetLine {
@@ -35,6 +36,9 @@ interface Basis {
 
 function validate(input: WorksheetInput, b: Basis) {
   const { previous, rik, taxonomy } = input;
+  if (input.differences_only && (!rik || input.postings)) {
+    throw new WorksheetError("For differences_only include RIK data and omit postings.");
+  }
   if (input.emtak?.coverage === "complete" && input.emtak.detail_limit != null) {
     throw new WorksheetError("Choose complete EMTAK coverage or a sample detail_limit, not both.");
   }
@@ -52,6 +56,7 @@ function validate(input: WorksheetInput, b: Basis) {
   }
   uniqueRows(input.emtak?.products ?? [], p => p.product_id);
   uniqueRows(rik?.emtak ?? [], r => r.code);
+  uniqueRows(rik?.reviews ?? [], r => r.review_id);
   uniqueRows(input.notes ?? [], n => n.topic);
   uniqueRows(taxonomy?.mappings ?? [], row => row.id);
   uniqueRows(taxonomy?.mappings ?? [], row => row.concept);
@@ -83,22 +88,46 @@ function detailRows(details: NonNullable<WorksheetInput["taxonomy"]>["details"] 
   return { extra, gaps };
 }
 
-function movements(journals: Journal[]) {
-  const index = new Map<number, { id: number | null; date: string; debit: number }[]>();
-  for (const j of journals) {
+function movements(b: Basis, request: WorksheetInput["postings"]) {
+  const index = new Map<number, { id: number | null; date: string; debit: number;
+    dimension_id: number | null; operation_type: string | null;
+    posting_id: number | null; operation_id: number | null; client_id: number | null; side: "D" | "C" }[]>();
+  for (const j of b.journals) {
     for (const p of j.postings) {
       if (p.is_deleted) continue;
+      if (p.type !== "D" && p.type !== "C") throw new WorksheetError("Check missing debit or credit on a source posting.");
       const list = index.get(p.accounts_id) ?? [];
-      list.push({ id: j.id ?? null, date: j.effective_date, debit: (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)) });
+      list.push({ id: j.id ?? null, date: j.effective_date, posting_id: p.id ?? null, side: p.type,
+        dimension_id: p.accounts_dimensions_id ?? null, operation_type: j.operation_type ?? null,
+        operation_id: j.operations_id ?? null, client_id: j.clients_id ?? null,
+        debit: (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)) });
       index.set(p.accounts_id, list);
     }
   }
   return (row: WorksheetLine) => {
-    const accounts = new Set([...(row.components ?? []), ...(row.openingComponents ?? [])].map(c => c.account_id));
-    const items = [...accounts].flatMap(id => (index.get(id) ?? []).map(m => ({
-      account_id: id, journal_id: m.id, date: m.date, eur: (row.debitPositive ? m.debit : -m.debit) / 100,
-    }))).sort((a,b) => Math.abs(b.eur) - Math.abs(a.eur));
-    return { count: items.length, largest_postings: items.slice(0, 5), truncated: items.length > 5 };
+    const accounts = new Set([...(row.detailAccounts ?? []), ...[...(row.components ?? []),
+      ...(row.openingComponents ?? [])].map(c => c.account_id)]);
+    const active_accounts = [...accounts].filter(id => index.has(id)).sort((a,b) => a-b);
+    const records = active_accounts.flatMap(id => index.get(id)!.map(m => ({
+      dimension_id: m.dimension_id, operation_type: m.operation_type,
+      account_id: id, journal_id: m.id, posting_id: m.posting_id, operation_id: m.operation_id,
+      client_id: m.client_id, side: m.side, date: m.date, eur: (row.debitPositive ? m.debit : -m.debit) / 100,
+    }))).sort((a,b) => Math.abs(b.eur) - Math.abs(a.eur) || a.date.localeCompare(b.date) ||
+      (a.journal_id ?? 0) - (b.journal_id ?? 0) || (a.posting_id ?? 0) - (b.posting_id ?? 0));
+    const items = records.map(({operation_type: _type, ...item}) => item);
+    const summary = { count: items.length, active_accounts, largest_postings: items.slice(0, 5), truncated: items.length > 5,
+      source_fingerprint: createHash("sha256").update(JSON.stringify(records)).digest("hex") };
+    if (request?.row !== row.id) return { ...summary, page: undefined };
+    const offset = request.offset ?? 0;
+    const split = (parts?: Component[]) => parts?.slice().sort((a, b) => a.account_id - b.account_id);
+    const fingerprint = createHash("sha256").update(JSON.stringify([b.name, b.from, b.to, row.id,
+      row.opening, row.amount, split(row.openingComponents), split(row.components), summary.source_fingerprint])).digest("hex");
+    if (offset > 0 && !b.name?.trim()) throw new WorksheetError("Confirm company identity before paging.");
+    if ((offset || request.fingerprint) && fingerprint !== request.fingerprint)
+      throw new WorksheetError("Missing or changed posting fingerprint. Restart from the first page.");
+    if (offset && offset >= items.length) throw new WorksheetError("Posting offset outside the selected row.");
+    return { ...summary, page: { offset, fingerprint, items: items.slice(offset, offset + 50),
+      next_offset: offset + 50 < items.length ? offset + 50 : null } };
   };
 }
 
@@ -132,8 +161,11 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
     return change(amount, values.reduce<number>((n, value) => n + toCents(value!), 0) / 100);
   }
   const imported = new Map(rik?.rows.map(r => [r.id, r]));
-  const differences: { id: string; field: string; expected: number | null; supplied: number | null }[] = [];
-  const movement = movements(b.journals);
+  const differences: ComparisonDifference[] = [];
+  if (input.postings && !byId.get(input.postings.row)?.components) {
+    throw new WorksheetError("Choose a worksheet source row. For a subtotal, follow sum_of first.");
+  }
+  const movement = movements(b, input.postings);
   const worksheetRows = rows.map(row => {
     const old = approved.get(row.id);
     const correction = old?.correction;
@@ -162,7 +194,12 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
         (sourceDifference === 0 ? rounded - row.sum.reduce((n, key) => n + whole(byId.get(key)!.amount), 0) : null),
       sources: row.components, opening_sources: row.openingComponents, movements: row.components && movement(row) };
   });
-  for (const item of imported.values()) differences.push({ id: item.id, field: "unknown_row", expected: null, supplied: item.amount });
+  for (const item of imported.values()) {
+    differences.push({ id: item.id, field: "unknown_row", expected: null, supplied: item.amount });
+    if (item.comparative != null) {
+      differences.push({ id: item.id, field: "unknown_comparative", expected: null, supplied: item.comparative });
+    }
+  }
   const val = (id: string) => byId.get(id)!.amount;
   const profit = val("net_profit");
   const category = screenProfile(input.profile ?? {}, val("assets"), b.from, b.to);
@@ -211,6 +248,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
     questions,
     comparison: rik ? { source: source(rik), compared_rows: worksheetRows.filter(r => r.concept).length,
       stage: rik.stage ?? "unspecified", explanation: explainComparison(worksheetRows, rik),
+      review_queue: comparisonQueue(worksheetRows, differences, rik, input),
       differences, open_topics: questions.filter(q => q.status === "open").map(q => q.topic),
       scope: "Ainult valitud ridade arvud. Kinnita seosed, täielikkus, ümardus ja hinnangud RIKis." } : null,
   };

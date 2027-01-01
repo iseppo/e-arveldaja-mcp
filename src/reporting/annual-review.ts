@@ -8,6 +8,7 @@ import { resolveCloseAccounts } from "../year-end-closing-journal.js";
 import { isStrictDate } from "../strict-date.js";
 import { isValidIsin } from "../isin.js";
 import { groupFindings } from "./year-check/grouping.js";
+import { annualCheckpoint, checkpointSchema, compareCheckpoints } from "./annual-checkpoint.js";
 import { loanSection } from "./balance-sheet-sections.js";
 import type { YearLedger } from "./year-check/types.js";
 import type { YearCheckResult } from "./year-check/report.js";
@@ -63,7 +64,8 @@ export const annualReviewSchema = z.object({
   scope: key.optional().describe("Copy scope from the first review before supplying evidence."),
   evidence: z.array(evidence).max(200).optional(),
   offset: z.number().int().min(0).optional(),
-  previous: z.object({scope: key, checks: z.array(key).length(15)}).strict().optional(),
+  previous: checkpointSchema.optional().describe("Copy the whole checkpoint from the earlier complete review. Legacy checkpoints compare checks only."),
+  finding_offset: z.number().int().min(0).optional().describe("With previous, page finding_changes independently of schedule and report pages."),
 }).strict().describe("Read-only annual readiness. Pass {} first. Compare owner-supplied schedules with registered ledger amounts, never submit.");
 export type AnnualReviewInput = z.infer<typeof annualReviewSchema>;
 type Evidence = z.infer<typeof evidence>;
@@ -242,7 +244,7 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
   const complete = result.coverage?.mode === "complete" && result.coverage.status === "complete" &&
     result.purchase_details_missing === 0 && result.ledger_fingerprint != null;
   const previous = input.previous;
-  const changed = previous && scope && previous.scope === scope && complete
+  const changed = previous && scope && previous.scope === scope && (!input.scope || comparable) && complete
     ? result.checks.filter((_,i) => checks[i] !== previous.checks[i]).map(c => c.id) : null;
   const pending = result.checks.filter(c => c.pending).map(c => c.id);
   const holds: string[] = [];
@@ -258,8 +260,13 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
   if (!complete) holds.push("incomplete_read");
   if (!result.open_balances || result.open_balances.payables?.total_open == null ||
       result.open_balances.receivables?.total_open == null) holds.push("check_open_balances");
-  if (result.open_balances?.payables?.status_conflicts || result.open_balances?.receivables?.status_conflicts)
-    holds.push("payment_status_conflicts");
+  const balances = [result.open_balances?.payables, result.open_balances?.receivables];
+  if (balances.some(side => side?.status_conflicts)) holds.push("payment_status_conflicts");
+  if (balances.some(side => side?.prepayment_gap_partners)) holds.push("prepayment_gaps");
+  if (balances.some(side => side?.subsequent_gap_partners)) holds.push("subsequent_payment_gaps");
+  if (balances.some(side => side?.subsequent_status_conflicts)) holds.push("subsequent_status_conflicts");
+  const unresolvedBalances = holds.includes("check_open_balances") || balances.some(side => side?.status_conflicts ||
+    side?.prepayment_gap_partners || side?.subsequent_gap_partners || side?.subsequent_status_conflicts);
   if (result.coverage?.cutoff_until && (result.coverage.cutoff_through ?? "") < result.coverage.cutoff_until)
     holds.push("followup_window_open");
   if (gaps.length || data.incompleteOpening) holds.push("evidence_gaps");
@@ -268,6 +275,17 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
   if (!rows.length) holds.push("external_evidence_required");
   else if (!comparable) holds.push("check_evidence_scope");
   if (comparisons.some(c => c.status !== "agrees")) holds.push("schedule_review");
+  const unresolved = [...gaps, ...pending,
+    ...result.checks.filter(c => c.status === "not_applicable" || c.status === "clean_except_pending").map(c => c.id),
+    ...comparisons.filter(c => c.status !== "agrees").map(c => topic[c.kind])];
+  if (holds.includes("followup_window_open")) unresolved.push(4, 5);
+  if (unresolvedBalances) unresolved.push(5);
+  if (holds.includes("period_open") || data.incompleteOpening || (rows.length && !comparable))
+    unresolved.push(...result.checks.map(c => c.id));
+  const checkpoint = complete && scope ? annualCheckpoint(scope, checks, result, data, unresolved,
+    rows.map(({reference, accounts, as_of, positive_side, dimension_id, source}) =>
+      ({reference, accounts, as_of, positive_side, dimension_id, kind: source.kind})).sort((a,b) => a.reference - b.reference)) : null;
+  const changes = previous && compareCheckpoints(previous, checkpoint, data, input.finding_offset ?? 0, input.scope);
   const offset = input.offset ?? 0;
   const pageSize = 4;
   return {
@@ -278,8 +296,9 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
       portal_action: "Check the existing report in the reporting portal. Compare it with fresh figures before signing. Do not send it again or duplicate closing entries.",
     } : {}),
     holds, gap_checks: gaps, pending_checks: pending, open_groups: groupFindings(findings).length,
-    checkpoint: complete && scope ? { scope, checks } : null,
-    ...(previous ? { changed_checks: changed } : {}),
+    checkpoint,
+    ...(changes ? { changed_checks: changes.status === "unavailable" && changes.reason === "invalid_checkpoint" ? null : changed,
+      finding_changes: changes } : {}),
     schedules: { supplied: rows.length, compared: comparisons.length, agree: comparisons.filter(c => c.status === "agrees").length,
       offset, rows: comparisons.slice(offset, offset + pageSize),
       ...(offset + pageSize < comparisons.length ? { next_offset: offset + pageSize } : {}) },
@@ -287,7 +306,7 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
     filing_verified: false as const,
   };
 }
-export type AnnualReviewOutput = ReturnType<typeof review>;
+export type AnnualReviewOutput = ReturnType<typeof review> & { finding_checkpoint_omitted?: "retry_full" };
 export function attachAnnualReview(result: YearCheckResult, data: YearLedger, input: AnnualReviewInput, company?: string | null, connection?: string) {
   result.annual_review = review(result, data, input, company, connection);
 }

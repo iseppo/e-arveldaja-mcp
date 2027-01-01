@@ -2744,6 +2744,7 @@ export async function runInterAccountMatching(
         mode: "inter_account_dry_run",
         ...(input.maxDateGap !== undefined ? { max_date_gap: input.maxDateGap } : {}),
         ...(target_accounts_dimensions_id !== undefined ? { target_accounts_dimensions_id } : {}),
+        ...(input.keepSide !== undefined ? { keep_side: input.keepSide } : {}),
         delete_proposed_mirrors: true,
       },
       approval_required: false,

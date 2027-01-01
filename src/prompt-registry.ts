@@ -179,7 +179,9 @@ function surfaceVariants(standardTool: string, guidedTool: string): PromptVarian
   ];
 }
 
+const BALANCE_VARIANT: PromptVariant = { name: "balance-pages", advertisedTools: ["run_accounting_report"] };
 const COMPANY_OVERVIEW_VARIANTS: readonly PromptVariant[] = [
+  BALANCE_VARIANT,
   ...surfaceVariants("compute_balance_sheet", "run_accounting_report"),
   { name: "sales", advertisedTools: ["compute_receivables_aging"] },
 ];
@@ -189,6 +191,7 @@ const LIGHTYEAR_VARIANTS: readonly PromptVariant[] = [
   { name: "foreign-tax-credit", advertisedTools: ["check_foreign_tax_credit"] },
 ];
 const MONTH_END_VARIANTS: readonly PromptVariant[] = [
+  BALANCE_VARIANT,
   ...surfaceVariants("month_end_close_checklist", "run_accounting_report"),
   LIMITED_VAT_VARIANT,
   { name: "sales", advertisedTools: ["confirm_sale_invoice"] },

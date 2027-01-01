@@ -24,6 +24,7 @@ import {
   newestAuditEntries,
 } from "../audit-log.js";
 import { getServerStatus } from "./release-notices.js";
+import { whatsNew } from "./whats-new.js";
 import { buildSetupModePayload, buildSetupInstructionsPayload } from "./setup-mode.js";
 import { isToolVisibleForProfile } from "../tool-profile.js";
 
@@ -75,13 +76,13 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
   // --- Multi-account tools ---
 
   registerTool(publicServer, "get_setup_instructions",
-    "Show how to configure e-arveldaja API credentials when the server is running without connections.",
-    {},
+    "Show how to configure e-arveldaja API credentials when the server is running without connections. For Mis on uut? / What's new? pass whats_new=true for local release highlights only.",
+    { whats_new: z.boolean().optional() },
     { ...readOnly, openWorldHint: true, title: "Get Setup Instructions" },
-    async () => ({
+    async (input) => ({
       content: [{
         type: "text",
-        text: toMcpJson(buildSetupInstructionsPayload(
+        text: toMcpJson(input?.whats_new ? { version: pkgVersion, profile: toolProfile, whats_new: whatsNew(pkgVersion) } : buildSetupInstructionsPayload(
           setupInfo,
           setupMode,
           setupCredentialTools.credentialToolsAvailable,
@@ -98,7 +99,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
   // core read: visible in standard/full, hidden from guided/guided-sales by
   // isToolVisibleForProfile, and in no opt-out feature-group so no flag drops it.
   registerTool(publicServer, "get_server_status",
-    "Report the running e-arveldaja MCP server version, the active tool profile, any active point-of-use release notices, and any active per-server 401 cooldown (in-memory; no API call). Read-only; needs no credentials.",
+    "Report the running e-arveldaja MCP server version, what's new (Mis on uut?), the active tool profile, any active point-of-use release notices, and any active per-server 401 cooldown (in-memory; no API call). Read-only; needs no credentials.",
     {},
     { ...readOnly, title: "Get Server Status" },
     async () => ({
@@ -262,6 +263,9 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
         throw error;
       }
       const { content, matched } = page;
+      const separateLog = page.pendingLabel
+        ? `\n[Separate audit file ${page.pendingLabel}.audit.md is not included in these results or counts. Read it with get_session_log using connection="${page.pendingLabel}".]`
+        : "";
       // Audit log entries embed OCR/CAMT/Wise-origin fields (PDF item titles,
       // bank-statement descriptions, auto-booking titles). Reading them back
       // to the LLM without a sandbox turns this readback into another bypass
@@ -269,7 +273,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       // inside the rendered text stays inside nonce delimiters. "No entries"
       // is developer-controlled and not worth wrapping.
       if (!content) {
-        return { content: [{ type: "text", text: "No audit log entries found." }] };
+        return { content: [{ type: "text", text: "No audit log entries found." + separateLog }] };
       }
       // Cap the (untrusted, potentially large) audit blob before wrapping so a
       // long log — especially with no explicit limit — cannot flood the
@@ -289,7 +293,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       return {
         content: [{
           type: "text",
-          text: wrapped + suffix,
+          text: wrapped + suffix + separateLog,
         }],
       };
     }

@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { takeLhvMcpTip } from "../lhv/lhv-tip.js";
+import { classifyMutationFailure } from "../mutation-outcome.js";
 import { buildSourceUpdates } from "../source-updates.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { createHash } from "crypto";
@@ -3797,16 +3798,18 @@ export function registerAccountingInboxTools(
 
       let deleteResult: unknown;
       let deleteError: string | undefined;
+      let deletionUnknown = false;
       try {
         deleteResult = await api.transactions.delete(delete_transaction_id);
       } catch (err) {
+        deletionUnknown = classifyMutationFailure(err) === "indeterminate";
         deleteError = err instanceof Error ? err.message : String(err);
         logAudit({
           tool: "cleanup_camt_possible_duplicate",
-          action: "DELETE_FAILED",
+          action: deletionUnknown ? "MUTATION_INDETERMINATE" : "DELETE_FAILED",
           entity_type: "transaction",
           entity_id: delete_transaction_id,
-          summary: `Failed to delete duplicate CAMT transaction ${delete_transaction_id}; kept transaction ${keep_transaction_id} was already updated`,
+          summary: `CAMT deletion ${delete_transaction_id} ${deletionUnknown ? "unconfirmed" : "failed"}. Kept transaction ${keep_transaction_id} ${Object.keys(appliedPatch).length ? "updated" : "unchanged"}.`,
           details: { kept_transaction_id: keep_transaction_id, error: deleteError },
         });
       }
@@ -3822,10 +3825,12 @@ export function registerAccountingInboxTools(
               updated_keep_transaction: Object.keys(appliedPatch).length > 0,
               applied_patch: appliedPatch,
               ...lostReport,
-              deleted: false,
+              deleted: deletionUnknown ? null : false,
+              deletion_status: deletionUnknown ? "indeterminate" : "failed",
               partial: true,
               error: deleteError,
-              note: "The kept transaction was updated but deleting the duplicate failed. Retry delete_transaction_id manually.",
+              note: (Object.keys(appliedPatch).length ? "The kept transaction was updated." : "No patch was applied.") +
+                " Deletion was not confirmed. Inspect both transaction IDs before any further action. Never retry automatically or use another deletion route. Get explicit approval for any revised cleanup.",
             }),
           }],
         };

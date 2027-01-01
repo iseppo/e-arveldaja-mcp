@@ -32,8 +32,9 @@ Treat the tool response as the source of truth:
 - if `status="needs_answers"`, ask only `unresolved_questions`
 - if `proposed_action` is present, present it as the default next step
 - ask for explicit approval before executing any `proposed_action`
-- if the action is `cleanup_camt_possible_duplicate`, explain briefly that it fills missing CAMT metadata onto the kept older transaction before deleting the duplicate PROJECT row
-- if the action is `save_auto_booking_rule`, explain briefly that it saves the rule into the company's configured accounting-knowledge store (an Open Knowledge Format bundle by default, or the legacy `accounting-rules.md` single file when that mode is configured)
+- For `cleanup_camt_possible_duplicate`, show the CONFIRMED `keep_transaction_id`, the PROJECT `delete_transaction_id`, the proposed `patch_missing_fields` and any `metadata_not_kept` before approval. Explain which read-only bank reference or counterparty IBAN will be lost on deletion. If `partial: true`, report `updated_keep_transaction` and `applied_patch`, then inspect both IDs before any fresh approval. Never retry automatically or use another deletion route.
+- For `save_auto_booking_rule`, explain that it saves the whole rule into the company's configured accounting-knowledge store (an Open Knowledge Format bundle by default, or the legacy `accounting-rules.md` single file when that mode is configured). Preserve existing fields unless the owner explicitly approves losing them. Show any fields to be dropped or an unreadable rule before requesting that approval. Never set `replace_existing: true` without it.
+- For those two actions only, after approval call the visible `proposed_action.tool` directly with the approved arguments. Do not use `execute_review_action` for them.
 
 ### CAMT journal reviews the owner has checked
 

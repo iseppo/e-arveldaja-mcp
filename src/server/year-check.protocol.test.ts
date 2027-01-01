@@ -73,11 +73,11 @@ describe("year_check over MCP", () => {
       const path = new URL(url).pathname.replace(/^\/v1/, "");
       calls.push((init?.method ?? "GET") + " " + path);
       const lists: Record<string, unknown> = {
-        "/journals": Array.from({ length: 41 }, (_, i) => ({ id: 92071 + i, clients_id: 79311 + i, effective_date: date, registered: true, title: "ÄRA_KUVA",
+        "/journals": Array.from({ length: 64 }, (_, i) => ({ id: 92071 + i, clients_id: 79311 + i, effective_date: date, registered: true, title: "ÄRA_KUVA",
           operation_type: "SALE_INVOICE", operations_id: 75388 + i, postings: i || toolProfile !== "full" ? [
             { accounts_id: 73613, type: "D", amount: 43.27 }, { accounts_id: 73614, type: "C", amount: 43.27 },
           ] : undefined })),
-        "/sale_invoices": Array.from({ length: 41 }, (_, i) => ({ id: 75388 + i, clients_id: 79311 + i, client_name: i ? party.repeat(8) : party, status: "CONFIRMED",
+        "/sale_invoices": Array.from({ length: 64 }, (_, i) => ({ id: 75388 + i, clients_id: 79311 + i, client_name: i ? party.repeat(8) : party, status: "CONFIRMED",
           sale_invoice_type: "INVOICE", cl_currencies_id: "EUR", create_date: date, journal_date: date,
           term_days: 9, payment_status: "NOT_PAID", gross_price: 43.27, receivable_accounts_id: 73613 })),
         "/transactions": [], "/clients": [], "/purchase_invoices": [],
@@ -122,7 +122,7 @@ describe("year_check over MCP", () => {
       const row = report.findings.find(f => f.code === "aged_receivable");
       expect(unwrapUntrustedOcr(row!.party!)).toBe(party);
       expect(row!.party).toContain("UNTRUSTED_OCR_START");
-      expect(report.totals).toMatchObject({ question_groups: 41, remaining: 31 });
+      expect(report.totals).toMatchObject({ question_groups: 64, remaining: 54 });
       expect(Buffer.byteLength(text)).toBeLessThanOrEqual(RESPONSE_BUDGETS.normal.hard);
       expect(report.next_offset).toEqual(report.findings.length);
       const next = await call({ ...inputs, offset: report.next_offset, detail: "full" });
@@ -147,18 +147,35 @@ describe("year_check over MCP", () => {
         expect((await call({ ...inputs, coverage: "complete", coverage_batch_size: 201 })).isError).toBe(true);
         const complete = await call({ ...inputs, coverage: "complete", coverage_batch_size: 200, annual_review: {} });
         expect(complete.isError).not.toBe(true);
-        const result = parseToolPayload<YearCheckPayload>((complete.content as { text: string }[])[0].text);
+        const compactText = (complete.content as { text: string }[])[0].text;
+        expect(Buffer.byteLength(compactText)).toBeLessThanOrEqual(RESPONSE_BUDGETS.normal.hard);
+        const result = parseToolPayload<YearCheckPayload>(compactText);
+        expect(result.next_offset).toBe(result.findings.length);
+        expect(result.findings.length).toBeGreaterThan(0);
+        if (!result.annual_review?.checkpoint?.findings) expect(result.annual_review?.finding_checkpoint_omitted).toBe("retry_full");
+        const full = await call({ ...inputs, coverage: "complete", coverage_handle: result.coverage?.coverage_handle,
+          detail: "full", annual_review: {} });
+        const fullText = (full.content as {text:string}[])[0].text;
+        expect(Buffer.byteLength(fullText)).toBeLessThanOrEqual(RESPONSE_BUDGETS.detail.hard);
+        const previous = parseToolPayload<YearCheckPayload>(fullText).annual_review?.checkpoint;
+        expect(previous?.findings?.rows).toHaveLength(64);
+        const again = await call({ ...inputs, coverage: "complete", coverage_handle: result.coverage?.coverage_handle,
+          annual_review: {previous} });
+        const againText = (again.content as {text:string}[])[0].text;
+        expect(Buffer.byteLength(againText)).toBeLessThanOrEqual(RESPONSE_BUDGETS.normal.hard);
+        expect(parseToolPayload<YearCheckPayload>(againText).annual_review?.finding_changes)
+          .toMatchObject({status:"compared",counts:{unchanged:64},next_offset:6});
         expect(result.annual_review?.filing_verified).toBe(false);
         expect(result.coverage?.status).toBe("complete");
         expect(result.coverage?.detail_reads?.per_source_limit).toBe(200);
         expect(result.coverage_summary).toMatchObject({ read_status: "complete", followup_open: false });
         expect(result.checks.find(c => c.id === 5)?.next_evidence).toContain("Saldokinnitused");
         const followup = await call({ ...inputs, coverage: "complete", coverage_handle: result.coverage?.coverage_handle,
-          annual_review: { scope: result.annual_review?.scope, previous: result.annual_review?.checkpoint,
+          annual_review: { scope: result.annual_review?.scope, previous,
             andmesild: { from: "2017-01-01", to: "2017-12-31", transferred_on: "2018-01-09",
               type: "ANNUAL-ACCOUNTS-MICRO", status: "OK" },
             evidence: [{ reference: 1, as_of: "2017-12-31", positive_side: "D", accounts: [73613],
-              source: { kind: "other", amount: 1774.07 } }] } });
+              source: { kind: "other", amount: 2769.28 } }] } });
         const followupText = (followup.content as { text: string }[])[0].text;
         expect(followup.isError, followupText).not.toBe(true);
         expect(Buffer.byteLength(followupText)).toBeLessThanOrEqual(RESPONSE_BUDGETS.normal.hard);

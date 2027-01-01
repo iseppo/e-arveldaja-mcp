@@ -45,9 +45,9 @@ export function registerFeedbackTool(server:McpServer) {
     async ({mode,kind,message,plan_handle,confirmed}) => {
       if (mode === "prepare") {
         pending = undefined;
-        const text = message?.trim();
+        const text = message?.replace(/\r\n?/g, "\n").trim();
         if (confirmed !== undefined || plan_handle !== undefined || !kind || !text || /\p{Cf}/u.test(text) || sensitive.test(text)) {
-          return toolError({sent:false,error:"Provide only kind and anonymized message. Remove contact details, account data and credentials."});
+          return toolError({sent:false,error:"Provide only kind and anonymized message. Remove contact details, account data and credentials. Invisible formatting characters, including emoji joiners, are unsupported."});
         }
         pending = {kind,message:text,handle:randomUUID(),expires:performance.now()+600_000};
         return reply({sent:false,recipient:endpoint,kind,message:wrapUntrustedOcr(text)!,plan_handle:pending.handle,

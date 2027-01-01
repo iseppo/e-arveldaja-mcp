@@ -895,7 +895,7 @@ async function handleImport(api: ApiContext, ctx: RuntimeSafetyContext, args: Im
         ...(plan.legacyMigration ? { legacy_migration: plan.legacyMigration } : {}) },
       held,
       ...(cut.length ? { diffs_truncated: true as const } : {}),
-      notes: [...notes, ...(cut.length ? [`This preview does not show everything in: ${cut.join(", ")}. These files are held. Retry omitted files in a smaller batch. Review oversized rules separately.`] : []), ...plan.lightyearNotes, ...(plan.legacyMigration ? [
+      notes: [...notes, ...(cut.length ? [`This preview does not show everything in: ${cut.join(", ")}. These files are held. This tool cannot select a smaller batch or import an oversized rule. Review held files separately against the original source. Do not retry the same import to resolve these holds.`] : []), ...plan.lightyearNotes, ...(plan.legacyMigration ? [
         `Before importing, migrate the local legacy rules into the active bundle (${plan.legacyMigration.concept_count} concept files). ` +
         (plan.legacyMigration.archive_if_absent ? "The original will be renamed with a .migrated suffix if possible." : "A .migrated archive already exists, so the original will remain in place."),
       ] : [])],

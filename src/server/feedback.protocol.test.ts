@@ -62,6 +62,11 @@ describe("send_feedback over MCP", () => {
       }
       const call = (args:Record<string,unknown>)=>client.callTool({name:"send_feedback",arguments:args});
       const prepare = {mode:"prepare",kind:"idea",message:"Näita kogust"};
+      const multiline = await call({ ...prepare, message: "Esimene\r\nTeine" });
+      expect(multiline.isError).not.toBe(true);
+      const preview = parseToolPayload<{message: string}>((multiline.content as Array<{text:string}>)[0]!.text);
+      expect(unwrapUntrustedOcr(preview.message)).toBe("Esimene\nTeine");
+      expect(JSON.stringify(await call({ ...prepare, message: "Test 👩‍💻" }))).toContain("emoji joiners");
       for (const change of [{message:"api_password: synthetic-only"},{message:"a@example.org"},{logs:true},{confirmed:true},
         {message:"12345\u200b678901"},{message:"Viga\u{E0041}"}]) {
         const rejected = await call({...prepare,...change});

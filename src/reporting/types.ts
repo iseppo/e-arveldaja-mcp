@@ -35,6 +35,7 @@ export interface RunAccountingReportInput {
   readonly annualReview?: import("./annual-review.js").AnnualReviewInput;
   readonly coverage?: "sample" | "complete";
   readonly coverageHandle?: string;
+  readonly balanceHandle?: string;
   readonly coverageBatchSize?: number;
   readonly readPage?: boolean;
   readonly period?: { from?: string; to?: string };
@@ -122,6 +123,9 @@ export interface AgingSide {
 export interface AgingResult {
   readonly report: "aging";
   readonly as_of_date: string;
+  /** While present, withhold invoice-list estimates from the public report. */
+  readonly balance_progress?: import("./invoice-cutoff.js").BalanceProgress;
+  readonly balance_warnings?: readonly string[];
   /** Present only when sales is enabled. */
   readonly receivables?: AgingSide;
   readonly payables: AgingSide;

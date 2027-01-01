@@ -746,9 +746,12 @@ describe("registerPrompts", () => {
     const standardOverview = await getPromptText(standard, "company-overview");
     expect(standardMonthEnd).toContain("Call `month_end_close_checklist`");
     expect(standardMonthEnd).toContain("Call `compute_balance_sheet`");
-    expect(standardMonthEnd).not.toContain("run_accounting_report");
+    // The unified report is the only resumable route for large control ledgers.
+    expect(standardMonthEnd.match(/run_accounting_report/g)).toHaveLength(1);
+    expect(standardMonthEnd).toContain('If the checklist needs more than 100 additional reads, use run_accounting_report with report="month_end"');
     expect(standardOverview).toContain("Call `compute_payables_aging` with `as_of_date`: the selected reporting date");
-    expect(standardOverview).not.toContain("run_accounting_report");
+    expect(standardOverview.match(/run_accounting_report/g)).toHaveLength(1);
+    expect(standardOverview).toContain('If the single-call aging tool exceeds its detail budget, use run_accounting_report with report="aging"');
     expect(overviewText).toContain('run_accounting_report` with report="balance_sheet" and date_to:');
     expect(overviewText).toContain("date_from:");
     // P13/P25: the aging call must carry the same operator-selected reporting
@@ -902,6 +905,8 @@ describe("registerPrompts", () => {
     expect(booking).toContain(setup ? "get_setup_instructions" : "save_lightyear_booking_frequency");
     if (!setup) {
       expect(booking).toContain("comparison_id");
+      expect(booking).not.toContain("## Read-only Lightyear review");
+      expect(booking).toContain("use mode=review");
       expect(booking).toContain("historical_review_id");
       expect(booking).toContain("distinct movement keys");
       expect(booking).toMatch(/batch_confirm_journals[\s\S]*simulate_month\.closing[\s\S]*Never rebook from this check[\s\S]*### Step 7/);

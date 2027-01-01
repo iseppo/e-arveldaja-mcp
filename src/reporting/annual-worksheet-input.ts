@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isIsoCalendarDate } from "../financial-period.js";
 import { preparationSchema } from "./annual-preparation-input.js";
+import { withTable } from "./annual-table.js";
 
 const text = z.string().trim().min(1).max(240);
 const date = z.string().refine(isIsoCalendarDate);
@@ -17,6 +18,11 @@ const note = z.enum(["policies", "employees", "related_parties", "guarantees", "
   "going_concern", "management_pay", "loans", "commitments", "share_capital", "inventory", "fixed_assets"]);
 const code = z.string().regex(/^\d{4,5}$/);
 export const worksheetSchema = z.object({
+  differences_only: z.boolean().optional().describe("With rik, return comparison and outstanding review items without full statements. Does not verify submission."),
+  postings: z.object({
+    row: identifier, offset: z.number().int().nonnegative().optional(),
+    fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  }).strict().optional().describe("Fresh postings for a source row. Copy next_offset and fingerprint for later pages. Opening and current result close excluded. Prior profit transfers can remain."),
   preparation: preparationSchema.optional(),
   profile: z.object({
     legal_form: z.enum(["OU", "other"]).optional(),
@@ -33,14 +39,19 @@ export const worksheetSchema = z.object({
     net_assets_compliant: z.boolean().optional(),
   }).strict().optional(),
   previous: z.object({ ...source, approved: z.literal(true),
-    rows: z.array(z.object({ id: identifier, amount: money, correction: correction.optional() }).strict()).min(1).max(400),
+    rows: withTable(z.array(z.object({ id: identifier, amount: money, correction: correction.optional() }).strict()).min(1).max(400), "id\tamount"),
   }).strict().optional(),
   rik: z.object({ ...source, taxonomy: identifier,
     stage: z.enum(["draft", "transferred", "filed"]).optional().describe("Owner-identified version: preview, transferred to RIK, or filed report. Never infer filing from a transfer."),
-    emtak: z.array(z.object({ code, amount: z.number().int().min(-1e12).max(1e12) }).strict()).min(1).max(400)
+    emtak: withTable(z.array(z.object({ code, amount: z.number().int().min(-1e12).max(1e12) }).strict()).min(1).max(400), "code\tamount")
       .optional().describe("Sales by EMTAK from this same document, one signed whole EUR amount per code."),
-    rows: z.array(z.object({ id: identifier, amount: z.number().int().min(-1e12).max(1e12),
-      comparative: z.number().int().min(-1e12).max(1e12).optional() }).strict()).min(1).max(400),
+    reviews: z.array(z.object({
+      review_id: z.string().regex(/^[0-9a-f]{64}$/),
+      category: z.enum(["rounding", "reclassification", "correction", "missing_data", "other"]),
+      reason: text, evidence: text,
+    }).strict()).max(1600).optional().describe("Owner explanations only. Copy review_id from comparison.review_queue.items for the exact comparison. Changed figures or source require fresh review. No approval or filing."),
+    rows: withTable(z.array(z.object({ id: identifier, amount: z.number().int().min(-1e12).max(1e12),
+      comparative: z.number().int().min(-1e12).max(1e12).optional() }).strict()).min(1).max(400), "id\tamount\tcomparative"),
   }).strict().optional(),
   taxonomy: z.object({ version: identifier, mappings: z.array(z.object({
     id: identifier.describe("Worksheet row ID"), concept: identifier.describe("RIK form key for this period"),

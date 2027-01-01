@@ -53,6 +53,7 @@ function buildSetupModePromptText(
   const trustedBody = `The server is currently running in setup mode, so the \`${workflowName}\` workflow cannot complete yet.
 
 First call \`get_setup_instructions\` and configure credentials.
+- Never read or quote credential files or ask for secrets in chat. Follow the setup-credentials workflow for file selection, preview, approval and restart verification.
 - Read the working directory and searched directories from the bounded \`setup\` run data.
 - Read the shared config directory and shared env file from the bounded \`setup\` run data when configuration should work from any folder.
 ${canImport

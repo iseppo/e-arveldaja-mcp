@@ -30,7 +30,7 @@ export interface YearLedger {
   legalForm: LegalForm;
   approved?: ApprovedFigures;
   vatHistory?: VatPeriod[];
-  /** Only the dated setting bound to the current VAT number, never a lookup or caller input. */
+  /** True for the dated owner setting, false for a cached lookup, undefined for caller input or no history. */
   vatFromOwnerSetting?: boolean;
   assetThreshold?: number;
   accounts: Account[];
