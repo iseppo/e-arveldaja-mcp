@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.81.2] - 2027-01-01
+
+- **Held transfers between your own accounts are no longer at risk of being booked twice.** Some messages told the assistant to confirm both sides of a transfer. Each confirmation books the whole transfer. They now say to confirm only one side.
+- **Foreign-currency invoices use the right exchange rate.** Two messages suggested the euro amount the bank took. They now say to use the European Central Bank rate of the invoice date. Bank reconciliation books the difference.
+- **Messages say what to do next.** Bank previews say which rows are left out, that possible duplicates are created too, and how to remove them afterwards. If an approved plan was already used, the message says to check the books first, because the earlier run may have written entries. Held receipts give the reason more often. In the daily bookkeeping profiles, messages say when a step needs e-arveldaja itself or another profile.
+- **The activity log opens even when e-arveldaja cannot be reached.** It now takes about 10 seconds at most instead of up to several minutes, and the answer says if entries may be missing.
+- **Italian and San Marino account numbers are checked more strictly.** A misread one is no longer accepted.
+- Details: `ibantools` 4.5.8 and `tsx` 4.23.18. Integration tests no longer contact the RIK demo server. `get_session_log` and `list_audit_logs` wait at most 10 seconds for the company name.
+
 ## [0.81.1] - 2027-01-01
 
 - **The company overview and month-end check need far fewer requests.** Both now check the chosen month once instead of once for every earlier month. That one check also counts drafts from all earlier months.
