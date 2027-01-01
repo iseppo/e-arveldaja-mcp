@@ -19,6 +19,7 @@ import {
   getSessionAuditPage,
   listAuditLogs,
   clearAuditLog,
+  hasAuditLogLabel,
   AuditEntityType,
   AuditAction,
   newestAuditEntries,
@@ -39,6 +40,8 @@ export interface RegisterSystemToolsContext {
   readonly allConfigs: readonly NamedConfig[];
   readonly invocationStorage: AsyncLocalStorage<ConnectionSnapshot>;
   readonly inFlightMutations: Set<ConnectionSnapshot>;
+  /** The company-name lookup of this call's connection has not succeeded (yet). */
+  readonly isCompanyNameUnknown: () => boolean;
   readonly runtimeSafetyContext: RuntimeSafetyContext;
   /** Whether the credential-management tools are exposed (setup mode or the explicit flag). */
   readonly exposeSetupTools: boolean;
@@ -62,6 +65,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
     allConfigs,
     invocationStorage,
     inFlightMutations,
+    isCompanyNameUnknown,
     runtimeSafetyContext,
     exposeSetupTools,
     verify,
@@ -236,6 +240,13 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
 
   // --- Audit log tools ---
 
+  /** Nothing when an earlier run already tied this connection to its company's log: that log is then read anyway. */
+  const missingNameNotice = (where: string): string | undefined => {
+    const name = allConfigs[invocationStorage.getStore()?.index ?? connectionState.activeIndex]?.name;
+    if (!name || !isCompanyNameUnknown() || hasAuditLogLabel(name)) return undefined;
+    return `The company name of this connection could not be read from e-arveldaja. ${where} Try again in a few minutes.`;
+  };
+
   registerTool(publicServer, "get_session_log",
     "Retrieve mutating-operation audit log Markdown for the current connection, another audit-log label, or connection:<raw name>.",
     {
@@ -266,6 +277,8 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       const separateLog = page.pendingLabel
         ? `\n[Separate audit file ${page.pendingLabel}.audit.md is not included in these results or counts. Read it with get_session_log using connection="${page.pendingLabel}".]`
         : "";
+      const notice = missingNameNotice("This answer may be incomplete: entries saved under the company's name may be missing.");
+      const notes = separateLog + (notice ? `\n[${notice}]` : "");
       // Audit log entries embed OCR/CAMT/Wise-origin fields (PDF item titles,
       // bank-statement descriptions, auto-booking titles). Reading them back
       // to the LLM without a sandbox turns this readback into another bypass
@@ -273,7 +286,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       // inside the rendered text stays inside nonce delimiters. "No entries"
       // is developer-controlled and not worth wrapping.
       if (!content) {
-        return { content: [{ type: "text", text: "No audit log entries found." + separateLog }] };
+        return { content: [{ type: "text", text: "No audit log entries found." + notes }] };
       }
       // Cap the (untrusted, potentially large) audit blob before wrapping so a
       // long log — especially with no explicit limit — cannot flood the
@@ -293,7 +306,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
       return {
         content: [{
           type: "text",
-          text: wrapped + suffix + separateLog,
+          text: wrapped + suffix + notes,
         }],
       };
     }
@@ -317,11 +330,12 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
         entries: l.entries,
         last_entry: l.last_entry,
       }));
+      const warning = missingNameNotice("Entries saved under the company's name may be missing from this connection's pending-… file; if they exist, they are in the file with the company's name.");
       const hint = items.length === 0
         ? "No audit logs found."
         : `${items.length} audit log file(s) available.`;
       return {
-        content: [{ type: "text", text: toMcpJson({ items, count: items.length, hint }) }],
+        content: [{ type: "text", text: toMcpJson({ items, count: items.length, hint, ...(warning ? { warning } : {}) }) }],
       };
     }
   );

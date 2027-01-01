@@ -154,12 +154,17 @@ describe("PublicToolRegistrar", () => {
       // Connection/setup tools never send the lookup; any other tool resolves it first.
       expect((await client.callTool({ name: "list_connections", arguments: {} })).isError).not.toBe(true);
       expect(fetchMock).not.toHaveBeenCalled();
-      const response = await client.callTool({ name: "get_session_log", arguments: {} });
+      const paths = () => fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname);
+      // Reading the local log needs the company name only.
+      const log = await client.callTool({ name: "get_session_log", arguments: {} });
+      expect(log.isError).not.toBe(true);
+      expect(paths()).toEqual(["/v1/invoice_info"]);
+      const response = await client.callTool({ name: "recommend_workflow", arguments: {} });
       expect(response.isError).not.toBe(true);
       // The audit-label lookup, then (key works) the one-time company identity
       // lookup for the local rules store (/vat_info; this mock's reused body
       // makes it fail, which leaves the per-key store).
-      expect(fetchMock.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/v1/invoice_info", "/v1/vat_info"]);
+      expect(paths()).toEqual(["/v1/invoice_info", "/v1/vat_info"]);
     } finally {
       await Promise.allSettled([client.close(), bootstrap.server.close()]);
       vi.unstubAllGlobals();
@@ -176,7 +181,7 @@ describe("PublicToolRegistrar", () => {
     const [metadataClientTransport, metadataServerTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([metadataBootstrap.server.connect(metadataServerTransport), metadataClient.connect(metadataClientTransport)]);
     try {
-      const response = await metadataClient.callTool({ name: "get_session_log", arguments: {} });
+      const response = await metadataClient.callTool({ name: "recommend_workflow", arguments: {} });
       expect(response.isError).not.toBe(true);
       // No audit-label lookup, and the company identity lookup already ran
       // for this connection in this process (retried only after an hour).

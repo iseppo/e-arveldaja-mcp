@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { markShuttingDown, runInvocation, stopBeforeNextItem, trackWrite, type InvocationRun } from "./invocation-stop.js";
+import { markShuttingDown, runBackgroundRequest, runInvocation, stopBeforeNextItem, trackWrite, type InvocationRun } from "./invocation-stop.js";
 import { installShutdownHandlers } from "./shutdown.js";
 
 function fakeProcess() {
@@ -41,6 +41,22 @@ describe("shutdown", () => {
     proc.emit("SIGTERM");
     await vi.advanceTimersByTimeAsync(100);
     expect(exit).toHaveBeenCalledWith(143);
+  });
+
+  it("gives up a background request only after the last call ended", async () => {
+    let signal!: AbortSignal;
+    let finish!: () => void;
+    const request = runBackgroundRequest(given => { signal = given; return new Promise<void>(resolve => { finish = resolve; }); });
+    const call = callWithOpenWrite();
+    proc.stdin.emit("end");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(signal.aborted).toBe(false);
+    call.answer();
+    await call.done;
+    await vi.advanceTimersByTimeAsync(100);
+    expect(signal.aborted).toBe(true);
+    finish();
+    await request;
   });
 
   it("waits for an open write after the client closed, and starts no further item", async () => {

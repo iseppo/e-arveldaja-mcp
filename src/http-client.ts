@@ -156,6 +156,8 @@ export interface RequestOptions {
    * `GET /invoice_info`); the brake still refuses the request while cooling down.
    */
   excludeFromAuthBrake?: boolean;
+  /** Ends the request and its retries when aborted. Only for reads nobody may be waiting for any more. */
+  signal?: AbortSignal;
   /**
    * Runs synchronously right before each send (after the rate-limit wait and
    * any retry delay). A throw sends nothing and fails the request with that error.
@@ -317,8 +319,12 @@ export class HttpClient {
     await myTurn;
   }
 
-  private static async sleep(ms: number): Promise<void> {
-    await new Promise(resolve => setTimeout(resolve, ms));
+  private static async sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    signal?.throwIfAborted();
   }
 
   private static shouldRetryStatus(method: HttpMethod, status: number): boolean {
@@ -684,7 +690,7 @@ export class HttpClient {
             method,
             headers,
             body: body !== undefined ? JSON.stringify(body) : undefined,
-            signal: controller.signal,
+            signal: options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
             // Never auto-follow redirects: fetch would forward the custom
             // X-AUTH-* headers (public value + HMAC signature) to the redirect
             // target, and the signature — which signs only the ORIGINAL path —
@@ -694,6 +700,7 @@ export class HttpClient {
         } catch (error) {
           sent?.noAnswer();
           if (
+            !options.signal?.aborted &&
             HttpClient.isRetryableError(error) &&
             HttpClient.isIdempotentMethod(method) &&
             attempt < MAX_RETRIES
@@ -703,7 +710,7 @@ export class HttpClient {
             this.assertRequestAllowed(method);
             const delayMs = retryDelayMs(attempt);
             waitedMs += delayMs;
-            await HttpClient.sleep(delayMs);
+            await HttpClient.sleep(delayMs, options.signal);
             continue;
           }
           throw HttpClient.formatNetworkError(method, path, error);
@@ -739,7 +746,7 @@ export class HttpClient {
             this.assertRequestAllowed(method);
             const delayMs = retryDelayMs(attempt, response);
             waitedMs += delayMs;
-            await HttpClient.sleep(delayMs);
+            await HttpClient.sleep(delayMs, options.signal);
             continue;
           }
 
@@ -871,10 +878,10 @@ export class HttpClient {
   async get<T = unknown>(
     path: string,
     params?: Record<string, string | number | boolean | undefined>,
-    options: Pick<RequestOptions, "excludeFromAuthBrake"> = {},
+    options: Pick<RequestOptions, "excludeFromAuthBrake" | "signal"> = {},
   ): Promise<T> {
     // Structural typing allows extra properties. Keep the read interface GET-only.
-    return this.request<T>(path, { method: "GET", params, excludeFromAuthBrake: options.excludeFromAuthBrake });
+    return this.request<T>(path, { method: "GET", params, excludeFromAuthBrake: options.excludeFromAuthBrake, signal: options.signal });
   }
 
   async post<T = unknown>(path: string, body: unknown): Promise<T> {

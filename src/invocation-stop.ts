@@ -65,6 +65,25 @@ export function markShuttingDown(value = true): void {
   shuttingDown = value;
 }
 
+/** Requests that may outlive the call that started them (the company-name lookup). */
+const backgroundRequests = new Set<AbortController>();
+
+/** Runs a request that is given up when the server ends and no call is left to use it. */
+export async function runBackgroundRequest<T>(send: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  backgroundRequests.add(controller);
+  try {
+    return await send(controller.signal);
+  } finally {
+    backgroundRequests.delete(controller);
+  }
+}
+
+/** At shutdown, after the last call ended: an unanswered request would keep the process running. */
+export function abortBackgroundRequests(): void {
+  for (const controller of backgroundRequests) controller.abort();
+}
+
 export function stopCauseOf(run: InvocationRun | undefined): StopCause | undefined {
   if (!run?.mayWrite) return undefined;
   if (run.signal?.aborted) return "cancelled";

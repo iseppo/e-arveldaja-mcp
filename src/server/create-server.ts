@@ -67,7 +67,7 @@ import {
 } from "../connection-safety.js";
 import { createInvocationStorage, createScopedApiContext } from "../runtime/invocation-scope.js";
 import { createConnectionState } from "../runtime/connection-manager.js";
-import { createAuditLabelResolver, normalizeAuditCompanyName } from "../runtime/audit-label-resolver.js";
+import { AUDIT_LOG_READ_WAIT_MS, createAuditLabelResolver, normalizeAuditCompanyName } from "../runtime/audit-label-resolver.js";
 import { buildRuntimeSafetyContext } from "../runtime/runtime-context.js";
 import { createAccountDistributionGuard } from "../equity-journal-policy.js";
 import { beginSaleEdit, revokeSaleReviews } from "../sales/invoice-review.js";
@@ -501,6 +501,9 @@ export async function createMcpServer(
       && toolName !== "check_foreign_tax_credit"
       && feature !== "setup"
       && feature !== "connection";
+    // These only read local files, so an unreachable API must not hold them up.
+    // clear_session_log is not one of them: it must know whose log it clears.
+    const readsLocalLogs = toolName === "get_session_log" || toolName === "list_audit_logs";
     // Credential and connection tools never write company data: the switch stop does not apply.
     const companySwitchStopApplies = feature !== "setup" && feature !== "connection";
     return (async (...args: unknown[]) => {
@@ -547,7 +550,7 @@ export async function createMcpServer(
           // identity mapping or issue a KMKR POST. It reads /invoice_info itself.
           const yearCheck = toolName === "run_accounting_report" && isRecord(args[0]) && args[0].report === "year_check";
           if (resolvesAuditLabel && !yearCheck) {
-            await auditResolver.ensureAuditLogLabelResolved(snapshot.index);
+            await auditResolver.ensureAuditLogLabelResolved(snapshot.index, readsLocalLogs ? AUDIT_LOG_READ_WAIT_MS : undefined);
             // Which company's local rules and state this call uses: resolved
             // once per connection from public registers (persisted, so later
             // starts send nothing), fixed for the call. Skipped while the
@@ -560,7 +563,7 @@ export async function createMcpServer(
               // Hidden lookups only once a signed request of this key really
               // succeeded in this process (stale keys never send them).
               await ensureCompanyIdentity(fingerprint, config.config.baseUrl, context, {
-                network: hasAuthenticatedSuccess(fingerprint),
+                network: !readsLocalLogs && hasAuthenticatedSuccess(fingerprint),
               });
             }
           }
@@ -740,6 +743,7 @@ export async function createMcpServer(
     allConfigs,
     invocationStorage,
     inFlightMutations,
+    isCompanyNameUnknown: () => auditResolver.isCompanyNameUnknown(invocationStorage.getStore()?.index ?? connectionState.activeIndex),
     runtimeSafetyContext,
     exposeSetupTools,
     verify: verifyImportedCredentials,

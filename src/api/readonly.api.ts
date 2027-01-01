@@ -24,7 +24,7 @@ function invalidateReadonlyCache(client: RikReader, pattern: string): void {
 async function readonlyCachedGet<T>(
   client: RikReader,
   path: string,
-  requestOptions: { excludeFromAuthBrake?: boolean } = {},
+  requestOptions: { excludeFromAuthBrake?: boolean; signal?: AbortSignal } = {},
 ): Promise<T> {
   const cacheKey = readonlyCacheKey(client, path);
   const readonlyCached = readonlyCache.get<T>(cacheKey);
@@ -133,11 +133,12 @@ export class ReferenceDataApi {
 
   // Invoice info. `fresh` drops only this key first (the own-company identity
   // re-check before a booking needs it as it is now).
-  /** `excludeFromAuthBrake`: see `RequestOptions` (hidden audit-label lookup only). */
-  async getInvoiceInfo(options: { fresh?: boolean; excludeFromAuthBrake?: boolean } = {}): Promise<CompanyInvoiceInfo> {
+  /** `excludeFromAuthBrake`, `signal`: see `RequestOptions` (hidden audit-label lookup only). */
+  async getInvoiceInfo(options: { fresh?: boolean; excludeFromAuthBrake?: boolean; signal?: AbortSignal } = {}): Promise<CompanyInvoiceInfo> {
     if (options.fresh === true) readonlyCache.invalidateExact(readonlyCacheKey(this.client, "/invoice_info"));
     return readonlyCachedGet<CompanyInvoiceInfo>(this.client, "/invoice_info", {
       excludeFromAuthBrake: options.excludeFromAuthBrake,
+      signal: options.signal,
     });
   }
 

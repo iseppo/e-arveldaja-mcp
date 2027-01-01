@@ -310,6 +310,11 @@ function pendingAuditLabel(fingerprint: string): string {
   return `pending-${token.slice(0, 24)}`;
 }
 
+/** False while the connection's entries go to its `pending-…` file because its company is not known. */
+export function hasAuditLogLabel(connectionName: string): boolean {
+  return auditLabelByConnection.has(connectionName);
+}
+
 export function getCurrentAuditLogLabel(connectionName: string): string {
   return getAuditLabel(connectionName);
 }

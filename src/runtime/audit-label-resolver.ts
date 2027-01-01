@@ -3,6 +3,7 @@ import type { ApiContext } from "../tools/crud-tools.js";
 import { setAuditLogLabels, getCurrentAuditLogLabel } from "../audit-log.js";
 import { buildAuditLogLabels } from "../audit-log-labels.js";
 import { log } from "../logger.js";
+import { runBackgroundRequest } from "../invocation-stop.js";
 
 export function normalizeAuditCompanyName(companyName: string | null | undefined): string | null {
   if (typeof companyName !== "string") return null;
@@ -18,10 +19,18 @@ export function normalizeAuditCompanyName(companyName: string | null | undefined
  */
 export const AUDIT_LABEL_FAILURE_RETRY_MS = 5 * 60_000;
 
+/** A tool that only reads the local logs answers without the name after this long. */
+export const AUDIT_LOG_READ_WAIT_MS = 10_000;
+
 export interface AuditLabelResolver {
-  /** Recompute + apply audit-log labels from the currently-resolved company names. */
-  /** Resolve (once, on first use) the audit-log company name for a connection index. */
-  ensureAuditLogLabelResolved(index: number): Promise<void>;
+  /**
+   * Resolve (once, on first use) the audit-log company name for a connection index.
+   * After `maxWaitMs` the caller goes on without it; the lookup itself continues,
+   * and later calls join it or use its result.
+   */
+  ensureAuditLogLabelResolved(index: number, maxWaitMs?: number): Promise<void>;
+  /** True while no lookup of this connection's company name has succeeded. */
+  isCompanyNameUnknown(index: number): boolean;
   /** Verified company identity for a connection index, or null if not yet resolved. */
   getVerifiedCompanyIdentity(index: number): string | null;
 }
@@ -66,7 +75,16 @@ export function createAuditLabelResolver(opts: {
     labelsApplied = true;
   }
 
-  async function ensureAuditLogLabelResolved(index: number): Promise<void> {
+  async function ensureAuditLogLabelResolved(index: number, maxWaitMs?: number): Promise<void> {
+    const resolution = resolveAuditLogLabel(index); // never rejects
+    if (maxWaitMs === undefined) return resolution;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>(resolve => { timer = setTimeout(resolve, maxWaitMs); });
+    await Promise.race([resolution, timeout]);
+    clearTimeout(timer);
+  }
+
+  async function resolveAuditLogLabel(index: number): Promise<void> {
     if (setupMode || index < 0 || index >= connectionContexts.length) return;
     if (resolvedAuditCompanyNames.has(index) && labelsApplied) return;
     const failedAt = failedResolutionAt.get(index);
@@ -92,7 +110,8 @@ export function createAuditLabelResolver(opts: {
       try {
         // Hidden lookup the user never asked for: its 401 must not feed the
         // shared per-server 401 brake (stale connections would block healthy ones).
-        const invoiceInfo = await connectionContexts[index]!.readonly.getInvoiceInfo({ excludeFromAuthBrake: true });
+        const invoiceInfo = await runBackgroundRequest(signal =>
+          connectionContexts[index]!.readonly.getInvoiceInfo({ excludeFromAuthBrake: true, signal }));
         const hadPrevious = resolvedAuditCompanyNames.has(index);
         const previousCompanyName = resolvedAuditCompanyNames.get(index);
         failedResolutionAt.delete(index);
@@ -125,6 +144,7 @@ export function createAuditLabelResolver(opts: {
 
   return {
     ensureAuditLogLabelResolved,
+    isCompanyNameUnknown: (index) => !setupMode && !resolvedAuditCompanyNames.has(index),
     getVerifiedCompanyIdentity: (index) => resolvedAuditCompanyNames.get(index) ?? null,
   };
 }

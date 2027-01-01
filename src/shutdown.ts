@@ -1,4 +1,4 @@
-import { markShuttingDown, runningInvocations, type InvocationRun } from "./invocation-stop.js";
+import { abortBackgroundRequests, markShuttingDown, runningInvocations, type InvocationRun } from "./invocation-stop.js";
 
 /** After the client closed the input, a write may take this long before it is recorded as unanswered. */
 const RECORD_AFTER_MS = 1_000;
@@ -60,6 +60,7 @@ export function installShutdownHandlers(proc: NodeJS.Process = process, exit: (c
     if (signalled || clientGone) return void setTimeout(() => exit(exitCode!), FLUSH_MS);
     // Node ends by itself once the last answer, also of a resource read, has left.
     idle = true;
+    abortBackgroundRequests();
     proc.exitCode = exitCode;
     setTimeout(() => exit(exitCode!), Math.max(0, deadline - now)).unref();
   };
