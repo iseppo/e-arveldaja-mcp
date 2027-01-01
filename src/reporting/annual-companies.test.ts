@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
 import { account } from "../__fixtures__/year-check.js";
-import { buildAnnualReportData, type AnnualReportWorksheet } from "../tools/annual-report.js";
+import { buildAnnualReportData, type AnnualHandover, type AnnualReportWorksheet } from "../tools/annual-report.js";
+import type { AnnualPreviousPreview } from "./annual-previous-preview.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { Journal, SaleInvoice } from "../types/api.js";
 import { worksheetSchema } from "./annual-worksheet-input.js";
+import { UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 
 // Entirely synthetic, independently tabulated figures. The approved period
 // ended with EUR 5,000 in cash and a result transferred on the next day.
@@ -66,7 +68,19 @@ function company(name: string, figures: number[], activity: Journal[], sales: Sa
     const report = await buildAnnualReportData(api, 2025, undefined, undefined, worksheetSchema.parse({ ...input, ...extra }));
     return report.worksheet as AnnualReportWorksheet;
   };
-  return { run, read, journals, rik: input.rik, identity: { company: name, ...period, confirmed: true } };
+  const handover = async (extra: Record<string, unknown> = {}) => {
+    const { company, unit, source, from, to } = input.previous;
+    const preview = await buildAnnualReportData(api, 2025, undefined, undefined, worksheetSchema.parse({
+      preview_previous: { company, unit, source, from, to, rows: input.previous.rows.replace("id\tamount", "rida\tsumma")
+        .replace("revenue\t4000", "Müügitulu\t4 000").replace("assets\t5000\ncurrent_liabilities", "Kokku varad\t5000\ncurrent_liabilities") },
+    })) as AnnualPreviousPreview;
+    expect(preview).toMatchObject({ view: "preview_previous", issues: [], missing: [], parsed_count: 21 });
+    expect(preview.rows).toEqual(ids.map((id, i) => ({ id, amount: prior[i] })));
+    return await buildAnnualReportData(api, 2025, undefined, undefined, worksheetSchema.parse({
+      ...input, previous: { ...input.previous, rows: preview.rows }, handover: true, ...extra,
+    })) as AnnualHandover;
+  };
+  return { run, handover, read, journals, rik: input.rik, identity: { company: name, ...period, confirmed: true } };
 }
 function compare(sheet: AnnualReportWorksheet) {
   expect(sheet.comparison).toMatchObject({ stage: "filed", differences: [],
@@ -104,6 +118,7 @@ describe("annual acceptance with approved comparatives", () => {
       preparation: { ...c.identity, balances: [{ account_id: 1210, closing_eur: 3000, evidence: "Saldokinnitus" }] } };
     const original = await c.run(args);
     compare(original);
+    expect(await c.handover(args)).toMatchObject({ view: "handover", compared_rows: 21, review_queue: { total: 0 } });
     expect(original.emtak).toMatchObject({ classified_eur: 3000, unexplained_eur: 0 });
     expect(original.preparation.balance_differences).toEqual([]);
     sales[0] = sale(3150);
@@ -122,12 +137,82 @@ describe("annual acceptance with approved comparatives", () => {
       { review_id, category: "correction", reason: "Hinna täpsustus", evidence: "Arve nr 11" },
     ] } };
     expect((await c.run(annotated)).comparison?.review_queue.owner_explained).toBe(1);
+    const handover = await c.handover(annotated);
+    expect(handover.review_queue).toMatchObject({ owner_explained: 1, open: 6 });
+    expect(handover.source_rows.find(r => r.id === "revenue")).toMatchObject({
+      current_eur: 3150, examples: [{ account_id: 3100, journal_id: 3, eur: 3150 }],
+    });
+    expect(handover.balances[0].evidence).toContain("Saldokinnitus");
     // Same annual amounts, but a corrected posting date requires a new review.
     sales[0].journal_date = c.journals[2].effective_date = "2025-12-17";
     expect((await c.run(annotated)).comparison?.review_queue).toMatchObject({
       open: 7, owner_explained: 0, stale_reviews: [review_id],
     });
     compare(original);
+  });
+
+  it("retains opening evidence and wrapped management statements when both form columns agree", async () => {
+    const c = company("Teenusnäide OÜ", [8000, 0, 8000, 0, 0, 0, 4000, 1000, 8000, 3000, 0, 0, 0, 0, 0, 0, 3000, 0, 3000, 0, 3000],
+      [invoiceEntry(3000)], [sale(3000)]);
+    const rows = c.rik.rows.map(r => ["assets", "current_assets"].includes(r.id) ? { ...r, comparative: 4999 } : r);
+    const handover = await c.handover({
+      previous: { company: c.identity.company, confirmed: true, approved: true, unit: "EUR", source: "Prior",
+        from: "2024-01-01", to: "2024-12-31", rows: rows.map(r => ({ id: r.id, amount: r.comparative })) },
+      rik: { ...c.rik, rows }, preparation: { ...c.identity, management: { operations: "Omaniku selgitus" } },
+    });
+    expect(handover.review_queue.total).toBe(0);
+    expect(handover.source_rows.find(r => r.id === "current_assets")).toMatchObject({
+      opening_eur: 5000, opening_sources: expect.arrayContaining([expect.objectContaining({ account_id: 1020, amount: 5000 })]),
+    });
+    const operations = handover.management.find(m => m.topic === "operations")!;
+    expect(operations.owner_text).toContain(UNTRUSTED_OCR_START_PREFIX);
+    expect(operations.owner_text).toContain("Omaniku selgitus");
+    expect(handover.missing.management).not.toContain("operations");
+  });
+
+  it("refuses independent explanations for whole-euro errors or a later offset through another subtotal", async () => {
+    const c = company("Teenusnäide OÜ", [8000, 0, 8000, 0, 0, 0, 4000, 1000, 8000, 3001, 0, 0, 0, 0, 0, 0, 3001, -1, 3000, 0, 3000],
+      [invoiceEntry(3000.4), entry(4, "2025-12-10", 8610, 1120, 0.4)], [sale(3000.4)]);
+    const standalone = { ...c.rik, rows: c.rik.rows.map(r => r.id === "finance" ? { ...r, amount: 0 } : r) };
+    const first = await c.handover({ rik: standalone });
+    const review_id = first.review_queue.items.find(i => i.id === "revenue")!.row_review_id!;
+    expect(review_id).toBeTruthy();
+    const reviews = [{ review_id, category: "rounding", reason: "Ümardus", evidence: "Tööleht 1" }];
+    const offset = await c.handover({ rik: { ...c.rik, reviews } });
+    expect(offset.explanation.offsetting_differences).toContainEqual(expect.objectContaining({ subtotal: "before_tax" }));
+    expect(offset.review_queue).toMatchObject({ stale_reviews: [review_id], owner_explained: 0 });
+    expect(offset.review_queue.items.every(i => !i.row_review_id)).toBe(true);
+    const shifted = await c.handover({ rik: { ...standalone, reviews,
+      rows: standalone.rows.map(r => r.id === "other_income" ? { ...r, amount: -1 } : r) } });
+    expect(shifted.explanation.possible_reclassification).toBeTruthy();
+    expect(shifted.review_queue.stale_reviews).toEqual([review_id]);
+    c.journals[2] = invoiceEntry(3000);
+    const whole = await c.handover({ rik: standalone });
+    expect(whole.review_queue.items.find(i => i.id === "revenue")?.row_review_id).toBeUndefined();
+  });
+
+  it("keeps an independent rounding explanation only while the underlying row is unchanged", async () => {
+    const c = company("Teenusnäide OÜ", [8000, 0, 8000, 0, 0, 0, 4000, 1000, 8001, 3001, 0, 0, 0, 0, 0, 0, 3001, 0, 3001, 0, 3001],
+      [invoiceEntry(3000.4), entry(4, "2025-12-10", 8610, 1120, 0.6)], [sale(3000.4)]);
+    const queue = (await c.handover()).review_queue;
+    const revenue = queue.items.find(i => i.id === "revenue")!;
+    const finance = queue.items.find(i => i.id === "finance")!;
+    expect(queue.items.find(i => i.id === "operating_profit")?.row_review_id).toBeUndefined();
+    const review = (review_id: string) => ({ review_id, category: "rounding", reason: "Ümardus", evidence: "Tööleht 1" });
+    const repeat = (...reviews: ReturnType<typeof review>[]) => c.handover({ rik: { ...c.rik, reviews } });
+    const a = review(revenue.row_review_id!), b = review(finance.row_review_id!);
+    await expect(repeat(a, review(revenue.review_id))).rejects.toThrow(/one review/);
+    await expect(repeat({ ...a, category: "reclassification" })).rejects.toThrow(/rounding/);
+    expect((await repeat(a, b)).review_queue.owner_explained).toBe(2);
+    c.journals[2] = invoiceEntry(3000.41);
+    const changed = await repeat(a, b);
+    expect(changed.review_queue).toMatchObject({ owner_explained: 1, stale_reviews: [a.review_id] });
+    expect(changed.review_queue.items.find(i => i.id === "finance")?.owner_review?.scope).toBe("single_row");
+    c.journals[3].effective_date = "2025-12-11";
+    expect((await repeat(a, b)).review_queue.owner_explained).toBe(0);
+    await expect(c.handover({ differences_only: true })).rejects.toThrow(/handover/);
+    await expect(c.handover({ preview_previous: { ...period, company: c.identity.company, source: "Test", unit: "EUR", rows: "" } }))
+      .rejects.toThrow(/alone/);
   });
 
   it("ties stock, payroll and supplier obligations to the closing inventory and employee notes", async () => {
@@ -147,6 +232,8 @@ describe("annual acceptance with approved comparatives", () => {
     ]));
     expect(result.preparation.missing.account_evidence).toEqual(expect.arrayContaining([2110, 2610]));
     expect(result.preparation.missing.account_evidence).not.toContain(1640);
+    expect(await c.handover()).toMatchObject({ compared_rows: 21, review_queue: { total: 0 },
+      missing: { account_evidence: expect.arrayContaining([1640, 2110, 2610]) } });
   });
 
   it("separates securities cost, broker cash and net financial income in an investing company", async () => {
@@ -161,5 +248,7 @@ describe("annual acceptance with approved comparatives", () => {
       { account_id: 8330, amount: 120 }, { account_id: 8610, amount: -3 }]));
     expect(result.preparation.balance_differences).toEqual([]);
     expect(result.preparation.missing.management).toContain("investments");
+    expect(await c.handover()).toMatchObject({ compared_rows: 21, review_queue: { total: 0 },
+      missing: { management: expect.arrayContaining(["investments"]) } });
   });
 });

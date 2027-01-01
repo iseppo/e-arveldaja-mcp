@@ -362,7 +362,7 @@ export async function createMcpServer(
   const toolExposure = exposureForProfile(toolProfile, options.toolExposure ?? resolvedProfile.exposure);
   const exposeSetupTools = setupMode || toolExposure.exposeSetupTools;
   const suggestFeedback = createFeedbackSuggestion(isToolVisibleForProfile("send_feedback", toolProfile));
-  const releaseHint = createReleaseHint(PKG_VERSION);
+  const releaseHint = createReleaseHint(PKG_VERSION, Date.now, isToolVisibleForProfile("generate_annual_report_data", toolProfile));
   // Setup-mode errors name import_apikey_credentials only when it is actually
   // registered (same rule as get_setup_instructions).
   const setupCredentialTools = {

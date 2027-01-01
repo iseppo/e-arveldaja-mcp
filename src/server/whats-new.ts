@@ -4,19 +4,19 @@ import { RESPONSE_BUDGETS } from "../response-budget.js";
 
 // Keep editorial highlights in the installed package. Never fetch instructions
 // or marketing copy during initialization or an accounting call.
-const version = "0.78.0";
+const version = "0.79.0";
 const news = {
   year: {
-    et: "Aastakontrollis saad võrrelda kahte kontrolli ja näha, millised leiud lisandusid, muutusid või kadusid.",
-    en: "Compare two annual checks to see new, changed and missing findings.",
+    et: "Profiilides standard ja full saad koostada raamatupidajale aastaaruande võrdluse koos selgituste, tõendiviidete ja lahtiste küsimustega.",
+    en: "On standard and full profiles, prepare an annual report handover for your accountant with explanations, evidence references and open questions.",
   },
   month: {
-    et: "Kuukontroll hõlmab ka arveteta saldosid ja partnerita ettemakseid. Suurema makseajaloo kontrolli saab jätkata osade kaupa.",
-    en: "Month-end checks include balances without invoices and advances with missing partners. You can resume larger balance checks in batches.",
+    et: "Kuukontroll näitab, mis takistab kuu sulgemist. Puuduvate dokumentide küsimiseks saad koostada kirja mustandi.",
+    en: "See what blocks month-end close and draft a single request for missing documents.",
   },
   forms: {
-    et: "Aruandevormi saad võrrelda tabelist kleebitud arvudega. Erinevusele saad lisada selgituse ja viite tõendile.",
-    en: "Paste spreadsheet figures to compare report rows. Add a reason and evidence reference to each difference.",
+    et: "Profiilides standard ja full näed enne võrdlust, millistele aruanderidadele eelmise aasta tabeli summad paigutuvad.",
+    en: "On standard and full profiles, preview how the previous year’s spreadsheet figures map to report rows before comparing years.",
   },
 };
 
@@ -33,7 +33,7 @@ export function whatsNew(running: string) {
 function topic(name: string, args: Record<string, unknown>) {
   if (name === "month_end_close_checklist") return "month";
   if (name === "generate_annual_report_data" && isRecord(args.worksheet) && !args.worksheet.postings &&
-      !args.worksheet.differences_only && !args.worksheet.rik) return "forms";
+      !args.worksheet.differences_only && !args.worksheet.rik && !args.worksheet.preview_previous) return "forms";
   if (name !== "run_accounting_report") return;
   if (args.report === "month_end") return "month";
   if (args.report === "year_check" && args.coverage_handle == null && args.offset == null &&
@@ -41,14 +41,14 @@ function topic(name: string, args: Record<string, unknown>) {
 }
 
 /** One hint per running server. No user/connection identifiers or disk state. */
-export function createReleaseHint(running: string, now = Date.now) {
+export function createReleaseHint(running: string, now = Date.now, worksheetAvailable = true) {
   let shown = false;
   return (name: string, args: unknown, result: unknown) => {
     if (shown || running !== version || process.env.EARVELDAJA_DISABLE_RELEASE_HINTS === "1" ||
         !isRecord(args) || !isRecord(result) || result.isError || !Array.isArray(result.content) ||
         result.content.length !== 1 || result.content[0]?.type !== "text" || typeof result.content[0].text !== "string") return result;
     const key = topic(name, args);
-    if (!key) return result;
+    if (!key || (!worksheetAvailable && key !== "month")) return result;
     const time = now();
     if (time < Date.parse("2027-01-01T00:00:00+02:00") || time >= Date.parse("2027-02-01T00:00:00+02:00")) return result;
     if (isUnfinishedReport(result)) return result;

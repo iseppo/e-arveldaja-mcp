@@ -65,4 +65,20 @@ describe.each(["standard", "guided", "guided-sales", "full"] as const)("inbox an
       expect(body).toMatch(/period_end.*initial preview.*profit_and_loss_before_year_start.*actual cutoff/);
     }
   });
+
+  it("uses the combined month-end findings and withholds incomplete requests", () => {
+    const body = render("month-end");
+    for (const field of ["close_checklist.first_action", "earlier_draft_records", "document_review",
+      "document_source", "document_offset", "request_draft"]) expect(body).toContain(field);
+    expect(body).toContain("Purchase-side only means HAS BLOCKERS");
+    expect(body).toContain("incomplete_day");
+    expect(body).toContain("within the checked coverage");
+    expect(body).toContain("Stay with the tool that returned the document page");
+    expect(body).toContain("invalid_records");
+    expect(body).toContain("Never use a row number as an ID");
+    expect(body).toContain("Withhold all document requests until the month ends");
+    expect(body).toContain("After edits, restart at the first page");
+    expect(body).toContain("No message goes out without separate approval");
+    expect(render("accounting-inbox")).toContain("document_review");
+  });
 });

@@ -204,6 +204,10 @@ describe("dated invoice control ledger", () => {
         ok: true, value: { payables: { warnings, cutoff: { summary } } } });
       data.journals[0].clients_id = 12;
       expect(await ops.run({ report: "month_end", month: "2026-12" })).toMatchObject({
+        ok: true, value: { summary: { ready_to_close: false }, open_balances: { payables: { total_open: 700 } },
+          close_checklist: { sales_checked: false, checks: expect.arrayContaining([expect.objectContaining({ code: "limited_scope" })]) } } });
+      api.saleInvoices = { listAll: async () => [] } as unknown as ApiContext["saleInvoices"];
+      expect(await createReportingOperations(api, true).run({ report: "month_end", month: "2026-12" })).toMatchObject({
         ok: true, value: { summary: { ready_to_close: true }, open_balances: { payables: { total_open: 700 } } } });
     } finally { vi.useRealTimers(); }
   });
@@ -406,6 +410,42 @@ describe("dated invoice control ledger", () => {
     expect(run().summary.total_open).toBeNull();
     expect(run().partners[0].gaps).toContain("missing_partner");
   });
+  it("reuses completed allocations only for subsequent document pages of the same ledger", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(today + "T12:00:00Z"));
+    try {
+      const sales = Array.from({ length: 101 }, (_, i) => sale(i + 1, { payment_status: i ? "NOT_PAID" : "PAID" }));
+      const journals = [...sales.map(inv => entry(1000 + inv.id!, ar, 3100, 1000, "SALE_INVOICE", inv.id!)),
+        entry(2001, 5100, ap, 1000, "PURCHASE_INVOICE", 1), entry(2002, ap, ar, 1000, "SETTLEMENT", 5),
+        ...Array.from({ length: 11 }, (_, i) => entry(3000 + i, 5100, 1020, 20, "ENTRY", 3000 + i))];
+      const get = vi.fn(async (id: number) => ({ ...sales[id - 1], settlements: id === 1 ? [5] : [] }));
+      const api = { journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
+        readonly: { getAccounts: async () => accounts, getAccountDimensions: async () => [], getBankAccounts: async () => [],
+          getInvoiceInfo: async () => ({ invoice_company_name: "Näidis OÜ" }) },
+        clients: { listAll: async () => [] }, transactions: { listAll: async () => [] },
+        saleInvoices: { listAll: async () => sales, get },
+        purchaseInvoices: { listAll: async () => [{ ...purchase, settlements: [5] }] } } as unknown as ApiContext;
+      const ops = createReportingOperations(api, true);
+      const run = async (balanceHandle?: string, documentSource?: string) => {
+        const result = await ops.run({ report: "month_end", month: "2026-12", balanceHandle,
+          documentSource, documentOffset: documentSource ? 10 : undefined });
+        if (!result.ok || result.value.report !== "month_end") throw Error("Missing month");
+        return result.value;
+      };
+      const handle = (await run()).balance_progress!.balance_handle!;
+      const first = await run(handle);
+      expect(first.document_review).toMatchObject({ complete: true, next_offset: 10 });
+      const source = first.document_review!.source;
+      expect((await run(undefined, source)).document_review).toMatchObject({ offset: 10, source, complete: true });
+      expect(get).toHaveBeenCalledTimes(101);
+      expect((await run(handle)).balance_progress?.status).toBe("restart_required");
+      sales[0].gross_price = 999;
+      expect((await run(undefined, source)).balance_progress?.status).toBe("pending");
+      sales[0].gross_price = 1000;
+      vi.advanceTimersByTime(31 * 60_000);
+      expect((await run(undefined, source)).balance_progress?.status).toBe("pending");
+    } finally { vi.useRealTimers(); }
+  });
   it("hydrates a sale and purchase offset once, with bounded annual continuation and matching month and aging balances", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(today + "T12:00:00Z"));
@@ -451,8 +491,15 @@ describe("dated invoice control ledger", () => {
       expect(getPurchase).toHaveBeenCalledTimes(2);
       sales[1].settlements = [];
       sales[2].settlements = [];
-      expect(await ops.run({ report: "month_end", month: "2026-12" })).toMatchObject({ ok: true, value: {
+      const month = await ops.run({ report: "month_end", month: "2026-12" });
+      expect(month).toMatchObject({ ok: true, value: {
         open_balances: { receivables: { total_open: 100000 }, payables: { total_open: 0 } } } });
+      if (!month.ok || month.value.report !== "month_end") throw Error("Missing month");
+      // Only the detail response changes. A page from the previous review
+      // must not be used once a purchase settlement disappears.
+      getPurchase.mockResolvedValueOnce({ ...purchase, items: [{ custom_title: "Teenus" }], settlements: [] });
+      expect(await ops.run({ report: "month_end", month: "2026-12", documentSource: month.value.document_review!.source }))
+        .toMatchObject({ ok: true, value: { document_review: { restart_required: true, request_draft: null } } });
       expect(await ops.run({ report: "aging", asOfDate: end })).toMatchObject({ ok: true, value: {
         receivables: { cutoff: { summary: final.open_balances!.receivables } },
         payables: { cutoff: { summary: final.open_balances!.payables } } } });

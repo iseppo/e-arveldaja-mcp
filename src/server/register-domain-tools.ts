@@ -74,7 +74,7 @@ export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
   registerDocumentAttachmentTools(publicServer, api);
   registerCurrencyRoundingTools(publicServer, api, runtimeSafetyContext);
   registerBankReconciliationTools(publicServer, api, runtimeSafetyContext, toolExposure);
-  registerFinancialStatementTools(publicServer, api, toolExposure);
+  registerFinancialStatementTools(publicServer, api, toolExposure, getActiveConnectionIndex);
   registerAgingTools(publicServer, api, toolExposure);
   if (toolExposure.enableSales) registerRecurringInvoiceTools(publicServer, api, runtimeSafetyContext);
   if (toolExposure.enableTaxTools) registerEstonianTaxTools(publicServer, api, runtimeSafetyContext);

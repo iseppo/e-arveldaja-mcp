@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 269414,
+    "toolsListBytes": 271015,
     "descriptionsBytes": 32853,
-    "inputSchemasBytes": 203509,
+    "inputSchemasBytes": 205110,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21312
@@ -4508,8 +4508,19 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "document_offset": {
+            "description": "For month_end document pages pass document_review.next_offset together with document_source.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "document_source": {
+            "description": "For month_end document pages repeat document_review.source. On restart_required discard all pages.",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
           "fresh": {
-            "description": "Clear cached API/reference data before running the checklist (use after web UI changes).",
+            "description": "The checklist always refreshes active-connection records, including attachment links.",
             "type": "boolean"
           },
           "month": {
@@ -5502,6 +5513,10 @@
                 },
                 "type": "object"
               },
+              "handover": {
+                "description": "With rik, return an accountant review with source references, owner explanations and open questions. No filing or sending.",
+                "type": "boolean"
+              },
               "notes": {
                 "items": {
                   "additionalProperties": false,
@@ -5667,6 +5682,46 @@
                   "from",
                   "to",
                   "confirmed"
+                ],
+                "type": "object"
+              },
+              "preview_previous": {
+                "additionalProperties": false,
+                "description": "Use alone to check the previous report before supplying approved previous.rows. No comparison or approval.",
+                "properties": {
+                  "company": {
+                    "maxLength": 240,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "from": {
+                    "type": "string"
+                  },
+                  "rows": {
+                    "description": "TSV with rida and summa columns. Estonian worksheet-v1 labels or IDs. Signed EUR. Send only the header to get the template.",
+                    "maxLength": 160000,
+                    "type": "string"
+                  },
+                  "source": {
+                    "maxLength": 240,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "to": {
+                    "type": "string"
+                  },
+                  "unit": {
+                    "const": "EUR",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "company",
+                  "from",
+                  "to",
+                  "source",
+                  "unit",
+                  "rows"
                 ],
                 "type": "object"
               },
@@ -5907,7 +5962,7 @@
                     "type": "string"
                   },
                   "reviews": {
-                    "description": "Owner explanations only. Copy review_id from comparison.review_queue.items for the exact comparison. Changed figures or source require fresh review. No approval or filing.",
+                    "description": "Owner explanations only. Copy review_id from comparison.review_queue.items for the exact comparison. For rounding independent of all other rows only, the owner may choose row_review_id instead. No approval or filing.",
                     "items": {
                       "additionalProperties": false,
                       "properties": {
@@ -10437,11 +10492,22 @@
             "type": "string"
           },
           "detail": {
-            "description": "compact caps lists, full returns every line. year_check pages both modes.",
+            "description": "compact caps lists. year_check findings and month_end document review page in both modes.",
             "enum": [
               "compact",
               "full"
             ],
+            "type": "string"
+          },
+          "document_offset": {
+            "description": "For month_end document pages pass document_review.next_offset together with document_source.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "document_source": {
+            "description": "For month_end document pages repeat document_review.source. On restart_required discard all pages.",
+            "pattern": "^[a-f0-9]{64}$",
             "type": "string"
           },
           "evidence_finding_id": {

@@ -14,7 +14,8 @@ import type { ApprovedFigures, VatPeriod } from "./year-check/types.js";
 // balances themselves (chart-of-accounts reference data) are trusted and
 // emitted raw. Ops return EVERY line (no pre-slicing); the façade applies the
 // compact cap. Compact is the default projection; `detail="full"` returns every
-// line inline except for year_check, which pages findings in both modes.
+// line inline except for year_check findings and month-end document review,
+// which page in both modes.
 
 export type AccountingReportType =
   | "year_check"
@@ -43,6 +44,8 @@ export interface RunAccountingReportInput {
   readonly asOfDate?: string;
   /** month_end only — the month (YYYY-MM). */
   readonly month?: string;
+  readonly documentOffset?: number;
+  readonly documentSource?: string;
 }
 
 export interface TrialBalanceResult {
@@ -174,7 +177,6 @@ export interface MonthEndResult extends MonthEndChecklistExtras {
   /** Open month only: not yet due today, but due before month-end. */
   readonly due_before_month_end_receivables?: MonthEndDueList;
   readonly due_before_month_end_payables?: MonthEndDueList;
-  readonly summary: { issues_found: number; ready_to_close: boolean; balance_verification?: "not_performed" };
   readonly warnings: readonly string[];
 }
 

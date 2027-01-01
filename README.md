@@ -14,7 +14,9 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 | [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) | Current balances and up to 90 days of activity. A full import requires the Wise **Transactions** CSV. |
 | [Lightyear](https://lightyear.com/docs/mcp/connect) | Account activity for trades, income and USD holdings. If you use Lightyear’s cost figures for sales, you also need its **Capital Gains** CSV. |
 
-> **What's new? / Mis on uut? (0.78.0)** Ask the assistant about the installed version. Every profile supports `get_setup_instructions` with `{"whats_new":true}`. Where available, `get_server_status` includes the same Estonian and English highlights. No credentials or network needed. During January 2027 the server can append one short hint to the first relevant report in a server session. Clients decide whether to display it. Restarting clears the in-memory flag. Set `EARVELDAJA_DISABLE_RELEASE_HINTS=1` for quiet operation. This leaves operational warnings and on-demand news available.
+> **Annual and monthly reviews (0.79.0).** On standard and full profiles, [preview last year’s spreadsheet rows and prepare a handover for your accountant](docs/aastaaruanne.md). For month-end, ask “What should I resolve first? Check all document pages and draft one request for missing receipts. Send nothing.”
+
+> **What's new? / Mis on uut?** Ask the assistant about the installed version. Every profile supports `get_setup_instructions` with `{"whats_new":true}`. Where available, `get_server_status` includes the same Estonian and English highlights. No credentials or network needed. During January 2027 the server can append one short hint to the first relevant report in a server session. Clients decide whether to display it. Restarting clears the in-memory flag. Set `EARVELDAJA_DISABLE_RELEASE_HINTS=1` for quiet operation. This leaves operational warnings and on-demand news available.
 
 > **Annual report review (0.77.0).** Compare a preview, transferred figures or filed rows, follow one difference through subtotals and check closing balances against documents. [Annual checklist](#annual-checklist) · [Lightyear annual review](#lightyear-annual-review).
 
@@ -476,7 +478,15 @@ Inter-account transfer reconciliation is conservative: if multiple candidate mat
 
 > "Run the month-end close checklist for February 2026"
 
-For a month that is still open, overdue invoices are evaluated as of today (Estonian date). Invoices still payable by month-end are listed separately under `due_before_month_end_*`. For earlier months, the overdue lists use current payment status. An invoice settled later may be missing from the list, so use the ledger to establish the historical balance.
+Use `run_accounting_report` with `{"report":"month_end","month":"2026-02"}`. Follow `close_checklist.first_action`. A blocked check needs resolution or more data. Review outstanding warnings even if the basic checks passed. Continue any pending balance check with its `balance_handle` before assessing coverage.
+
+The separate `missing_documents` report lists records without a direct file link. Month-end `document_review` also checks available links between purchases, outgoing payments and journals. An attachment can point to the wrong file. A missing link can mean the document is stored elsewhere. Check your archive before requesting anything.
+
+For more pages, repeat the month with `document_offset` set to `document_review.next_offset` and `document_source` set to `document_review.source`. Large checks can reuse verified payment details in memory for up to 30 minutes while the ledger lists still match. If balance checks resume, keep both document arguments and add the latest `balance_handle`. Discard old pages on `restart_required` or edits. Start again from page one without handles to refresh all details.
+
+Open months and incomplete checks withhold the draft. Combine the page drafts only after checking coverage and all pages from the same source. Keep each document once and review uncertain links separately. The tool does not select recipients or send messages.
+
+For a month that is still open, overdue invoices are evaluated as of today (Estonian date). Invoices still payable by month-end are listed separately under `due_before_month_end_*`. For earlier months, the check reconstructs open amounts at the cutoff from the ledger and payment links. When that fails, current payment status can hide an invoice settled later. Leave the month open until the historical balance is verified. A purchase-only check cannot clear the whole month. Even when `summary.ready_to_close` is true for the core checks, review any warnings in `close_checklist` before closing.
 
 ### Year-end check
 

@@ -8,7 +8,6 @@ import {
   computeProfitAndLossReport,
   loadMonthEndScan,
   buildMonthEndDueList,
-  monthEndSummary,
 } from "../tools/financial-statements.js";
 import { agingComputationWarnings, historicalAgingWarnings, agingWithCutoff, type AgingInvoiceInput } from "../tools/aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type Cutoff } from "./invoice-cutoff.js";
@@ -133,8 +132,9 @@ class ReportingOperationsImpl implements ReportingOperations {
     if (!month || !parseStrictMonth(month)) {
       return fail("month_required", "month_end requires month in YYYY-MM format.");
     }
-    const { scan, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes } = await loadMonthEndScan(
-      this.api, month, this.enableSales, "guided", input.balanceHandle);
+    const { scan, extras, warnings, dividendShaped, payrollRoutes } = await loadMonthEndScan(
+      this.api, month, this.enableSales, "guided", input.balanceHandle,
+      { offset: input.documentOffset, source: input.documentSource });
     const {
       unconfirmedJournals,
       unconfirmedTransactions: unconfirmedTx,
@@ -175,7 +175,6 @@ class ReportingOperationsImpl implements ReportingOperations {
       overdue_payables: dueList(overduePayables, true),
       ...(monthOpen && this.enableSales ? { due_before_month_end_receivables: dueList(dueBeforeMonthEndReceivables, false) } : {}),
       ...(monthOpen ? { due_before_month_end_payables: dueList(dueBeforeMonthEndPayables, false) } : {}),
-      summary: monthEndSummary(scan, emtaBlockers),
       warnings,
     });
   }

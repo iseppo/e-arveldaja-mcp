@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.79.0] - 2027-01-01
+
+- **Check last year’s figures before comparing reports.** Paste two spreadsheet columns with Estonian row names or worksheet IDs and signed euro amounts. Preview matches and correct unfamiliar or duplicate rows before using the approved figures.
+- **Prepare a handover for your accountant.** See the figures behind differences, example postings, your explanations and open questions together. The handover does not send or file anything. Use a separate annual check for wider bookkeeping issues.
+- **See what to resolve first at month-end.** The checklist separates blockers from items needing review. A partial check cannot clear the whole month.
+- **Draft one request for missing documents.** Check the proposed items across all pages against your own archive. Uncertain links and identified transfers between your accounts stay out of the draft. An attachment link does not verify its contents. Nothing is sent automatically.
+
 ## [0.78.0] - 2027-01-01
 
 - **Review the full effect before approving.** Workflow prompts explain when a bank cleanup can lose information, when confirming a draft needs a new decision and when to leave an account open for review.

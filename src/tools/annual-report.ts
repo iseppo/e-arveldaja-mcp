@@ -4,6 +4,7 @@ import { annualWorksheet, type WorksheetLine, type AnnualWorksheet } from "../re
 import { WorksheetError, worksheetSchema, type WorksheetInput } from "../reporting/annual-worksheet-input.js";
 import { revenueReview } from "../reporting/annual-worksheet-emtak.js";
 import { annualPreparation } from "../reporting/annual-preparation.js";
+import { previousPreview } from "../reporting/annual-previous-preview.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { eurosWithinTolerance } from "../money-cents.js";
 import { createHash } from "node:crypto";
@@ -1281,8 +1282,49 @@ function annualDifferences(sheet: AnnualReportWorksheet) {
 }
 export type AnnualDifferences = ReturnType<typeof annualDifferences>;
 
+function annualHandover(sheet: AnnualReportWorksheet) {
+  const review = annualDifferences(sheet);
+  const { preparation, rows } = sheet;
+  const needed = new Set(review.review_queue.items.map(item => item.worksheet_id));
+  for (const row of review.opening_and_subtotals) needed.add(row.id);
+  // Subtotals can span several levels. Include their source rows once and
+  // keep comparative corrections visible even when the form agrees.
+  const children = new Map(rows.map(r => [r.id, r.sum_of]));
+  for (const id of needed) {
+    if (id) for (const part of children.get(id) ?? []) needed.add(part);
+  }
+  return {
+    ...review, view: "handover" as const,
+    scope_et: "Aruande arvude võrdlus raamatupidajale. Küsi aastakontrolli leiud eraldi. Omaniku väited ja tõendiviited vajavad kontrolli. Suurimad kanded on jooksva perioodi näited. Ära liida koondrea ja alamridade erinevusi.",
+    compared_rows: sheet.comparison!.compared_rows,
+    source_rows: rows.filter(r => needed.has(r.id) || r.correction).map(r => ({
+      id: r.id, concept: r.concept, sum_of: r.sum_of, current_eur: r.current_eur,
+      rounding_eur: r.rounding_eur, previous_eur: r.previous_eur, correction: r.correction,
+      comparative_eur: r.comparative_eur, accounts: r.sources, opening_eur: r.opening_eur, opening_sources: r.opening_sources,
+      posting_count: r.movements?.count, examples: r.movements?.largest_postings.map(p => ({
+        journal_id: p.journal_id, posting_id: p.posting_id, account_id: p.account_id, date: p.date, eur: p.eur,
+      })),
+    })),
+    inventory: preparation.inventory, notes: sheet.questions, checklist: preparation.checklist,
+    management: preparation.activity.sections,
+  };
+}
+export type AnnualHandover = ReturnType<typeof annualHandover>;
+
 export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string,
   worksheet?: WorksheetInput, fresh = false): Promise<Record<string, unknown>> {
+  if (worksheet?.preview_previous) {
+    if (Object.keys(worksheet).some(k => k !== "preview_previous"))
+      throw new WorksheetError("Send preview_previous alone in worksheet. Check the preview before comparing.");
+    const cache = clearRuntimeCaches();
+    const [chart, { journals }, info] = await Promise.all([
+      api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, { reportOnly: true, fresh: true }),
+      api.readonly.getInvoiceInfo(),
+    ]);
+    const period = resolveReportFinancialPeriod({ year, periodStart, periodEnd, journals,
+      accounts: resolveCloseAccounts(chart, undefined, true) });
+    return { ...cacheClearMetadata(cache), ...previousPreview(worksheet.preview_previous, info.invoice_company_name, period) };
+  }
   const cache = fresh || worksheet?.rik || worksheet?.allocation || worksheet?.preparation || worksheet?.postings ? clearRuntimeCaches() : undefined;
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases, allTransactions] = await Promise.all([
     api.readonly.getAccounts(),
@@ -1835,6 +1877,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     work = { ...basis, preparation, emtak: worksheet.emtak ? await revenueReview(api, worksheet.emtak,
       allSales.filter(i => !i.is_deleted && i.status === "CONFIRMED" && i.journal_date >= from && i.journal_date <= to),
       journalRows, revenueAccounts, revenueLine.amount, worksheet.rik?.emtak) : null };
+    if (worksheet.handover) return { ...cacheClearMetadata(cache), ...annualHandover(work) };
     if (worksheet.differences_only) return { ...cacheClearMetadata(cache), ...annualDifferences(work) };
   }
 

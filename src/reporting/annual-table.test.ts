@@ -1,10 +1,47 @@
 import { describe, expect, it } from "vitest";
 import { worksheetSchema } from "./annual-worksheet-input.js";
 import { compareActivities } from "./annual-worksheet-emtak.js";
+import { previousPreview } from "./annual-previous-preview.js";
+import { UNTRUSTED_OCR_START_PREFIX } from "../mcp-json.js";
 
 const company = { company: "Example", from: "2025-01-01", to: "2025-12-31", confirmed: true };
 const source = { ...company, source: "Report", unit: "EUR", taxonomy: "worksheet-v1" };
 const header = "id\tamount\tcomparative\n";
+describe("approved report import preview", () => {
+  const doc = { company: "Example", source: "Report", from: "2024-01-01", to: "2024-12-31", unit: "EUR" as const };
+  const preview = (rows: string) => previousPreview({ ...doc, rows }, doc.company, company);
+  it("shows a template without guessing approval, supports decimal commas and grouped amounts", () => {
+    const empty = preview("rida\tsumma");
+    expect(empty.missing).toHaveLength(21);
+    expect(empty.missing).not.toContain("unmapped");
+    expect(preview("rida\tsumma\nunmapped\t10").rows).toEqual([{ id: "unmapped", amount: 10 }]);
+    expect(empty.rows).toBeNull();
+    expect(empty.source).toContain(UNTRUSTED_OCR_START_PREFIX);
+    const data = preview("\uFEFFrida\tsumma\r\nTööjõukulud\t-1\u00a0234,56\r\nfinance\t0\r\n");
+    expect(data.rows).toEqual([{ id: "staff", amount: -1234.56 }, { id: "finance", amount: 0 }]);
+    expect(data.missing).toContain("revenue");
+    expect(worksheetSchema.parse({ previous: { ...doc, confirmed: true, approved: true, rows: data.rows } }).previous?.rows).toEqual(data.rows);
+  });
+  it("rejects partial imports on any broken line, identifies duplicate aliases and never echoes pasted text", () => {
+    const result = preview("rida\tsumma\nrevenue\t0\nMüügitulu\t2\nsecret-row\t100\nstaff\t\nfinance\t=1+1\nassets\t0\t0");
+    expect(result.rows).toBeNull();
+    expect(result.issues).toEqual([{ line: 3, issue: "duplicate_row" }, { line: 4, issue: "unknown_row" },
+      { line: 5, issue: "invalid_amount" }, { line: 6, issue: "invalid_amount" }, { line: 7, issue: "invalid_columns" }]);
+    expect(JSON.stringify(result)).not.toContain("secret-row");
+  });
+  it.each(["1 2", "1.000,00", "- 4", "1,234", "0e1", "1000000000001", "1\n0"])("rejects ambiguous amount %s", value => {
+    expect(preview("rida\tsumma\nrevenue\t" + value).rows).toBeNull();
+  });
+  it("checks active company, adjacent year, length, headers and row limit", () => {
+    const rows = "rida\tsumma";
+    expect(() => previousPreview({ ...doc, rows }, "Other", company)).toThrow(/company/);
+    for (const dates of [{ to: "2024-11-30" }, { from: "2023-01-01" }, { from: "2025-01-01" }])
+      expect(() => previousPreview({ ...doc, ...dates, rows }, doc.company, company)).toThrow(/period/);
+    expect(() => preview("rida;summa")).toThrow(/TSV/);
+    expect(() => preview(rows + "\nassets\t0".repeat(401))).toThrow(/400/);
+  });
+});
+
 describe("annual spreadsheet paste", () => {
   it("preserves missing comparatives, zero, sign and leading code digits", () => {
     const sheet = worksheetSchema.parse({ rik: { ...source,

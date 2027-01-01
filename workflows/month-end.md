@@ -29,6 +29,10 @@ First run `accounting_inbox` with mode "scan" and read `source_updates` (if it i
 
 Verify the fiscal-year start from the closing records or with the owner. Check the target month and each earlier month back to the verified fiscal-year start, including months in the previous calendar year. For example, a January 2026 close for a December–November year must include December 2025. Any earlier draft, unknown start or gap in coverage blocks the close.
 
+Use `close_checklist.first_action` to decide where to start. Include `earlier_draft_records` for prior invoice and bank drafts in the open books. Check the affected months for the full lists when truncated. Count each record once by kind and ID across all monthly checks.
+
+For `invalid_records`, show each returned kind, ID and reason. A missing ID has a one-based `source_row` in that record list for this read only. Never use a row number as an ID or infer a date, status or amount. These records can come from the wider history because an invalid date can prevent assigning a month. If `truncated`, give the total, review the first 20 and repeat after the source is checked. Keep the month blocked and leave duplicate IDs for manual review.
+
 <!-- E_ARVELDAJA_FEATURE_START:standard -->
 Call `month_end_close_checklist` with `month`: the YYYY-MM value. Overdue and due-before-month-end lists show at most 10 rows (`truncated`); report their `count` and `total`.
 
@@ -72,6 +76,8 @@ Present in priority order:
 
 Report ALL returned blocker lists, including `unconfirmed_sale_invoices`, regardless of which confirmation actions this profile exposes. Determine sales coverage by the PRESENCE of `unconfirmed_sale_invoices`, even when its count is zero; absence means a purchase-side check only. A returned `ready_to_close: false` always means HAS BLOCKERS. Never convert it to READY because a blocker lacks an available action. Show overdue receivables as a warning whenever returned.
 
+Start with `close_checklist.first_action` and show `checks` in order, distinguishing blockers from review items. Apply the same `period.to` to historical statements and aging. A month still open in Tallinn, `sales_checked: false`, incomplete document coverage or a pending balance check prevents a whole-month clearance. `summary.ready_to_close` covers the core checks only. A `review` status still needs an explanation. Complete the other steps below even when the checklist is clear. Counts overlap, so never add the document counts to the issue total.
+
 For a past target month, HAS BLOCKERS also applies to summary.balance_verification="not_performed" or either side of open_balances with null total_open, positive status_conflicts or positive prepayment_gap_partners. Explain the affected side even without invoices. Keep advances separate from invoice totals. Inspect cutoff.partners[].prepayment_gaps in the full aging report for the same month-end (report="aging", detail="full", as_of_date) when available. Otherwise leave the gap open.
 
 <!-- E_ARVELDAJA_FEATURE_START:balance-pages -->
@@ -113,6 +119,12 @@ Inline actions per blocker type:
 
 ## Step 4: Check for missing documents
 
+Use the checklist's `document_review` for evidence. It covers purchase invoices, outgoing payments and manual journals. Finish any pending balance check first. Follow `next_offset` as `document_offset` with `document_source` set to the same `source`, month and connection, even in full detail. Stay with the tool that returned the document page. After a balance continuation keep using the resumable report tool for every page. Keep the page arguments on balance continuations. Stop when no next offset remains. On changes or `restart_required`, discard previous pages and restart. Missing pages or `complete: false` mean HAS BLOCKERS. Never infer zero missing items from a partial check.
+
+Document pages may reuse verified payment details from that snapshot for up to 30 minutes. After edits, restart at the first page without a handle or page arguments. An open month has provisional payment links. Withhold all document requests until the month ends and the new check is complete.
+
+Show covered records and internal transfers separately from uncertain links. Inspect uncertain links before asking anyone for a document. Combine page-level `request_draft` entries for missing candidates once per kind and ID. Check local receipts and external archives with the owner, remove already supplied items, then present one consolidated draft. No message goes out without separate approval of recipient and final text. Recheck after edits. Attachment links alone do not verify file contents.
+
 <!-- E_ARVELDAJA_FEATURE_START:standard -->
 Call `find_missing_documents` with `date_from`: YYYY-MM-01 and `date_to`: the last day of the month.
 <!-- E_ARVELDAJA_FEATURE_END:standard -->
@@ -120,7 +132,7 @@ Call `find_missing_documents` with `date_from`: YYYY-MM-01 and `date_to`: the la
 Call `run_accounting_report` with report="missing_documents", `date_from`: YYYY-MM-01 and `date_to`: the last day of the month.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->
 
-Report the per-section counts of records without their own directly attached document — purchase invoices, manual journals, and bank transactions (RPS requires a source document on every entry); list the returned rows, and call again with `detail: "full"` when a section is `truncated`. The counts are attachment-only: the journal and transaction sections can include drafts (PROJECT rows) and bank payments linked to an invoice whose own document carries the evidence. Check the linked invoice before calling a source document missing, and never suggest attaching a duplicate copy to such a payment.
+Report the per-section counts of records without their own directly attached document — purchase invoices, manual journals, and bank transactions. List the returned rows, and call again with `detail: "full"` when a section is `truncated`. The counts are attachment-only: the journal and transaction sections can include drafts (PROJECT rows) and bank payments linked to an invoice whose own document carries the evidence. Check the linked invoice before calling a source document missing, and never suggest attaching a duplicate copy to such a payment. Keep these raw counts separate from the consolidated request.
 
 <!-- E_ARVELDAJA_FEATURE_START:limited-vat -->
 ## Step 4b: Check whether limited taxpayer VAT applies to the closing period
@@ -169,6 +181,8 @@ Call `run_accounting_report` with report="balance_sheet" and `date_to`: the last
 
 Verify balanced (assets = liabilities + equity). If `check.balanced` is false, treat it as a blocker.
 
+Before summarising, compare each bank account's closing balance at the cutoff with a complete statement for that day. Identify any account you cannot check. A missing or mismatched statement balance, an `incomplete_day` or unresolved held import rows mean HAS BLOCKERS even when the ledger balances internally. Ask for the missing evidence. Do not import or post anything just to complete this check.
+
 ## Step 6: Summary report
 
 ```
@@ -186,6 +200,8 @@ YTD Net Profit:  X.XX EUR
 
 Status: READY TO CLOSE (within the checked coverage) / HAS BLOCKERS
 ```
+
+Purchase-side only means HAS BLOCKERS for the whole month. Explain the missing sales coverage. Use the same status for an open month, incomplete evidence or any unresolved blocker in `close_checklist.checks`. Explain review items separately. Mark each `request_draft` as unsent.
 
 Status is HAS BLOCKERS when `ready_to_close` is false, OR `check.balanced` is false, OR the trial balance or balance sheet is off by 0.01 EUR or more, OR exact duplicates were found<!-- E_ARVELDAJA_FEATURE_START:limited-vat -->, OR an applicable Step 4b VAT check left a blocker<!-- E_ARVELDAJA_FEATURE_END:limited-vat -->. Missing documents, suspicious duplicate matches and overdue items are WARNINGS.
 

@@ -13,6 +13,8 @@ import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalanceProgress, type Cutoff } from "../reporting/invoice-cutoff.js";
+import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
+import { reviewDocuments, type DocumentReview } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
@@ -327,12 +329,19 @@ export interface MonthEndScanInput {
   readonly today?: string;
 }
 
+interface EarlierDraft {
+  kind: "transaction" | "purchase_invoice" | "sale_invoice";
+  date: string;
+  id?: number;
+}
+
 export interface MonthEndScan {
   balanceReviewCount?: number;
   balanceCheckUnavailable?: boolean;
   unconfirmedJournals: Journal[];
   /** Earlier drafts, narrowed to the open books by loadMonthEndScan once the last close is known. */
   earlierUnconfirmedJournalsInYear: Journal[];
+  earlierDrafts: EarlierDraft[];
   unconfirmedTransactions: Transaction[];
   unconfirmedSales: SaleInvoice[];
   unconfirmedPurchases: PurchaseInvoice[];
@@ -361,26 +370,37 @@ export interface MonthEndScan {
 export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
   const { journals, transactions, saleInvoices, purchaseInvoices, dateFrom, dateTo } = input;
 
+  // Invalid identifiers and dates have a separate, sanitised review list.
+  const validDraft = (date: string, id?: number) =>
+    typeof date === "string" && isStrictDate(date) && Number.isSafeInteger(id) && id! > 0;
   const unconfirmedJournals = journals.filter(j =>
-    !j.is_deleted && !j.registered &&
+    !j.is_deleted && !j.registered && validDraft(j.effective_date, j.id) &&
     j.effective_date >= dateFrom && j.effective_date <= dateTo
   );
   const earlierUnconfirmedJournalsInYear = journals
-    .filter(j => !j.is_deleted && !j.registered && j.effective_date < dateFrom)
+    .filter(j => !j.is_deleted && !j.registered && validDraft(j.effective_date, j.id) && j.effective_date < dateFrom)
     .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || (a.id ?? 0) - (b.id ?? 0));
+  const earlierDrafts: EarlierDraft[] = [];
+  function collect(kind: EarlierDraft["kind"], date: string, id?: number) {
+    if (validDraft(date, id) && date < dateFrom) earlierDrafts.push({ kind, date, id });
+  }
+  for (const tx of transactions) if (isProjectTransaction(tx)) collect("transaction", tx.date, tx.id);
+  for (const inv of purchaseInvoices) if (!inv.is_deleted && inv.status === "PROJECT") collect("purchase_invoice", inv.journal_date, inv.id);
+  for (const inv of saleInvoices) if (!inv.is_deleted && inv.status === "PROJECT") collect("sale_invoice", inv.journal_date, inv.id);
+  earlierDrafts.sort((a, b) => a.date.localeCompare(b.date) || a.kind.localeCompare(b.kind) || (a.id ?? 0) - (b.id ?? 0));
 
   const unconfirmedTransactions = transactions.filter(tx =>
-    isProjectTransaction(tx) &&
+    isProjectTransaction(tx) && validDraft(tx.date, tx.id) &&
     tx.date >= dateFrom && tx.date <= dateTo
   );
 
   const unconfirmedSales = saleInvoices.filter(inv =>
-    !inv.is_deleted && inv.status === "PROJECT" &&
+    !inv.is_deleted && inv.status === "PROJECT" && validDraft(inv.journal_date, inv.id) &&
     inv.journal_date >= dateFrom && inv.journal_date <= dateTo
   );
 
   const unconfirmedPurchases = purchaseInvoices.filter(inv =>
-    !inv.is_deleted && inv.status === "PROJECT" &&
+    !inv.is_deleted && inv.status === "PROJECT" && validDraft(inv.journal_date, inv.id) &&
     inv.journal_date >= dateFrom && inv.journal_date <= dateTo
   );
 
@@ -439,6 +459,7 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
   return {
     unconfirmedJournals,
     earlierUnconfirmedJournalsInYear,
+    earlierDrafts,
     unconfirmedTransactions,
     unconfirmedSales,
     unconfirmedPurchases,
@@ -470,14 +491,17 @@ export async function loadMonthEndScan(
   enableSales: boolean,
   hintMode: "standard" | "guided" | "off" = "standard",
   balanceHandle?: string,
-): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; emtaBlockers: number; payrollRoutes: Map<number, PayrollRemainderRoute> }> {
+  page: { offset?: number; source?: string } = {},
+): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; payrollRoutes: Map<number, PayrollRemainderRoute> }> {
   const dateFrom = `${month}-01`;
   const lastDay = getMonthLastDay(month);
   const dateTo = `${month}-${String(lastDay).padStart(2, "0")}`;
 
   const [allJournals, allTx, allSales, allPurchases] = await Promise.all([
-    api.journals.listAll({ reportOnly: true }),
-    api.transactions.listAll({ reportOnly: true }),
+    // Attachment changes can leave the modification cursor unchanged.
+    // Read full lists as the direct attachment audit does.
+    api.journals.listAll(),
+    api.transactions.listAll(),
     enableSales ? api.saleInvoices.listAll() : Promise.resolve([] as SaleInvoice[]),
     api.purchaseInvoices.listAll(),
   ]);
@@ -493,7 +517,8 @@ export async function loadMonthEndScan(
     j.registered && !j.is_deleted && mayAffectCutoff(j.effective_date)));
   const balanceWarnings: string[] = [];
   const read: BalanceRead | undefined = hintMode === "guided"
-    ? { scope: `month_end|${dateTo}|${enableSales}`, handle: balanceHandle } : undefined;
+    ? { scope: `month_end|${dateTo}|${enableSales}`, handle: balanceHandle,
+      documentSource: page.offset ? page.source : undefined } : undefined;
   if (!needsAging && read?.handle) {
     // The target or source lists changed since the pending read.
     read.progress = { status: "restart_required", total: 0, verified: 0, remaining: 0 };
@@ -534,12 +559,14 @@ export async function loadMonthEndScan(
   if (ap && (ap.summary.unresolved_partners || ar?.summary.unresolved_partners)) {
     warnings.push("Unresolved partners excluded from overdue totals. Review the full aging report for this date.");
   }
-  if (hasEmta || (scan.earlierUnconfirmedJournalsInYear.length > 0 && allJournals.some(j => j.registered && !j.is_deleted && j.effective_date <= dateTo))) {
+  const hasEarlierDrafts = scan.earlierUnconfirmedJournalsInYear.length > 0 || scan.earlierDrafts.length > 0;
+  if (hasEmta || (hasEarlierDrafts && allJournals.some(j => j.registered && !j.is_deleted && j.effective_date <= dateTo))) {
     try {
       const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings(undefined, { reportOnly: true })]);
       const { openBooksStart } = await import("./annual-report.js");
       const openFrom = openBooksStart(accounts, journals, dateFrom, dateTo);
       scan.earlierUnconfirmedJournalsInYear = scan.earlierUnconfirmedJournalsInYear.filter(j => j.effective_date >= openFrom);
+      scan.earlierDrafts = scan.earlierDrafts.filter(row => row.date >= openFrom);
       if (hasEmta) {
         emtaFindings = detectEmtaCitDoubleExpense({
           journals, accounts: resolveEmtaCitAccounts(accounts), dateFrom: openFrom, dateTo,
@@ -555,7 +582,7 @@ export async function loadMonthEndScan(
         emtaBlockers = 1;
         warnings.push("The EMTA dividend tax check (income tax expensed twice on 5830) could not read the chart or journals and was skipped. Re-run before closing.");
       }
-      if (scan.earlierUnconfirmedJournalsInYear.length) warnings.push("The last close could not be verified. All earlier drafts are listed for review.");
+      if (hasEarlierDrafts) warnings.push("The last close could not be verified. All earlier drafts are included in the counts.");
     }
   }
   const earlier = scan.earlierUnconfirmedJournalsInYear;
@@ -618,9 +645,37 @@ export async function loadMonthEndScan(
       yearEnd = calendar && { ...calendar, unresolved: true };
     }
   }
+  // Don't mix an interim view (without payment allocations) with final
+  // document pages. Restart on drift even if the offset is still in range.
+  const invalidRecords = invalidMonthRecords(dateTo, allTx, allPurchases, allSales, allJournals);
+  const invalidRows = invalidRecords.count;
+  const documents = read?.progress ? undefined : reviewDocuments({
+    dateFrom, dateTo, enableSales, transactions: books?.transactions ?? allTx,
+    purchases: allPurchases.map(p => {
+      const settlements = books?.offsets?.get(p);
+      return settlements ? { ...p, settlements } : p;
+    }),
+    journals: allJournals, postings: books?.journals, accounts: books?.accounts,
+    // An open month has list rows only. A payment with its own attachment
+    // may settle an invoice even when neither list exposes the other ID.
+    incomplete: scan.monthOpen || !!scan.balanceCheckUnavailable || !!books?.unverifiedDetails || invalidRows > 0,
+    offset: page.offset, source: page.source,
+  });
+  if (documents?.complete && documents.next_offset) read?.retainForDocuments?.(documents.source);
   const extras: MonthEndChecklistExtras = {
+    ...monthClose(scan, emtaBlockers, {
+      from: dateFrom, to: dateTo, sales: enableSales, documents, progress: read?.progress,
+      emtaWarnings: Math.max(0, emtaFindings.length - emtaBlockers), invalidRows,
+    }),
+    ...(documents && { document_review: documents }),
+    ...(invalidRows > 0 && { invalid_records: invalidRecords }),
     ...(read?.progress && { balance_progress: read.progress }),
     ...(ap && { open_balances: { payables: ap.summary, ...(ar && { receivables: ar.summary }) } }),
+    ...(scan.earlierDrafts.length > 0 && { earlier_draft_records: {
+      count: scan.earlierDrafts.length,
+      items: scan.earlierDrafts.slice(0, EARLIER_UNCONFIRMED_ID_CAP),
+      truncated: scan.earlierDrafts.length > EARLIER_UNCONFIRMED_ID_CAP,
+    } }),
     ...(earlier.length > 0 && {
       earlier_unconfirmed_in_year: {
         count: earlier.length,
@@ -641,20 +696,14 @@ export async function loadMonthEndScan(
         (hintMode === "standard" ? `run prepare_year_end_close with year ${yearEnd.year} (read-only) to check that the year is ready to close.` : "review the financial year with the accountant."),
     }),
   };
-  return { scan, dateTo, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes };
+  return { scan, dateTo, extras, warnings, dividendShaped, payrollRoutes };
 }
 
 /** Month-end `summary` block (issue count + ready_to_close). */
 export function monthEndSummary(scan: MonthEndScan, reviewCount = 0): { issues_found: number; ready_to_close: boolean; balance_verification?: "not_performed" } {
-  reviewCount += scan.balanceReviewCount ?? 0;
-  return {
-    issues_found: reviewCount + scan.earlierUnconfirmedJournalsInYear.length + scan.unconfirmedJournals.length + scan.unconfirmedTransactions.length +
-      scan.unconfirmedSales.length + scan.unconfirmedPurchases.length +
-      scan.overdueReceivables.length + scan.overduePayables.length,
-    ...(scan.balanceCheckUnavailable && { balance_verification: "not_performed" as const }),
-    ready_to_close: !scan.balanceCheckUnavailable && reviewCount === 0 && scan.earlierUnconfirmedJournalsInYear.length === 0 && scan.unconfirmedJournals.length === 0 && scan.unconfirmedTransactions.length === 0 &&
-      scan.unconfirmedSales.length === 0 && scan.unconfirmedPurchases.length === 0,
-  };
+  return monthClose(scan, reviewCount, {
+    from: scan.overdueAsOf, to: scan.overdueAsOf, sales: true, emtaWarnings: 0, invalidRows: 0,
+  }).summary;
 }
 
 export function monthOpenWarning(month: string, today: string, dateTo: string): string {
@@ -740,8 +789,11 @@ export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: stri
   return warnings;
 }
 
-/** Fields month_end_close_checklist adds beside the shared month-end lists (present only when non-empty). */
-export interface MonthEndChecklistExtras {
+/** Both month-end surfaces use the same readiness decision and evidence. */
+export interface MonthEndChecklistExtras extends ReturnType<typeof monthClose> {
+  invalid_records?: ReturnType<typeof invalidMonthRecords>;
+  document_review?: DocumentReview;
+  earlier_draft_records?: { count: number; items: EarlierDraft[]; truncated: boolean };
   balance_progress?: BalanceProgress;
   open_balances?: { payables: Cutoff["summary"]; receivables?: Cutoff["summary"] };
   earlier_unconfirmed_in_year?: { count: number; oldest_date: string; ids: number[]; ids_truncated?: true };
@@ -751,10 +803,16 @@ export interface MonthEndChecklistExtras {
 
 const EARLIER_UNCONFIRMED_ID_CAP = 20;
 
+export const documentPageSchema = {
+  document_offset: z.number().int().nonnegative().optional().describe("For month_end document pages pass document_review.next_offset together with document_source."),
+  document_source: z.string().regex(/^[a-f0-9]{64}$/).optional().describe("For month_end document pages repeat document_review.source. On restart_required discard all pages."),
+};
+
 export function registerFinancialStatementTools(
   server: McpServer,
   api: ApiContext,
   toolExposure?: Partial<Pick<ToolExposureConfig, "enableSales" | "enableAnnualReport">>,
+  getActiveConnectionIndex?: () => number | undefined,
 ): void {
   const enableSales = toolExposure?.enableSales !== false;
   const enableAnnualReport = toolExposure?.enableAnnualReport !== false;
@@ -860,12 +918,14 @@ export function registerFinancialStatementTools(
       : "Check draft payroll remainders, possible double expense of dividend tax, unconfirmed journals/purchase invoices, unreconciled bank transactions, and overdue payables. Overdue = due date before overdue_as_of (the month's last day, or today while the month is still open; invoices falling due from today up to and including month-end are listed separately under due_before_month_end_payables).",
     {
       month: z.string().regex(monthRegex, "Expected YYYY-MM").refine(v => parseStrictMonth(v) !== undefined, "Expected a real calendar month (YYYY-MM)").describe("Month to check (YYYY-MM, e.g. 2026-02)"),
-      fresh: z.boolean().optional().describe("Clear cached API/reference data before running the checklist (use after web UI changes)."),
+      ...documentPageSchema,
+      fresh: z.boolean().optional().describe("The checklist always refreshes active-connection records, including attachment links."),
     },
     { ...readOnly, title: "Month-End Close Checklist" },
-    async ({ month, fresh }) => {
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
-      const { scan, extras, warnings, dividendShaped, emtaBlockers, payrollRoutes } = await loadMonthEndScan(api, month, enableSales, enableAnnualReport ? "standard" : "off");
+    async ({ month, document_offset, document_source }) => {
+      const cacheClear = clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() });
+      const { scan, extras, warnings, dividendShaped, payrollRoutes } = await loadMonthEndScan(api, month, enableSales,
+        enableAnnualReport ? "standard" : "off", undefined, { offset: document_offset, source: document_source });
       const {
         unconfirmedJournals,
         unconfirmedTransactions: unconfirmedTx,
@@ -946,7 +1006,6 @@ export function registerFinancialStatementTools(
               due_before_month_end_payables: dueList(dueBeforeMonthEndPayables, false),
             }),
             ...extras,
-            summary: monthEndSummary(scan, emtaBlockers),
             ...cacheClearMetadata(cacheClear),
             ...(warnings.length > 0 && { warnings }),
             ...(tips !== undefined && { tips }),

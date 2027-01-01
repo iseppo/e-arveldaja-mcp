@@ -30,6 +30,8 @@ Official EMTA sources:
 
 ## Workflow
 
+If the check fails because the company's VAT status is unknown, withhold the conclusion. Report only returned figures. A failed lookup does not establish zero turnover. Verify status separately with the owner. Never change a setting as part of this read-only check.
+
 1. Call `check_vat_registration_threshold` for the requested year. For periods before {{E_ARVELDAJA_VAT:SCOPE_EFFECTIVE_DATE}}, report historical turnover as evidence only. Withhold a threshold conclusion until the rules for that period are verified.
 2. First establish the source of each amount. If the user mentioned finance, insurance, real estate, exempt services, or incidental transactions, pass those amounts in the matching arguments:
    - `financial_turnover`

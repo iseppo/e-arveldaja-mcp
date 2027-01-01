@@ -830,6 +830,103 @@ describe("getMonthLastDay (via month_end_close_checklist)", () => {
 // ---------------------------------------------------------------------------
 
 describe("month_end_close_checklist", () => {
+  const monthReview = async (handler: ReturnType<typeof setupTool>, page: Record<string, unknown> = {}) =>
+    parseToolPayload<MonthEndChecklistExtras>((await handler({ month: "2024-03", ...page })).content[0]!.text);
+
+  it("prioritises unresolved payments and keeps external bank text out of the checklist and request", async () => {
+    const handler = setupTool("month_end_close_checklist", { transactions: [
+      { id: 2, date: "2024-03-31", amount: 99, status: "PROJECT", type: "C", description: "PRIVATE MESSAGE" },
+      { id: 3, date: "2024-04-01", amount: 99, status: "PROJECT", type: "C" },
+    ] });
+    const result = await monthReview(handler);
+    expect(result.close_checklist).toMatchObject({
+      period: { from: "2024-03-01", to: "2024-03-31" }, status: "blocked", first_action: expect.stringContaining("Match"),
+    });
+    expect(result.close_checklist.checks[0]).toMatchObject({ code: "unresolved_payments", count: 1 });
+    expect(JSON.stringify([result.close_checklist, result.document_review])).not.toContain("PRIVATE MESSAGE");
+    expect(result.summary.ready_to_close).toBe(false);
+  });
+
+  it("does not clear a month while it is still open, even on the last day", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2024-03-31T20:59:59Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
+    const handler = setupTool("month_end_close_checklist", {});
+    expect(await monthReview(handler)).toMatchObject({ summary: { ready_to_close: false },
+      close_checklist: { status: "blocked", checks: [{ code: "month_open" }] } });
+    vi.setSystemTime(new Date("2024-03-31T21:00:00Z"));
+    expect(await monthReview(handler)).toMatchObject({ summary: { ready_to_close: true },
+      close_checklist: { status: "clear", checks: [] } });
+  });
+
+  it("withholds the request when open-month headers omit a linked payment with a document", async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2024-03-20T12:00:00Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
+    const tx = { id: 2, date: "2024-03-15", amount: 25, clients_id: 1, cl_currencies_id: "EUR", status: "CONFIRMED",
+      accounts_dimensions_id: 1, type: "C", uploaded_files_id: 123 };
+    const api = createApi({ transactions: [tx], purchaseInvoices: [
+      makePurchaseInvoice({ id: 7, journal_date: "2024-03-01", create_date: "2024-03-01", gross_price: 70, term_days: 7 }),
+    ] });
+    const get = vi.fn().mockResolvedValue({ ...tx, items: [{ amount: 25, relation_table: "purchase_invoices", relation_id: 7 }] });
+    Object.assign(api.transactions, { get });
+    const { extras } = await loadMonthEndScan(api, "2024-03", true);
+    expect(get).not.toHaveBeenCalled();
+    expect(extras).toMatchObject({
+      document_review: { complete: false, request_draft: null },
+      summary: { ready_to_close: false }, close_checklist: { status: "blocked" },
+    });
+  });
+
+  it("pages evidence against a stable source and withholds the draft if a previous page changes", async () => {
+    const transactions = Array.from({ length: 11 }, (_, i) => ({
+      id: i + 1, date: "2024-03-01", status: "CONFIRMED", amount: i + 1, type: "C",
+      accounts_dimensions_id: 1, cl_currencies_id: "EUR", uploaded_files_id: 77 + i,
+    }));
+    const handler = setupTool("month_end_close_checklist", { transactions });
+    const first = (await monthReview(handler)).document_review!;
+    expect(first).toMatchObject({ total: 11, next_offset: 10, complete: true, counts: { covered: 11 } });
+    const page = { document_offset: first.next_offset, document_source: first.source };
+    const next = (await monthReview(handler, page)).document_review!;
+    expect(next.items.map(row => row.id)).toEqual([11]);
+    expect(next.next_offset).toBeUndefined();
+    expect(clearRuntimeCachesMock).toHaveBeenCalledTimes(2);
+    transactions[0].uploaded_files_id = 0;
+    expect(await monthReview(handler, page)).toMatchObject({
+      document_review: { restart_required: true, complete: false, items: [], request_draft: null },
+      close_checklist: { status: "blocked" }, summary: { ready_to_close: false },
+    });
+  });
+
+  it("blocks partial evidence without claiming that the invalid row is missing", async () => {
+    const result = await monthReview(setupTool("month_end_close_checklist", {
+      transactions: [{ id: 7, type: "C", date: "2024-02-31", status: "PROJECT", amount: 2 }],
+    }));
+    expect(result).toMatchObject({
+      invalid_records: { count: 1, truncated: false, items: [{ kind: "transaction", id: 7, reason: "invalid_date" }] },
+      document_review: { complete: false, request_draft: null, counts: { missing: 0 } },
+      summary: { ready_to_close: false }, close_checklist: { status: "blocked" },
+    });
+  });
+
+  it("bounds invalid record references and never copies a malformed date, status or ID", async () => {
+    const tx = { id: 9, type: "C", date: "2024-03-12", status: "PROJECT", amount: 2 };
+    const result = await monthReview(setupTool("month_end_close_checklist", {
+      transactions: [tx, tx, { ...tx, id: "PRIVATE ID" }, { ...tx, id: 10, date: "2024-03-10 PRIVATE DATE" },
+        ...Array.from({ length: 19 }, (_, i) => ({ ...tx, id: 11 + i, status: "PRIVATE STATUS" }))],
+    }));
+    expect(result.invalid_records).toMatchObject({ count: 22, truncated: true });
+    expect(result.invalid_records!.items).toHaveLength(20);
+    expect(result.invalid_records!.items.slice(0, 4)).toEqual([
+      { kind: "transaction", id: 9, reason: "duplicate_id" },
+      { kind: "transaction", id: null, reason: "invalid_id", source_row: 3 },
+      { kind: "transaction", id: 10, reason: "invalid_date" },
+      { kind: "transaction", id: 11, reason: "unknown_status" },
+    ]);
+    expect(JSON.stringify(result)).not.toContain("PRIVATE");
+    expect(result.summary.ready_to_close).toBe(false);
+  });
+
   it("discloses current payment status even when a historical month has no remaining debt", async () => {
     const handler = setupTool("month_end_close_checklist", {});
     expect((await handler({ month: "2024-03" })).content[0]!.text).toContain("current payment status");
@@ -859,7 +956,7 @@ describe("month_end_close_checklist", () => {
         status: "PROJECT",
       })],
     });
-    registerFinancialStatementTools(server, api, { enableSales: false });
+    registerFinancialStatementTools(server, api, { enableSales: false }, () => 3);
     const registration = server.registerTool.mock.calls.find(
       ([name]: [string]) => name === "month_end_close_checklist",
     );
@@ -871,6 +968,8 @@ describe("month_end_close_checklist", () => {
     const payload = parseMcpResponse(result.content[0]!.text);
 
     expect(api.saleInvoices.listAll).not.toHaveBeenCalled();
+    expect(clearRuntimeCachesMock).toHaveBeenCalledWith({ connectionIndex: 3 });
+    expect(payload).toMatchObject({ close_checklist: { sales_checked: false, status: "blocked" }, summary: { ready_to_close: false } });
     expect(payload).not.toHaveProperty("unconfirmed_sale_invoices");
     expect(payload).not.toHaveProperty("overdue_receivables");
     expect(payload).toHaveProperty("unconfirmed_purchase_invoices");
@@ -1667,6 +1766,30 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect((await run("2026-01", { journals: [draft(13, "2025-12-31")] })).summary.ready_to_close).toBe(false);
   });
 
+  it("counts earlier bank and invoice drafts only after the last verified closing date", async () => {
+    const close = makeJournal("2024-12-31", [makePosting(9000, "D", 10), makePosting(2970, "C", 10)],
+      { id: 100, operation_type: "YEAR_CLOSING", title: "Lõpetamine (periood: 01.01.2024-31.12.2024)" });
+    const invoice = { id: 7, journal_date: "2025-01-03", create_date: "2025-01-03", term_days: 1, status: "PROJECT" };
+    const tx = { id: 7, date: "2025-01-01", status: "PROJECT", amount: 10, type: "C" };
+    const options = {
+      accounts: [makeAccount(1210, "D", "Varad", "Ostjate arved"), makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele")],
+      journals: [close], transactions: [tx, { ...tx, id: 8, date: "2024-12-31" }, { ...tx, id: 9, is_deleted: true }],
+      purchaseInvoices: [makePurchaseInvoice(invoice)], saleInvoices: [makeSaleInvoice(invoice)],
+    };
+    const expected = { count: 3, items: [
+      { kind: "transaction", id: 7, date: "2025-01-01" },
+      { kind: "purchase_invoice", id: 7, date: "2025-01-03" }, { kind: "sale_invoice", id: 7, date: "2025-01-03" },
+    ], truncated: false };
+    const result = await run("2025-02", options);
+    expect(result.earlier_draft_records).toEqual(expected);
+    expect(result.summary).toMatchObject({ issues_found: 3, ready_to_close: false });
+    expect(result.close_checklist).toMatchObject({ status: "blocked", checks: [{ code: "earlier_draft_records", count: 3 }] });
+    const guided = await createReportingOperations(createApi(options), true).run({ report: "month_end", month: "2025-02" });
+    expect(guided).toMatchObject({ ok: true, value: { earlier_draft_records: expected } });
+    const hidden = await run("2025-02", options, { enableSales: false });
+    expect(hidden.earlier_draft_records?.items).toEqual(expected.items.slice(0, 2));
+  });
+
   it("omits earlier_unconfirmed_in_year when there are none and caps the id list", async () => {
     expect((await run("2026-05", { journals: [draft(14, "2026-05-02")] })).earlier_unconfirmed_in_year).toBeUndefined();
     const many = Array.from({ length: 22 }, (_, i) => draft(100 + i, "2026-02-10"));
@@ -1784,7 +1907,11 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     expect(advisory.summary).toEqual({ issues_found: 0, ready_to_close: true });
   });
 
-  it("carries a December EMTA finding into January until corrected or the books are closed", async () => {
+  it("carries a December EMTA finding into January until corrected or the books are closed", async ({ onTestFinished }) => {
+    // Both months must already have ended before a corrected January can be ready.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2027-03-02T10:00:00Z"));
+    onTestFinished(() => { vi.useRealTimers(); });
     const accounts = [
       makeAccount(1210, "D", "Varad", "Ostjate arved"),
       makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),

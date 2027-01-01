@@ -36,6 +36,9 @@ interface Basis {
 
 function validate(input: WorksheetInput, b: Basis) {
   const { previous, rik, taxonomy } = input;
+  if (input.preview_previous) throw new WorksheetError("Preview the previous report separately.");
+  if (input.handover && (!rik || input.postings || input.differences_only))
+    throw new WorksheetError("For handover include RIK data and omit postings and differences_only.");
   if (input.differences_only && (!rik || input.postings)) {
     throw new WorksheetError("For differences_only include RIK data and omit postings.");
   }

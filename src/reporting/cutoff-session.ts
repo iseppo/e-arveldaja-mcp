@@ -4,7 +4,13 @@ import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import type { Transaction } from "../types/api.js";
 
-export interface BalanceRead { scope: string; handle?: string; progress?: BalanceProgress }
+export interface BalanceRead {
+  scope: string;
+  handle?: string;
+  progress?: BalanceProgress;
+  documentSource?: string;
+  retainForDocuments?: (source: string) => void;
+}
 export interface BalanceProgress {
   status: "pending" | "restart_required" | "incomplete";
   balance_handle?: string;
@@ -76,6 +82,13 @@ export function balanceSession(api: ApiContext, read: BalanceRead, total: number
   }
   const digest = hash.digest("hex");
   if (read.handle === undefined) {
+    // A later document page can reuse the finished read only against the
+    // same ordered ledger. The original balance handles remain consumed.
+    const saved = read.documentSource && sessions.get("documents:" + read.documentSource);
+    if (saved && saved.api === api && saved.connection === api.transactions && saved.digest === digest) {
+      warnings.push("Document continuation uses the verified payment details of the first page. Start again from page one after any edits.");
+      return saved;
+    }
     return { api, connection: api.transactions, identity, scope: read.scope, total, digest, expires: now + lifetime, bytes: 0,
       items: new Map(), offsets: new Map(), failures: new Map(), retry: new Map() };
   }
@@ -91,6 +104,16 @@ export function balanceSession(api: ApiContext, read: BalanceRead, total: number
   sessions.delete(key);
   session.previous = key;
   return session;
+}
+
+// Keep completed allocations within the same four-slot budget. Do not
+// displace a pending balance check or renew the lifetime on page access.
+export function offerDocumentSnapshot(session: Session, read: BalanceRead) {
+  if (read.documentSource || session.failures.size || counts(session).remaining) return;
+  read.retainForDocuments = source => {
+    if (sessions.size >= 4) return;
+    sessions.set("documents:" + source, { ...session, previous: undefined, expires: performance.now() + lifetime });
+  };
 }
 
 export function storeDetail<T extends unknown[] | string>(session: Session, target: Map<number, T>, index: number, value: T): boolean {

@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 87,
-    "toolsListBytes": 120205,
+    "toolsListBytes": 120565,
     "descriptionsBytes": 17678,
-    "inputSchemasBytes": 81636,
+    "inputSchemasBytes": 81996,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9675
@@ -3207,8 +3207,19 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "document_offset": {
+            "description": "For month_end document pages pass document_review.next_offset together with document_source.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "document_source": {
+            "description": "For month_end document pages repeat document_review.source. On restart_required discard all pages.",
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
           "fresh": {
-            "description": "Clear cached API/reference data before running the checklist (use after web UI changes).",
+            "description": "The checklist always refreshes active-connection records, including attachment links.",
             "type": "boolean"
           },
           "month": {

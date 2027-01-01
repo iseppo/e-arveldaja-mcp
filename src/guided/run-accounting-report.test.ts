@@ -39,6 +39,43 @@ function setup(api: ApiContext, enableSales = true, getActiveConnectionIndex?: (
 const parse = (r: { content: Array<{ text: string }> }) => parseMcpResponse(r.content[0]!.text) as any;
 
 describe("run_accounting_report façade", () => {
+  it("identifies malformed header records without exposing upstream values", async () => {
+    const handler = setup(makeApi({ transactions: { listAll: async () => [
+      { id: 52, date: "2023-02-01", amount: 30, status: "PRIVATE STATUS", type: "C" },
+      { id: 7, date: "2023-02-31", amount: 5, status: "PROJECT", type: "C" },
+    ] } }));
+    const result = await handler({ report: "month_end", month: "2023-03" });
+    expect(parseToolPayload<unknown>(result.content[0]!.text)).toMatchObject({
+      invalid_records: { count: 2, truncated: false, items: [
+        { kind: "transaction", id: 52, reason: "unknown_status" },
+        { kind: "transaction", id: 7, reason: "invalid_date" },
+      ] },
+      summary: { ready_to_close: false },
+    });
+    expect(result.content[0]!.text).not.toContain("PRIVATE STATUS");
+    expect(result.content[0]!.text).not.toContain("2023-02-31");
+  });
+  it("accepts document pages only for month_end and keeps the full and compact page sizes equal", async () => {
+    const handler = setup(makeApi({ transactions: { listAll: async () => Array.from({ length: 11 }, (_, i) => ({
+      id: i + 1, type: "C", amount: i + 1, status: "CONFIRMED", accounts_dimensions_id: 1,
+      cl_currencies_id: "EUR", date: "2023-02-28", description: "PRIVATE NOTE", uploaded_files_id: 7 + i,
+    })) } }));
+    const args = { report: "month_end", month: "2023-02" };
+    const result = await handler({ ...args, detail: "full" });
+    const payload = parseToolPayload<import("../tools/financial-statements.js").MonthEndChecklistExtras>(result.content[0]!.text);
+    const first = payload.document_review!;
+    expect(first.items).toHaveLength(10);
+    expect(first.next_offset).toBe(10);
+    expect(payload.close_checklist).toMatchObject({ status: "clear", period: { to: "2023-02-28" } });
+    expect(result.content[0]!.text).not.toContain("PRIVATE NOTE");
+    const page = { document_offset: first.next_offset, document_source: first.source };
+    expect(await handler({ report: "aging", ...page })).toMatchObject({ isError: true });
+    const next = await handler({ ...args, ...page });
+    expect(parseToolPayload<unknown>(next.content[0]!.text)).toMatchObject({
+      document_review: { source: first.source, items: [{ id: 11 }] },
+    });
+  });
+
   it("rejects a balance continuation outside the two cutoff reports", async () => {
     const result = await setup(makeApi())({ report: "trial_balance", balance_handle: "f67126d0-263b-400d-93b0-fbe81ac30f88" });
     expect(result.isError).toBe(true);
@@ -101,7 +138,11 @@ describe("run_accounting_report façade", () => {
       expect(first).not.toHaveProperty("open_balances");
       expect(first).not.toHaveProperty("payables");
       expect(first).toMatchObject({ warnings: expect.arrayContaining([expect.stringContaining("balance_handle")]) });
-      if (report === "month_end") expect(first).toMatchObject({ summary: { ready_to_close: false, balance_verification: "not_performed" } });
+      if (report === "month_end") {
+        expect(first).not.toHaveProperty("document_review");
+        expect(first).toMatchObject({ summary: { ready_to_close: false, balance_verification: "not_performed" },
+          close_checklist: { status: "blocked", first_action: expect.stringContaining("balance_handle") } });
+      }
       expect(details()).toHaveLength(100);
       const final = await read(first.balance_progress!.balance_handle);
       expect(final.balance_progress).toBeUndefined();

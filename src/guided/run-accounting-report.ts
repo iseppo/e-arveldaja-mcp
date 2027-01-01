@@ -17,6 +17,7 @@ import { createReportingOperations } from "../reporting/operations.js";
 import { trackReportCompletion } from "../reporting/report-completion.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { wrapMissingDocuments } from "../tools/document-audit.js";
+import { documentPageSchema } from "../tools/financial-statements.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import type {
   AccountingReportResult,
@@ -189,9 +190,13 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full",
     case "month_end":
       return {
         report: "month_end",
+        close_checklist: value.close_checklist,
+        document_review: value.document_review,
+        invalid_records: value.invalid_records,
         ...(value.balance_progress ? { balance_progress: value.balance_progress }
           : value.open_balances ? { open_balances: value.open_balances } : {}),
         earlier_unconfirmed_in_year: value.earlier_unconfirmed_in_year,
+        earlier_draft_records: value.earlier_draft_records,
         emta_cit_double_expense: value.emta_cit_double_expense,
         year_end_hint: value.year_end_hint,
         month: value.month,
@@ -244,6 +249,8 @@ const approvedReport = z.object({
 
 interface ReportArgs {
   balance_handle?: string;
+  document_offset?: number;
+  document_source?: string;
   annual_review?: AnnualReviewInput;
   coverage?: "sample" | "complete";
   coverage_handle?: string;
@@ -297,13 +304,17 @@ export function registerRunAccountingReportTool(
       as_of_date: z.string().optional().describe("aging only: cutoff date (YYYY-MM-DD, default today)."),
       balance_handle: z.string().uuid().optional().describe("aging or month_end only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required."),
       month: z.string().optional().describe("month_end only: month (YYYY-MM)."),
-      detail: z.enum(["compact", "full"]).optional().describe("compact caps lists, full returns every line. year_check pages both modes."),
+      ...documentPageSchema,
+      detail: z.enum(["compact", "full"]).optional().describe("compact caps lists. year_check findings and month_end document review page in both modes."),
       fresh: z.boolean().optional().describe("Clear the active connection's cached API/reference data before computing (use after web UI changes)."),
     },
     { ...readOnly, title: "Run Accounting Report" },
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
       const balanceRead = args.report === "aging" || args.report === "month_end";
+      if (args.report !== "month_end" && (args.document_offset != null || args.document_source != null)) {
+        return textResult({ error: "Document pages require month_end.", category: "invalid_report_options" }, true);
+      }
       if (args.balance_handle && !balanceRead) {
         return textResult({ error: "balance_handle requires aging or month_end.", category: "invalid_report_options" }, true);
       }
@@ -361,6 +372,7 @@ export function registerRunAccountingReportTool(
       const outcome = await operations.run({
         report: args.report as AccountingReportResult["report"],
         balanceHandle: args.balance_handle,
+        documentOffset: args.document_offset, documentSource: args.document_source,
         year: args.year,
         annualReview: args.annual_review, coverage: args.coverage, coverageHandle: args.coverage_handle,
         readPage: evidence || args.offset !== undefined, coverageBatchSize: args.coverage_batch_size,

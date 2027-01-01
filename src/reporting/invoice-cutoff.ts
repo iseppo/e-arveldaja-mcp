@@ -15,7 +15,7 @@ import { todayInTallinn } from "../local-date.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { YearLedger } from "./year-check/types.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
-import { balanceSession, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
+import { balanceSession, offerDocumentSnapshot, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
 export type { BalanceRead, BalanceProgress } from "./cutoff-session.js";
 
 type Invoice = SaleInvoice | PurchaseInvoice;
@@ -96,7 +96,10 @@ export function verifiedOffsets(inv: Invoice, detail: Invoice): number[] | undef
 
 export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | null, purchases: PurchaseInvoice[] | null,
   knownTransactions?: Transaction[], warnings: string[] = [], read?: BalanceRead): Promise<Books | undefined> {
-  if (read) delete read.progress;
+  if (read) {
+    delete read.progress;
+    delete read.retainForDocuments;
+  }
   if (!api.readonly?.getAccounts || !api.journals?.listAllWithPostings || !api.transactions?.listAll) return;
   let limited = false;
   async function attempt<T>(read: () => Promise<T>) {
@@ -207,6 +210,7 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
     warnings.push(`${unverifiedDetails} payment or settlement detail(s) could not be verified. Check unresolved links and subsequent events. ` +
       examples.join(", ") + (limited ? " Rate limited. Wait for the cooldown before retrying." : ""));
   }
+  if (session && read && !unverifiedDetails) offerDocumentSnapshot(session, read);
   const merged = new Map<Transaction, Transaction>();
   for (const [index, allocations] of items) merged.set(need[index], { ...need[index], items: allocations });
   const offsets = new Map<Invoice, number[]>();

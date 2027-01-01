@@ -8,7 +8,7 @@ const tool = "run_accounting_report";
 describe("read-only release hints", () => {
   afterEach(() => vi.unstubAllEnvs());
   it("saves the hint until the requested ledger read finishes", () => {
-    const hint = createReleaseHint("0.78.0", active);
+    const hint = createReleaseHint("0.79.0", active);
     const args = { report: "year_check", coverage: "complete" };
     for (const [status, fingerprint] of [["incomplete", null], ["pending", "0123456789abcdef"], ["complete", "0123456789abcdef"]]) {
       const payload = { report: "year_check", ledger_fingerprint: fingerprint, coverage: { status } };
@@ -18,9 +18,10 @@ describe("read-only release hints", () => {
     }
   });
   it("adds a separate block once, only after relevant successful work", () => {
-    const hint = createReleaseHint("0.78.0", active);
+    const hint = createReleaseHint("0.79.0", active);
     for (const [name,args] of [
       ["get_setup_instructions", {}], ["send_feedback", {}], [tool, { report: "aging" }],
+      ["generate_annual_report_data", { worksheet: { preview_previous: {} } }],
       [tool, { report: "year_check", offset: 1 }], [tool, { report: "year_check", coverage_handle: "page" }],
       ["generate_annual_report_data", { worksheet: { postings: { row: "assets" } } }],
     ] as const) expect(hint(name, args, ok)).toBe(ok);
@@ -37,16 +38,22 @@ describe("read-only release hints", () => {
     expect(hint(tool, { report: "year_check" }, ok)).toBe(ok);
     expect(ok.content).toHaveLength(1);
   });
+  it("saves the notice for month-end when the annual worksheet is unavailable", () => {
+    const hint = createReleaseHint("0.79.0", active, false);
+    expect(hint(tool, { report: "year_check" }, ok)).toBe(ok);
+    expect(hint(tool, { report: "month_end" }, ok)).not.toBe(ok);
+    expect(whatsNew("0.79.0").en.highlights.filter(s => s.includes("standard and full"))).toHaveLength(2);
+  });
   it("distinguishes a new session, expiry, version mismatch and opt-out", () => {
-    const first = (t = active, v = "0.78.0") => createReleaseHint(v, t)(tool, {report: "year_check", annual_review: {}}, ok);
+    const first = (t = active, v = "0.79.0") => createReleaseHint(v, t)(tool, {report: "year_check", annual_review: {}}, ok);
     expect(first()).not.toBe(ok);
     expect(first()).not.toBe(ok);
     expect(first(() => Date.parse("2027-02-01T00:00:00+02:00"))).toBe(ok);
     expect(first(() => Date.parse("2026-12-01"))).toBe(ok);
-    expect(first(active, "0.79.0")).toBe(ok);
-    expect(whatsNew("0.79.0").et.highlights).toEqual([]);
+    expect(first(active, "0.80.0")).toBe(ok);
+    expect(whatsNew("0.80.0").et.highlights).toEqual([]);
     vi.stubEnv("EARVELDAJA_DISABLE_RELEASE_HINTS", "1");
     expect(first()).toBe(ok);
-    expect(whatsNew("0.78.0").et.highlights).toHaveLength(3);
+    expect(whatsNew("0.79.0").et.highlights).toHaveLength(3);
   });
 });

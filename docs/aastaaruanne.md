@@ -1,6 +1,6 @@
 # Aastaaruande ettevalmistamine e-arveldaja MCP-ga
 
-Versioon 0.78.0. Esimene küsimus on, kas e-arveldaja on andmed juba edastanud. Ava **Aruandlus → Majandusaasta aruannete esitamine**. Kontrolli ettevõtet, perioodi, aruande tüüpi ja edastamise aega.
+Versioon 0.79.0. Esimene küsimus on, kas e-arveldaja on andmed juba edastanud. Ava **Aruandlus → Majandusaasta aruannete esitamine**. Kontrolli ettevõtet, perioodi, aruande tüüpi ja edastamise aega.
 
 - Kui olemasoleva perioodi real on **OK**, jätka olemasoleva aruandega aruandluskeskkonnas. Enne uut edastust selgita, mis eelmisega juhtus. Andmete ülekandmine ei kinnita registrile esitamist.
 - Kui rida puudub, kontrolli ka aruandluskeskkonnas pooleli või juba esitatud aruandeid. Mõni aruanne võib olla alustatud väljaspool e-arveldajat.
@@ -93,6 +93,18 @@ Esimese vastuse `worksheet.rows` annab kasutatavad rea tunnused. Lisa kinnitatud
 
 Kasuta ettevõtte täpset nime. Töölehel on kulu negatiivne. Eelmise aasta korrigeerimisel lisa põhjus ja tõend. Vormide andmed tuleb anda tabeliridadena. PDF-ist või XBRL-ist automaatset importi pole. Toote praegune EMTAK-kood on vihje, mitte tõend ajaloolise arverea koodi kohta.
 
+### Eelmise aruande eelvaade
+
+Kui tabelis on eestikeelsed reanimed, alusta eraldi päringust. Näiteks lõpeb uus aruandeaasta 30.06.2026 ja eelmise aasta aruanne 30.06.2025.
+
+```json
+{"year":2026,"period_start":"2025-07-01","period_end":"2026-06-30","worksheet":{"preview_previous":{"company":"Näidis OÜ","from":"2024-07-01","to":"2025-06-30","source":"Kinnitatud aruanne lk 4","unit":"EUR","rows":"rida\tsumma\nMüügitulu\t49 000\nTööjõukulud\t-12 000"}}}
+```
+
+Üksnes päisega `rida\tsumma` saad väljale `template` kõik 21 põhirea nimetused ja tunnused. Väljal `optional` on vajaduse korral ka kaardistamata tulude ja kulude rida `unmapped`. Kasuta täpset nime või tunnust. Koonda finantstulud ja -kulud ise ning kontrolli, et muu omakapital ei sisaldaks varasemate perioodide jaotamata kasumit ega aruandeaasta tulemit. Siin võib tuhandete vahel olla tühik. Eelvaade toetab ainult eurodes töölehe vormi `worksheet-v1`.
+
+Vigane või korduv rida peatab kogu impordi. Vaata väljalt `issues` reanumbrit koos päisereaga. Kontrolli väljalt `missing` puuduvaid ridu ja ära asenda neid oletatud nullidega. Võrdle väljundi `rows` summasid ja märke algdokumendiga. Alles pärast ettevõtte, perioodi ja aruande kinnitamise kontrolli asenda `preview_previous` objektiga `previous`. Säilita allika andmed, anna `rows` väärtuseks kontrollitud ridade loend ning lisa `confirmed=true` ja `approved=true`. Eelvaade ei säilita ridu ega kinnita aruannet.
+
 ### Tabelist kleepimine ja erinevuste selgitamine
 
 Tabeli võib kleepida tekstina. Kopeeri päis ja kuni 400 andmerida. Veerge eraldab tabeldusmärk. Ära kasuta tuhandete eraldajat ega valemeid. Sendid võib eraldada koma või punktiga. RIKi arvud anna täiseurodes. Kui võrdlusarv puudub, jäta viimane lahter tühjaks ja säilita seda eraldav tabeldusmärk.
@@ -108,7 +120,13 @@ Näiteks asenda ülal `rik.rows` väärtus tekstiga `"id\tamount\tcomparative\nr
 
 Valik `worksheet.differences_only=true` jätab välja täielikud põhiaruanded. Vaata üle `review_queue` ja tõendilüngad. Täisvaates asub järjekord väljal `worksheet.comparison.review_queue`. Iga omaniku selgituse jaoks lisa `worksheet.rik.reviews` loendisse vastava rea `review_id`, liik `category` (rounding, reclassification, correction, missing_data või other), põhjus `reason` ja tõend `evidence`. Selgitused tuleb järgmisel korral uuesti kaasa anda. Muutunud võrdluse korral näitab `stale_reviews` aegunud tunnuseid. Selgitus ei kaota erinevust ega kinnita kannet.
 
+Kui omanik on tõendanud ühe euro ümardusvahe ühel lähtereal ja selgitus ei sõltu ühestki teisest reast, võib ta valida `review_id` väärtuseks selle rea `row_review_id`. Liik peab olema `rounding`. Reapõhist tunnust pakutakse ainult siis, kui täiseurodes vormisumma jääb täpsest summast vähem kui euro kaugusele, kõik jooksva aasta read on kaardistatud ja sisestatud, eraldi detailkaardistusi pole ning sama koondrea sees pole vastassuunalisi erinevusi. Nii saab selgitus sõltumatu rea muutumisel kehtima jääda. Sama rea kannete või lähteandmete muutus ja hiljem ilmnev vastassuunaline erinevus nõuavad uut kontrolli. Kasuta koondridade, ümberliigituste ja kahtluste korral alati tavalist `review_id`. Ühe euro vahe üksi ei tõenda ümardust.
+
 Algkannete vaatamiseks küsi eraldi `worksheet.postings={"row":"revenue"}`. Otsi sama rea alt `movements.page`. Järgmised kuni 50 rida saad, kui annad koos rea tunnusega kaasa `fingerprint` ja väljale `offset` väärtuse `next_offset`. Muutuse korral alusta uuesti. Koondrea allikad leiad väljal `sum_of`. Algsaldo ja aruandeaasta tulemi sulgemiskanne jäävad välja. Eelmise aasta tulemi ülekanne võib jaotamata kasumi liikumistes olla nähtav.
+
+### Üleandmine raamatupidajale
+
+Korda võrdlust andmetega `worksheet.rik` ja valikuga `worksheet.handover=true`. Jäta välja `postings` ja `differences_only`. Lisa uuesti varasemad tõendiviited ja selgitused. Vaates on erinevuste järjekord, koondridade seosed, alg- ja lõppsaldode lähtekontod ja kuni viis suurimat jooksva perioodi näidiskannet lähterea kohta (`source_rows`), saldokinnitused (`inventory`), lisade küsimused ja vastused (`notes`), juhtkonna selgitused (`management`) ning järelkontrolli seis. Kontrolli alati ka puuduvaid tõendeid, aegunud selgitusi ja aastakontrolli eraldi tulemusi. Koondrea mõju näita ühe korra. Tööriist ei saada andmeid raamatupidajale.
 
 ### Saldod, hilisemad maksed ja juhtkonna selgitused
 

@@ -2,12 +2,12 @@
   "profile": "guided-sales",
   "measurement": {
     "toolCount": 20,
-    "toolsListBytes": 57551,
+    "toolsListBytes": 57930,
     "descriptionsBytes": 5480,
-    "inputSchemasBytes": 47201,
+    "inputSchemasBytes": 47580,
     "largestTool": {
       "name": "run_accounting_report",
-      "bytes": 12386
+      "bytes": 12765
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 8931,
@@ -1762,11 +1762,22 @@
             "type": "string"
           },
           "detail": {
-            "description": "compact caps lists, full returns every line. year_check pages both modes.",
+            "description": "compact caps lists. year_check findings and month_end document review page in both modes.",
             "enum": [
               "compact",
               "full"
             ],
+            "type": "string"
+          },
+          "document_offset": {
+            "description": "For month_end document pages pass document_review.next_offset together with document_source.",
+            "maximum": 9007199254740991,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "document_source": {
+            "description": "For month_end document pages repeat document_review.source. On restart_required discard all pages.",
+            "pattern": "^[a-f0-9]{64}$",
             "type": "string"
           },
           "evidence_finding_id": {

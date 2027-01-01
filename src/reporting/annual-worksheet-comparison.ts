@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { toCents } from "../money-cents.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
-import type { WorksheetInput } from "./annual-worksheet-input.js";
+import { WorksheetError, type WorksheetInput } from "./annual-worksheet-input.js";
 
 type Row = {
   id: string;
@@ -41,32 +41,70 @@ const byId = (a: { id: string }, b: { id: string }) => a.id < b.id ? -1 : a.id >
 const accountCents = (sources: Row["sources"]) => sources?.map(a => [a.account_id, toCents(a.amount)])
   .sort(([a], [b]) => a - b);
 
+// Check the raw signed differences before any proposed reclassification.
+// Opposite signs anywhere under the same total can mask each other, even
+// across several subtotal levels or when the net effect is nonzero.
+function roundingCandidates(rows: Row[], rik: NonNullable<WorksheetInput["rik"]>) {
+  const amounts = new Map(rik.rows.map(r => [r.id, r.amount]));
+  const eligible = new Set<string>();
+  const children = new Map(rows.map(r => [r.id, r.sum_of ?? []]));
+  const parts = new Set(rows.flatMap(r => r.sum_of ?? []));
+  const deltas = new Map<string, number>();
+  if (amounts.size !== rows.length) return eligible;
+  for (const row of rows) {
+    const amount = row.concept && amounts.get(row.concept);
+    if (typeof amount !== "number") return eligible;
+    deltas.set(row.id, amount - row.whole_eur);
+  }
+  for (const root of rows.filter(r => !parts.has(r.id))) {
+    const group = new Set([root.id]);
+    for (const id of group) for (const child of children.get(id) ?? []) group.add(child);
+    const signs = new Set([...group].map(id => Math.sign(deltas.get(id)!)).filter(Boolean));
+    if (signs.size === 1) for (const id of group) if (!children.get(id)?.length) eligible.add(id);
+  }
+  return eligible;
+}
+
 // An explanation can depend on other rows (offsets, subtotals, EMTAK).
-// Bind every note to the whole comparison, excluding the notes themselves
+// By default bind notes to the whole comparison, excluding the notes themselves
 // and presentation data such as wrapped text with random nonces.
 export function comparisonQueue(rows: (Row & { cents: number; opening_sources?: Row["sources"] })[],
   differences: ComparisonDifference[], rik: NonNullable<WorksheetInput["rik"]>, input: WorksheetInput) {
   const { reviews, rows: supplied, emtak, ...source } = rik;
   const { previous, taxonomy } = input;
-  const snapshot = digest({
-    source, supplied: [...supplied].sort(byId),
+  const context = {
+    source,
     emtak: emtak?.slice().sort((a, b) => Number(a.code) - Number(b.code) || a.code.length - b.code.length),
     first_year: input.profile?.first_year,
     previous: previous && { ...previous, rows: [...previous.rows].sort(byId) },
     details: taxonomy?.details?.map(d => ({ ...d, accounts: [...d.accounts].sort((a,b) => a - b) })).sort(byId),
-    ledger: rows.map(r => ({ id: r.id, concept: r.concept, cents: r.cents, postings: r.movements?.source_fingerprint,
-      sources: accountCents(r.sources), opening: accountCents(r.opening_sources) })).sort(byId),
-  });
-  const byConcept = new Map(rows.map(r => [r.concept, r.id]));
+  };
+  const ledger = rows.map(r => ({ id: r.id, concept: r.concept, cents: r.cents, postings: r.movements?.source_fingerprint,
+    sources: accountCents(r.sources), opening: accountCents(r.opening_sources) })).sort(byId);
+  const snapshot = digest({ ...context, supplied: [...supplied].sort(byId), ledger });
+  const rowContext = digest({ ...context, mappings: ledger.map(({ id, concept }) => ({ id, concept })) });
+  const byConcept = new Map(ledger.map(r => [r.concept, r]));
+  const byForm = new Map(supplied.map(r => [r.id, r]));
+  const eligible = taxonomy?.details?.length ? new Set<string>() : roundingCandidates(rows, rik);
   const pending = new Map(reviews?.map(r => [r.review_id, r]));
   const items = differences.map(d => {
     const review_id = digest({ snapshot, difference: d });
-    const note = pending.get(review_id);
+    // Narrow opt-in only for an independently evidenced one-euro rounding
+    // difference on a source row. Never use for offsets or subtotals.
+    const row = byConcept.get(d.id);
+    const row_review_id = row?.postings && d.field === "current" && d.expected != null && d.supplied != null &&
+      Math.abs(d.expected - d.supplied) === 1 && Math.abs(d.supplied * 100 - row.cents) < 100 && eligible.has(row.id)
+      ? digest({ rowContext, row, supplied: byForm.get(d.id), difference: d }) : undefined;
+    const independent = row_review_id && pending.get(row_review_id);
+    if (independent && (independent.category !== "rounding" || pending.has(review_id)))
+      throw new WorksheetError("Use row_review_id only for an independent rounding explanation. Send one review per difference.");
+    const note = independent || pending.get(review_id);
+    if (row_review_id) pending.delete(row_review_id);
     pending.delete(review_id);
     return {
-      ...d, worksheet_id: byConcept.get(d.id) ?? null, review_id,
+      ...d, worksheet_id: row?.id ?? null, review_id, row_review_id,
       status: note ? "owner_explained" as const : "open" as const,
-      owner_review: note ? { category: note.category, reason: wrapUntrustedOcr(note.reason),
+      owner_review: note ? { category: note.category, scope: independent ? "single_row" : "comparison", reason: wrapUntrustedOcr(note.reason),
         evidence: wrapUntrustedOcr(note.evidence) } : null,
       action_et: action(d),
     };
