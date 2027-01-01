@@ -89,6 +89,10 @@ export function workflowIntent(goal: string): Route | undefined {
       / (?:annual reports?|annual financial statements?|(?:majandus)?aasta ?aruan(?:ne\p{L}*|de\p{L}*)|andmesil[dt]\p{L}*) /u.test(words)) {
     return { id: "annual-report-review" };
   }
+  if (!bank && !purchase && !statement && !bankMatch && !classify && !receipts &&
+      / (?:(?:(?:juhi|juhtkonna|juhatuse) )?kuu ?ülevaa[dt]e\p{L}*|(?:juhi|juhtkonna|juhatuse) ülevaa[dt]e\p{L}*|month(?:ly)? (?:management |manager s )?overview|manage(?:ment|r|r s) (?:monthly )?overview) /u.test(words)) {
+    return { id: "month-overview" };
+  }
   if (prohibitBooking || (bank && reviewOnly)) return { gap: "review" };
   if (bank && (statement || connection || / (?:import|impordi\p{L}*|loe sisse) /u.test(words))) {
     if (noConnection && !file) return { gap: "source" };

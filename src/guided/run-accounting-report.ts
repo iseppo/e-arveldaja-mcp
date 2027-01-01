@@ -20,6 +20,7 @@ import { wrapMissingDocuments } from "../tools/document-audit.js";
 import { documentPageSchema } from "../tools/financial-statements.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { isInterimBalanceRead } from "../reporting/cutoff-session.js";
+import type { MonthOverviewResult } from "../reporting/month-overview.js";
 import { isYearCheckPage } from "../reporting/year-check/loader.js";
 import type {
   AccountingReportResult,
@@ -29,7 +30,7 @@ import type {
 } from "../reporting/types.js";
 
 // GUIDED FAÇADE. `run_accounting_report` unifies trial_balance / balance_sheet /
-// profit_and_loss / aging / month_end behind ONE guided-visible tool over the
+// profit_and_loss / aging / month_end / month_overview behind ONE guided-visible tool over the
 // typed ReportingOperations. It calls NO MCP handler, never parses an MCP
 // response, and never surfaces a delegated granular tool name. This façade is
 // the SOLE wrapUntrustedOcr site: it wraps the SAME import-origin fields the
@@ -94,6 +95,23 @@ function renderCounted<T, R>(list: { count: number; items: readonly T[] }, detai
 function wrapYearParty<T extends YearCheckParty>(row: T, maxChars: number) {
   const label = capUntrustedText(typeof row.party === "string" ? row.party : undefined, maxChars);
   return { ...row, party: wrapUntrustedOcr(label.text), ...(label.truncated ? { party_truncated: true } : {}) };
+}
+
+function wrapWho<T extends { who?: string }>(row: T) {
+  return { ...row, ...(row.who && { who: wrapUntrustedOcr(capUntrustedText(row.who, 80).text) }) };
+}
+
+function renderOverview(value: MonthOverviewResult): Record<string, unknown> {
+  if (!("profit" in value)) return value;
+  const side = (row: typeof value.overdue.payables) => "largest" in row ? { ...row, largest: row.largest.map(wrapWho) } : row;
+  const { overdue, unusual_costs } = value;
+  return {
+    ...value,
+    overdue: { ...overdue, receivables: side(overdue.receivables), payables: side(overdue.payables) },
+    unusual_costs: { ...unusual_costs, items: unusual_costs.items?.map(item => ({ ...item, entries: item.entries.map(wrapWho) })) ?? null },
+    open_questions: value.open_questions.map(q => "accounts" in q && q.accounts
+      ? { ...q, accounts: q.accounts.map(a => ({ ...a, name: wrapUntrustedOcr(capUntrustedText(a.name, 80).text) })) } : q),
+  };
 }
 
 function renderReport(value: AccountingReportResult, detail: "compact" | "full", offset = 0): Record<string, unknown> {
@@ -215,6 +233,8 @@ function renderReport(value: AccountingReportResult, detail: "compact" | "full",
         summary: value.summary,
         ...(value.warnings.length > 0 ? { warnings: value.warnings } : {}),
       };
+    case "month_overview":
+      return renderOverview(value);
     case "missing_documents":
       return { report: "missing_documents", ...wrapMissingDocuments(value, detail === "full" ? Infinity : COMPACT_ITEM_CAP) };
     case "receipt_client_alignment": {
@@ -286,9 +306,9 @@ export function registerRunAccountingReportTool(
 
   registerTool(server,
     "run_accounting_report",
-    "Accounting reports. year_check reviews cash, banks, duplicates, payees, cut-off, unpaid invoices, VAT, closing, documents, dividends, loans, equity, fixed assets, payroll, taxes, stock and purchase classification. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+    "Accounting reports. year_check reviews cash, banks, duplicates, payees, cut-off, unpaid invoices, VAT, closing, documents, dividends, loans, equity, fixed assets, payroll, taxes, stock and purchase classification. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. month_overview summarises one month for the owner. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
     {
-      report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "missing_documents", "receipt_client_alignment", "year_check"]).describe("Which report to run."),
+      report: z.enum(["trial_balance", "balance_sheet", "profit_and_loss", "aging", "month_end", "month_overview", "missing_documents", "receipt_client_alignment", "year_check"]).describe("Which report to run."),
       year: z.number().int().min(2000).max(2200).optional().describe("Required for year_check. Year the financial year ends in. Optional date_from/date_to override its boundaries."),
       offset: z.number().int().nonnegative().optional().describe("year_check findings: pass next_offset to continue."),
       coverage: z.enum(["sample", "complete"]).optional().describe("year_check only. Default sample. Complete reads bounded batches. Reuse coverage_handle with unchanged inputs until no pending details remain."),
@@ -305,8 +325,8 @@ export function registerRunAccountingReportTool(
       date_from: z.string().optional().describe("Period start (YYYY-MM-DD). Required for profit_and_loss; optional for trial_balance."),
       date_to: z.string().optional().describe("Period end / balance date (YYYY-MM-DD). balance_sheet defaults to today; trial_balance without it counts every posting (period.to=\"unbounded\")."),
       as_of_date: z.string().optional().describe("aging only: cutoff date (YYYY-MM-DD, default today)."),
-      balance_handle: z.string().uuid().optional().describe("aging or month_end only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required."),
-      month: z.string().optional().describe("month_end only: month (YYYY-MM)."),
+      balance_handle: z.string().uuid().optional().describe("aging, month_end or month_overview only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required."),
+      month: z.string().optional().describe("month_end and month_overview: month (YYYY-MM)."),
       ...documentPageSchema,
       detail: z.enum(["compact", "full"]).optional().describe("compact caps lists. year_check findings and month_end document review page in both modes."),
       fresh: z.boolean().optional().describe("Clear the active connection's cached API/reference data before computing (use after web UI changes). Ignored with balance_handle or coverage_handle."),
@@ -314,12 +334,12 @@ export function registerRunAccountingReportTool(
     { ...readOnly, title: "Run Accounting Report" },
     async (args: ReportArgs) => {
       const detail = args.detail ?? "compact";
-      const balanceRead = args.report === "aging" || args.report === "month_end";
+      const balanceRead = args.report === "aging" || args.report === "month_end" || args.report === "month_overview";
       if (args.report !== "month_end" && (args.document_offset != null || args.document_source != null)) {
         return textResult({ error: "Document pages require month_end.", category: "invalid_report_options" }, true);
       }
       if (args.balance_handle && !balanceRead) {
-        return textResult({ error: "balance_handle requires aging or month_end.", category: "invalid_report_options" }, true);
+        return textResult({ error: "balance_handle requires aging, month_end or month_overview.", category: "invalid_report_options" }, true);
       }
       const evidence = args.evidence_finding_id !== undefined;
       if (args.report !== "year_check" && (args.annual_review || args.coverage || args.coverage_handle || args.coverage_batch_size != null ||

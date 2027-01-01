@@ -98,6 +98,12 @@ export function verifiedOffsets(inv: Invoice, detail: Invoice): number[] | undef
 
 const detailBudget = balanceBatch;
 
+/** Errors that end the whole report instead of leaving one part unknown. */
+export function endsReport(error: unknown): boolean {
+  return error instanceof ConnectionSwitchInterruptedError || isSetupModeError(error) ||
+    error instanceof InvocationStoppedError || (error instanceof Error && error.name === "AbortError");
+}
+
 export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | null, purchases: PurchaseInvoice[] | null,
   knownTransactions?: Transaction[], warnings: string[] = [], read?: BalanceRead): Promise<Books | undefined> {
   if (read) {
@@ -109,8 +115,7 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
   async function attempt<T>(read: () => Promise<T>) {
     try { return await read(); }
     catch (error) {
-      if (error instanceof ConnectionSwitchInterruptedError || isSetupModeError(error) ||
-        error instanceof InvocationStoppedError || (error instanceof Error && error.name === "AbortError")) throw error;
+      if (endsReport(error)) throw error;
       const failure = error as { status?: number; code?: string } | null;
       limited ||= failure?.status === 429 || failure?.code === "auth_cooldown";
       return undefined;
@@ -556,7 +561,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
   return { open, summary, partners, invoices, sales, unverified };
 }
 
-export type Cutoff = NonNullable<ReturnType<typeof reconstructInvoices>>;
+export type Cutoff<T extends Invoice = Invoice> = NonNullable<ReturnType<typeof reconstructInvoices<T>>>;
 
 /** Reuse the complete annual snapshot. Never fetch extra data during projection. */
 export function annualInvoiceBalances(data: YearLedger) {

@@ -30,6 +30,22 @@ Prepare a compact financial overview for the active e-arveldaja connection.
 
 This workflow is read-only. It should feel like a dashboard, not a ledger export.
 
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_START:month-overview -->
+Capability condition for `month-overview`: inspect the connected MCP server's advertised tool list before this section. Run this section only when every named tool is advertised: `run_accounting_report`. Otherwise skip this section and continue with the surrounding workflow. Never call a missing tool to probe capability.
+
+## One month for the manager
+
+When the user asks for a monthly or management overview, call `run_accounting_report` once with report="month_overview" and `month`, and skip all the steps below. If no month was named, ask which one or propose the last finished month. Add `fresh: true` after changes in the e-arveldaja web UI.
+
+- While `balance_progress.status` is pending, show the figures already known and say that overdue invoices are not yet known. Repeat with the same month and the latest `balance_progress.balance_handle` as `balance_handle`. Wait for any rate-limit cooldown first. The last answer replaces the first. On restart_required, start again without the handle. On incomplete, say that overdue invoices could not be checked.
+- Use the returned figures only. Never calculate, estimate or fill in a null. Say it is unknown and give its reason.
+- Order: result, cash, overdue invoices, unusual costs with their reasons, what may still change these figures (`open_questions`), what was not covered (`not_covered`).
+- Name the month and the comparison months. For `provisional` say what is open. For `partial` give `known_part` as the verified part only, never as the total.
+- An empty unusual-cost list means no account exceeded the limit in `rule`, not that there were no unusual costs.
+- An overdue invoice with `paid_later` was overdue at month-end and has been paid since. Do not suggest a reminder for it.
+- In Estonian say "kirjendama" for booking and use plain words instead of field names.
+<!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:month-overview -->
+
 ## Period selection
 
 - If the user asks for a specific period, use its first day as `date_from` AND its last day as `date_to` (the reporting date).

@@ -6,7 +6,7 @@ import { debit } from "./holders.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
 type Role = "salary" | "board" | "socialCost" | "payable" | "holiday" | "social" | "vat" | "incomeTax" | "tax" | "prepaid";
-function roles(data: YearLedger) {
+function roles(data: Pick<YearLedger, "accounts">) {
   const salary = payrollLiabilityCandidates(resolvePayrollLiability(data.accounts));
   const map = new Map<number, Role>();
   for (const a of data.accounts) {
@@ -30,7 +30,7 @@ function roles(data: YearLedger) {
   return map;
 }
 
-export function payrollAccountIds(data: YearLedger) {
+export function payrollAccountIds(data: Pick<YearLedger, "accounts">) {
   return new Set(roles(data).keys());
 }
 

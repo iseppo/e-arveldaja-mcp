@@ -24,6 +24,7 @@ export type AccountingReportType =
   | "profit_and_loss"
   | "aging"
   | "month_end"
+  | "month_overview"
   | "missing_documents"
   | "receipt_client_alignment";
 
@@ -44,7 +45,7 @@ export interface RunAccountingReportInput {
   readonly period?: { from?: string; to?: string };
   /** aging only — the as-of cutoff date (YYYY-MM-DD, default today). */
   readonly asOfDate?: string;
-  /** month_end only — the month (YYYY-MM). */
+  /** month_end and month_overview — the month (YYYY-MM). */
   readonly month?: string;
   readonly documentOffset?: number;
   readonly documentSource?: string;
@@ -201,6 +202,7 @@ export type ReceiptClientAlignmentReportResult = {
 } & ReceiptClientAlignmentCore;
 
 export type AccountingReportResult =
+  | import("./month-overview.js").MonthOverviewResult
   | YearCheckResult
   | TrialBalanceResult
   | BalanceSheetResult

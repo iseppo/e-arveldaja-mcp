@@ -12,6 +12,7 @@ import {
 import { agingComputationWarnings, historicalAgingWarnings, agingWithCutoff, type AgingInvoiceInput } from "../tools/aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type Cutoff } from "./invoice-cutoff.js";
 import { computeMissingDocuments } from "../tools/document-audit.js";
+import { loadMonthOverview } from "./month-overview.js";
 import { computeReceiptClientAlignment } from "./receipt-client-alignment.js";
 import { todayInTallinn } from "../local-date.js";
 import { parseStrictMonth } from "../strict-date.js";
@@ -78,6 +79,12 @@ class ReportingOperationsImpl implements ReportingOperations {
       case "profit_and_loss": return this.profitAndLoss(input);
       case "aging": return this.aging(input);
       case "month_end": return this.monthEnd(input);
+      case "month_overview": {
+        const { month } = input;
+        if (!month || !parseStrictMonth(month)) return fail("month_required", "month_overview requires month in YYYY-MM format.");
+        if (`${month}-01` > todayInTallinn()) return fail("month_not_started", `Month ${month} has not started yet.`);
+        return ok(await loadMonthOverview(this.api, month, this.enableSales, { handle: input.balanceHandle, interim: input.interimBalance }));
+      }
       case "missing_documents": return this.missingDocuments(input);
       case "receipt_client_alignment": return this.receiptClientAlignment(input);
       default:

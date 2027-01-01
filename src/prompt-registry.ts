@@ -181,6 +181,7 @@ function surfaceVariants(standardTool: string, guidedTool: string): PromptVarian
 
 const BALANCE_VARIANT: PromptVariant = { name: "balance-pages", advertisedTools: ["run_accounting_report"] };
 const COMPANY_OVERVIEW_VARIANTS: readonly PromptVariant[] = [
+  { name: "month-overview", advertisedTools: ["run_accounting_report"] },
   BALANCE_VARIANT,
   ...surfaceVariants("compute_balance_sheet", "run_accounting_report"),
   { name: "sales", advertisedTools: ["compute_receivables_aging"] },

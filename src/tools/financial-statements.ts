@@ -16,7 +16,7 @@ import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalancePro
 import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
 import { reviewDocuments, type DocumentReview } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
-import { loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
+import { loadJournalsWithOpeningBalance, openingFromApi } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import type { ToolExposureConfig } from "../config.js";
 import { todayInTallinn } from "../local-date.js";
@@ -252,6 +252,13 @@ export async function computeBalanceSheetReport(
   };
 }
 
+/** True for the year-end closing journals that profit and loss leaves out. */
+export function closingJournalTest(accounts: Account[]): (journal: Journal) => boolean {
+  const currentYearProfitAccount = resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule());
+  const profitAndLossAccounts = closingProfitAndLossAccountIds(accounts, resolveCalculatedResultAccount(accounts));
+  return journal => isYearEndClosingJournal(journal, undefined, currentYearProfitAccount, profitAndLossAccounts);
+}
+
 /**
  * Profit and loss for a period. The calculated-result account 9000
  * ("Arvestuslik koondtulemus", name-resolved) is excluded: under RIK's
@@ -260,22 +267,25 @@ export async function computeBalanceSheetReport(
  * journals (YECL-YYYY on YYYY-12-31) are excluded too: they zero every
  * Tulud/Kulud account into equity, so including them would report 0 revenue,
  * 0 expenses and 0 profit for any period that contains a legacy-closed year.
+ * `loaded`: a ledger already read, so several periods share one snapshot.
  */
 export async function computeProfitAndLossReport(
   api: ApiContext,
   dateFrom: string,
   dateTo: string,
+  loaded?: { accounts: Account[]; journals: Journal[] },
 ): Promise<Omit<ProfitAndLossResult, "report">> {
-  const [{ journals, opening }, accounts] = await Promise.all([loadJournalsWithOpeningBalance(api, { reportOnly: true }), api.readonly.getAccounts()]);
+  const [{ journals, opening }, accounts] = loaded
+    ? [{ journals: loaded.journals, opening: openingFromApi(loaded.journals) }, loaded.accounts] as const
+    : await Promise.all([loadJournalsWithOpeningBalance(api, { reportOnly: true }), api.readonly.getAccounts()]);
   const calculatedResultAccount = resolveCalculatedResultAccount(accounts);
-  const currentYearProfitAccount = resolveCurrentYearProfitAccount(accounts, getCurrentYearProfitAccountRule());
-  const profitAndLossAccounts = closingProfitAndLossAccountIds(accounts, calculatedResultAccount);
+  const isClosing = closingJournalTest(accounts);
   const excludedClosing = new Set<number | undefined>();
   const allBalances = await computeAllBalances(api, dateFrom, dateTo, {
     preloadedAccounts: accounts,
     preloadedJournals: journals,
     journalFilter: journal => {
-      if (!isYearEndClosingJournal(journal, undefined, currentYearProfitAccount, profitAndLossAccounts)) return true;
+      if (!isClosing(journal)) return true;
       excludedClosing.add(journal.id);
       return false;
     },
@@ -480,6 +490,17 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
   };
 }
 
+/** What the scan was calculated from, so another report can use the same snapshot. */
+interface MonthEndSource {
+  /** Absent for an open month and while balances are unverified. */
+  books?: Awaited<ReturnType<typeof loadCutoffBooks>>;
+  receivables?: Cutoff<SaleInvoice>;
+  payables?: Cutoff<PurchaseInvoice>;
+  sales: SaleInvoice[];
+  purchases: PurchaseInvoice[];
+  transactions: Transaction[];
+}
+
 /**
  * Month bounds, the four list reads and gatherMonthEndScan — shared by
  * month_end_close_checklist and the run_accounting_report month_end op.
@@ -493,7 +514,7 @@ export async function loadMonthEndScan(
   balanceHandle?: string,
   page: { offset?: number; source?: string } = {},
   interimBalance = false,
-): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; payrollRoutes: Map<number, PayrollRemainderRoute> }> {
+): Promise<{ scan: MonthEndScan; dateTo: string; extras: MonthEndChecklistExtras; warnings: string[]; dividendShaped: Set<number>; payrollRoutes: Map<number, PayrollRemainderRoute>; source: MonthEndSource }> {
   const dateFrom = `${month}-01`;
   const lastDay = getMonthLastDay(month);
   const dateTo = `${month}-${String(lastDay).padStart(2, "0")}`;
@@ -709,7 +730,8 @@ export async function loadMonthEndScan(
         (hintMode === "standard" ? `run prepare_year_end_close with year ${yearEnd.year} (read-only) to check that the year is ready to close.` : "review the financial year with the accountant."),
     }),
   };
-  return { scan, dateTo, extras, warnings, dividendShaped, payrollRoutes };
+  return { scan, dateTo, extras, warnings, dividendShaped, payrollRoutes,
+    source: { books, receivables: ar, payables: ap, sales: allSales, purchases: allPurchases, transactions: allTx } };
 }
 
 /** Month-end `summary` block (issue count + ready_to_close). */

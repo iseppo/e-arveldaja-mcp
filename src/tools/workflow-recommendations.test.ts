@@ -734,6 +734,18 @@ describe("recommend_workflow", () => {
     })]);
   });
 
+  const overviewGoals = ["Tee juhi kuuülevaade novembri kohta", "Juhi ülevaade novembrist", "kuu ülevaade", "monthly overview", "Management overview for November", "Prepare the manager's monthly overview"];
+  it.each(["guided", "guided-sales", "standard", "full"] as const)("routes a manager's month to one report on %s", async profile => {
+    for (const goal of overviewGoals) {
+      const payload = await callOnProfile(profile, { goal });
+      expect(payload.recommended_workflow, goal).toMatchObject({ id: "month-overview", prompt: "company-overview", default_mode: "read_only" });
+      expect(payload.next_actions).toEqual([expect.objectContaining({ tool: "run_accounting_report", args: { report: "month_overview", month: "<YYYY-MM>" } })]);
+    }
+  });
+  it("falls back to the company overview where the report is not registered", async () => {
+    for (const goal of overviewGoals) expect((await callOnProfile("custom", { goal })).recommended_workflow.id).toBe("company-overview");
+  });
+
   it("routes CAMT import on guided to process_bank_input and drops the unregistered dimension hint", async () => {
     const payload = await callOnProfile("guided", { goal: "import bank statement CAMT file" });
     expect(payload.recommended_workflow.id).toBe("import-camt");

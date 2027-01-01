@@ -437,6 +437,23 @@ const WORKFLOWS: WorkflowGuide[] = [
     keywords: ["overview", "dashboard", "report", "balance", "profit", "loss", "aging", "financial", "saldo", "saldot", "bilanss", "kasumiaruanne", "ülevaade"],
   },
   {
+    // Shares the company overview prompt (its section for one month); needs run_accounting_report.
+    id: "month-overview",
+    prompt: "company-overview",
+    title: "Monthly Overview for the Manager",
+    summary: "One month in one answer: result, cash, overdue invoices, unusual costs and what may still change them. Nothing is changed.",
+    when_to_use: ["monthly overview", "management overview", "juhi kuuülevaade"],
+    required_inputs: ["month in YYYY-MM format"],
+    primary_tools: ["run_accounting_report"],
+    risk_policy: { default_mode: "read_only", interrupt_when: ["month unclear"] },
+    next_actions: [{
+      tool: "run_accounting_report",
+      args: { report: "month_overview", month: "<YYYY-MM>" },
+      why: "Returns every figure of the month from one read. Continue with balance_handle while balance_progress is pending.",
+    }],
+    keywords: [],
+  },
+  {
     id: "lightyear-booking",
     prompt: "lightyear-booking",
     title: "Lightyear Booking",
@@ -686,7 +703,9 @@ export function registerWorkflowRecommendationTools(
         });
       }
 
-      const intent = workflowIntent(normalizedGoal);
+      const route = workflowIntent(normalizedGoal);
+      // Without the report the ordinary overview is the closest read-only answer.
+      const intent = route && "id" in route && route.id === "month-overview" && !hasTool("run_accounting_report") ? { id: "company-overview" } : route;
       const lookup = !intent && ledgerReview(normalizedGoal, hasTool);
       const ranked = intent || lookup ? [] : visibleWorkflows
         .map(workflow => ({ workflow, score: scoreWorkflow(workflow, normalizedGoal) }))
