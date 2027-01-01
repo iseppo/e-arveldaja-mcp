@@ -13,7 +13,7 @@ export function monthBooks() {
     makeAccount(1510, "D", "Varad", "Sisendkäibemaks"), makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
     makeAccount(2510, "C", "Kohustused", "Käibemaks"), makeAccount(2520, "C", "Kohustused", "Maksuvõlad"), makeAccount(2610, "C", "Kohustused", "Võlad töövõtjatele"),
     makeAccount(2900, "C", "Omakapital", "Osakapital"), makeAccount(2960, "C", "Omakapital", "Jaotamata kasum"), makeAccount(2970, "C", "Omakapital", "Aruandeaasta kasum"),
-    makeAccount(3000, "C", "Tulud", "Müügitulu"), makeAccount(3090, "D", "Tulud", "Antud hinnaalandused"),
+    makeAccount(3100, "C", "Tulud", "Müügitulu"), makeAccount(3190, "D", "Tulud", "Antud hinnaalandused"),
     makeAccount(4000, "D", "Kulud", "Kaubakulu"), makeAccount(4090, "C", "Kulud", "Saadud hinnaalandused"),
     makeAccount(5200, "D", "Kulud", "Kontorikulud"), makeAccount(5230, "D", "Kulud", "Reklaamikulud"), makeAccount(5300, "D", "Kulud", "Palgakulu"), makeAccount(5310, "D", "Kulud", "Sotsiaalmaks"),
     makeAccount(5540, "D", "Kulud", "Isikliku auto kasutamise kompensatsioon"), makeAccount(5830, "D", "Kulud", "Tulumaks"), makeAccount(5900, "D", "Kulud", "Panga teenustasud"),
@@ -37,7 +37,7 @@ export function monthBooks() {
       create_date: date, journal_date: date, term_days: 10, status: "CONFIRMED", payment_status: "NOT_PAID", gross_price: cents(net * 1.2), net_price: net,
       cl_currencies_id: "EUR", cl_templates_id: 1, cl_countries_id: "EST", receivable_accounts_id: 1210, ...more } as SaleInvoice;
     sales.push(inv);
-    if (inv.status === "CONFIRMED") entry(date, [d(1210, inv.gross_price!), c(3000, net), c(2510, cents(inv.gross_price! - net))],
+    if (inv.status === "CONFIRMED") entry(date, [d(1210, inv.gross_price!), c(3100, net), c(2510, cents(inv.gross_price! - net))],
       { operation_type: "SALE_INVOICE", operations_id: inv.id, clients_id: client });
     return inv;
   }
@@ -101,7 +101,7 @@ export function stockCompany() {
   const b = monthBooks();
   MONTHS.forEach((m, i) => {
     const inv = b.sale(m + "-04", 9000 + 211.11 * i, 12);
-    b.entry(m + "-04", [b.d(3090, 120.5), b.c(1020, 120.5)]);
+    b.entry(m + "-04", [b.d(3190, 120.5), b.c(1020, 120.5)]);
     b.pay(m + "-21", inv);
     const goods = b.purchase(m + "-07", 4000, 3100.4 + i, 23);
     if (m !== "2022-09") b.pay(m + "-22", goods);

@@ -40,9 +40,10 @@ When the user asks for a monthly or management overview, call `run_accounting_re
 - While `balance_progress.status` is pending, show the figures already known and say that overdue invoices are not yet known. Repeat with the same month and the latest `balance_progress.balance_handle` as `balance_handle`. Wait for any rate-limit cooldown first. The last answer replaces the first. On restart_required, start again without the handle. On incomplete, say that overdue invoices could not be checked.
 - Use the returned figures only. Never calculate, estimate or fill in a null. Say it is unknown and give its reason.
 - Order: result, cash, overdue invoices, unusual costs with their reasons, what may still change these figures (`open_questions`; mention one with an empty `affects` briefly, it changes none of them), what was not covered (`not_covered`).
-- Name the month and the comparison months. For `provisional` say what is open. For `partial` give `known_part` as the verified part only, never as the total.
+- Name the month and the comparison months. For `provisional` say what is open. For `partial` give `known_part` as the verified part only, never as the total. `face_value` is whole invoices, including what is already paid: never call it verified or the open balance.
+- If `profit.unclassified` is returned, say that this amount is in the net result but not in the operating result, and name the accounts to review.
 - An empty unusual-cost list means no account exceeded the limit in `rule`, not that there were no unusual costs.
-- An overdue invoice with `paid_later` was overdue at month-end and has been paid since. Do not suggest a reminder for it.
+- An overdue invoice with `settled_later` was overdue at month-end and is no longer open. Say how: only `payment` means that it was paid, `credit_note` that it was credited, `offset` that it was set off. Do not suggest a reminder for it.
 - In Estonian say "kirjendama" for booking and use plain words instead of field names.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:month-overview -->
 

@@ -497,7 +497,7 @@ Ask for example "Prepare a manager's monthly overview for November". One call, `
 
 - the result, compared with the previous month and the same month last year
 - money in and out, with own transfers and currency revaluation shown separately
-- invoices overdue at month-end, and which of them have been paid since
+- invoices overdue at month-end, and which of them have been paid, credited or set off since
 - cost accounts well above their highest month of the past year
 - what may still change these figures, such as drafts and missing documents
 
