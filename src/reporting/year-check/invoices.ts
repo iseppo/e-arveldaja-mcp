@@ -189,6 +189,15 @@ function reconcilePayments(positions: Position[], before: number, after: number,
 
 interface Allocation { date: string; amount: number; tx: number; client: Journal["clients_id"] }
 
+/** Cents the exchange gain adds to a payment in euros that settles one foreign-currency purchase
+ * invoice at its booked rate: one negative row, credited in the same journal. 0 for anything else. */
+function exchangeGain(t: Transaction, j: Journal, invoiceCents: number): number {
+  const row = t.items?.length === 2 ? t.items.find(i => (i.amount ?? 0) < 0) : undefined;
+  const gain = row && cents(-row.amount!);
+  return gain && invoiceCents === (cents(t.amount) ?? NaN) + gain && j.postings.some(p => !p.is_deleted && p.type === "C" &&
+    p.accounts_id === row.accounts_id && postingCents(p, j) === gain) ? gain : 0;
+}
+
 /** List rows often lack items. A single explicit invoice backlink and
  * the matching registered contra leg can still prove a simple payment. */
 export function paymentLinks(
@@ -217,10 +226,12 @@ export function paymentLinks(
     // A linked refund reverses a collection. Require the opposite control
     // posting as well as a matching transaction direction, never text alone.
     const refund = t.type === normal;
+    const total = [...assigned.values()].reduce((s, v) => s + v, 0);
+    const gain = j && !sales && !refund && links.length === 1 ? exchangeGain(t, j, total) : 0;
     const proven = j && t.cl_currencies_id === "EUR" && positiveEurAmount(t).ok &&
       (t.type === "D" || t.type === "C") && j.effective_date === t.date &&
-      [...assigned.values()].reduce((s, v) => s + v, 0) <= (cents(t.amount) ?? 0) &&
-      [...assigned].every(([account, total]) => total === j.postings
+      total <= (cents(t.amount) ?? 0) + gain &&
+      [...assigned].every(([account, sum]) => sum === j.postings
         .filter(p => !p.is_deleted && p.accounts_id === account)
         .reduce((s, p) => (p.type === "D" || p.type === "C") && (p.type === normal) !== refund
           ? s + (postingCents(p, j) ?? NaN) : NaN, 0));

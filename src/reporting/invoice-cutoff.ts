@@ -493,7 +493,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
       if (changes.closing > 0 && changes.closing > bridge(entries.filter(e => e.kind === "invoices"), from, end).closing) {
         p.gaps.add("refund_exceeds_payments");
       }
-      const conflict = inv.payment_status === "NOT_PAID" && outstanding <= 0 &&
+      const conflict = isUnpaidPaymentStatus(inv.payment_status) && outstanding <= 0 &&
         entries.some(e => e.kind === "invoices" && e.amount > 0) && entries.some(e => e.amount < 0);
       const laterPartialConflict = inv.payment_status === "PARTIALLY_PAID" && outstanding === 0 && changes.closing > 0;
       if (inv.payment_status === "PAID" && outstanding !== 0 ||
@@ -524,7 +524,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
     if (verified) for (const row of rows) {
       if (row.closing <= 0) continue;
       const inv = invoices.get(row.invoice_id)!;
-      open.push({ ...inv, base_gross_price: row.closing, payment_status: row.movements.some(e => e.kind === "payments" || e.kind === "settlements") ? "PARTIALLY_PAID" : "NOT_PAID" });
+      open.push({ ...inv, base_gross_price: row.closing, payment_status: row.movements.some(e => e.kind === "payments" || e.kind === "settlements" || e.kind === "credits") ? "PARTIALLY_PAID" : "NOT_PAID" });
     }
     return { clients_id: p.id || null, ...totals, ledger: p.unknownLedger ? null : p.ledger / 100, difference,
       verified, total_open: verified ? totals.closing : null, gaps: [...p.gaps], rows,

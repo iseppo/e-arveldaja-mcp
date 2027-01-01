@@ -265,6 +265,44 @@ describe("dated invoice control ledger", () => {
     data.transactions[1].date = data.journals[2].effective_date = end;
     expect(check().summary).toMatchObject({ total_open: 0, status_conflicts: 1 });
   });
+  it.each(["", null, "NOT_PAID"])("finds a settled invoice that is still unpaid in the live form %j", status => {
+    const data = books();
+    data.transactions[1].date = data.journals[2].effective_date = end;
+    const unpaid = sale(1, { payment_status: status as SaleInvoice["payment_status"] });
+    expect(reconstructInvoices(data, [unpaid], true, end, undefined, today)!.summary).toMatchObject({ total_open: 0, status_conflicts: 1 });
+    data.transactions.splice(1);
+    data.journals.splice(2);
+    expect(reconstructInvoices(data, [unpaid], true, end, undefined, today)!.summary).toMatchObject({ total_open: 700, status_conflicts: 0 });
+  });
+  it("calls an invoice reduced only by a credit note partially paid, as e-arveldaja does", () => {
+    const input = books();
+    input.transactions.splice(0);
+    input.journals.splice(1);
+    input.journals.push(entry(103, 3100, ar, 100, "SALE_INVOICE", 3));
+    const source = [sale(1, { payment_status: "PARTIALLY_PAID" }),
+      sale(3, { sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: 1, gross_price: -100 })];
+    expect(reconstructInvoices(input, source, true, end, undefined, today)!.open).toMatchObject([{ base_gross_price: 900, payment_status: "PARTIALLY_PAID" }]);
+  });
+  describe("a foreign purchase invoice paid with an exchange gain", () => {
+    const settled = (gain = 0.12, account = 8500) => {
+      const input = books(false);
+      input.accounts = [...input.accounts, { ...input.accounts[0]!, id: 8500, balance_type: "C", account_type_est: "Tulud", name_est: "Kasum/kahjum valuutakursi muutustest" }];
+      input.transactions.splice(1);
+      input.journals.splice(2);
+      input.journals[0] = entry(101, 5100, ap, 18.52, "PURCHASE_INVOICE", 1);
+      Object.assign(input.transactions[0], { amount: 18.4, items: [{ ...input.transactions[0].items![0], amount: 18.52 },
+        { amount: -gain, accounts_id: account, relation_table: "accounts", relation_id: account }] });
+      input.journals[1].postings = [{ type: "D", accounts_id: ap, amount: 18.52 }, { type: "C", accounts_id: 1020, amount: 18.4 },
+        { type: "C", accounts_id: 8500, amount: 0.12 }];
+      return reconstructInvoices(input, [{ ...purchase, cl_currencies_id: "USD", gross_price: 20, base_gross_price: 18.52 }], false, end, undefined, today)!;
+    };
+    it("is a verified zero", () => {
+      expect(settled().partners).toMatchObject([{ verified: true, total_open: 0, gaps: [], rows: [{ closing: 0, payments: -18.52 }] }]);
+    });
+    it.each([["amount", 0.11, 8500], ["account", 0.12, 5100]])("stays open when the %s of the gain is not in the entry", (_, gain, account) => {
+      expect(settled(gain, account).partners[0]).toMatchObject({ verified: false, gaps: expect.arrayContaining(["payment_link_missing"]) });
+    });
+  });
   it("keeps a confirmed historical balance through later gaps and a paid zero invoice without entries", () => {
     const data = books();
     data.journals.push({ ...entry(222, ar, 3100, 40, "SALE_INVOICE", 2, later), clients_id: 45 },
