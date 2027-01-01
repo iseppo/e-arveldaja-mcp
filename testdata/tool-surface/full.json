@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 313374,
-    "descriptionsBytes": 38033,
-    "inputSchemasBytes": 238359,
+    "toolsListBytes": 314943,
+    "descriptionsBytes": 38082,
+    "inputSchemasBytes": 239879,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
-      "bytes": 21359
+      "bytes": 21565
     },
     "serverInstructionsBytes": 1376,
     "promptMetadataBytes": 13387,
@@ -7126,7 +7126,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). The owner decides once where purchase fees go (reporting_method), and the choice is saved. Use cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -7195,7 +7195,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -7392,7 +7392,7 @@
             "type": "object"
           },
           "fee_account": {
-            "description": "Expensed trade and FX-conversion fees (default 8335). Micro abridged cost includes purchase platform fees in the investment.",
+            "description": "Expensed trade and FX-conversion fees (default 8335).",
             "type": "number"
           },
           "file_path": {
@@ -7534,7 +7534,7 @@
           },
           "monthly_mixed": {
             "additionalProperties": false,
-            "description": "One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate.",
+            "description": "One month-end entry for all trades and conversions of a closed month. Income and transfers remain separate.",
             "properties": {
               "balances_and_fees_reconciled": {
                 "const": true,
@@ -7613,12 +7613,47 @@
             "type": "string"
           },
           "reporting_method": {
-            "description": "Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees.",
+            "description": "The owner's choice for the broker's fee on purchases. efs_micro_abridged_cost: purchase fee into the share's cost (required for a micro-enterprise with the abridged report, sales need cost_basis). efs_fair_value: purchase fee into expenses. No default. Omit once saved.",
             "enum": [
               "efs_micro_abridged_cost",
               "efs_fair_value"
             ],
             "type": "string"
+          },
+          "reporting_method_change": {
+            "additionalProperties": false,
+            "description": "Only when the owner changes the treatment of purchase fees from a day on. Give the new one in reporting_method.",
+            "properties": {
+              "first_day": {
+                "description": "First day of the new treatment (YYYY-MM-DD). Entries and lots from before it stay as they are.",
+                "type": "string"
+              },
+              "from": {
+                "description": "The treatment before the change.",
+                "enum": [
+                  "efs_micro_abridged_cost",
+                  "efs_fair_value"
+                ],
+                "type": "string"
+              },
+              "owner_confirmed": {
+                "const": true,
+                "description": "Owner confirmed the change, its first day and that earlier fees stay where they were booked.",
+                "type": "boolean"
+              },
+              "reason": {
+                "description": "The owner's reason. Never supply one yourself.",
+                "pattern": "^\\S[^\\r\\n]{4,199}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "first_day",
+              "reason",
+              "owner_confirmed"
+            ],
+            "type": "object"
           },
           "skip_tickers": {
             "description": "Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default.",
@@ -8233,7 +8268,7 @@
                     "type": "array"
                   },
                   "reporting_method": {
-                    "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                    "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                     "enum": [
                       "efs_micro_abridged_cost",
                       "efs_fair_value"
@@ -8562,7 +8597,7 @@
                     "type": "array"
                   },
                   "reporting_method": {
-                    "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                    "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                     "enum": [
                       "efs_micro_abridged_cost",
                       "efs_fair_value"
@@ -8889,7 +8924,7 @@
                 "type": "boolean"
               },
               "reporting_method": {
-                "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                 "enum": [
                   "efs_micro_abridged_cost",
                   "efs_fair_value"
@@ -9322,6 +9357,7 @@
                 "type": "integer"
               },
               "reporting_method": {
+                "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                 "enum": [
                   "efs_micro_abridged_cost",
                   "efs_fair_value"
@@ -9621,6 +9657,7 @@
                 "type": "string"
               },
               "reporting_method": {
+                "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                 "enum": [
                   "efs_micro_abridged_cost",
                   "efs_fair_value"

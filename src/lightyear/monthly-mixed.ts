@@ -93,7 +93,7 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   if (`${month}-01` <= run.since) {
     const review = run.start.historical_review;
     // openRun already checked the full ledger, lots and original activity digest.
-    if (run.since >= date || !review?.closed_period || review.as_of !== run.since || review.reporting_method !== reporting_method ||
+    if (run.since >= date || !review?.closed_period || review.as_of !== run.since ||
         !activity || activity.cached || !activity.reconciled || !activity.evidence.eligible_for_mixed_draft ||
         activity.period.from !== month + "-01" || activity.period.to !== date || activity.evidence.account_digest !== review.account_digest ||
         run.startIssue || run.odd.length || run.outdated.length ||

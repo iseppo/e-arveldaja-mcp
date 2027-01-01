@@ -34,7 +34,7 @@ function window(item: unknown, account_id: string) {
     pages: [{ page: 0, response: { hasMore: false, items: [item].flat(),
       instruments: { asset: { type: "COMMON_STOCK", currency: "EUR", symbol: "AMD", isin: "US0079031078" } } } }] };
 }
-const tradeArgs = { file_path: undefined, investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330,
+const tradeArgs = { file_path: undefined, investment_account: 1550, broker_account: 1120, fee_account: 8335, reporting_method: "efs_fair_value", gain_loss_account: 8330,
   loss_account: 8335, fx_account: 8500, lightyear_account: "TESTACCT1" };
 const incomeArgs = { file_path: undefined, broker_account: 1120, income_account: 8330, tax_account: 8610, lightyear_account: "TESTACCT1" };
 /** CSV runs: the harness supplies the statement path. */

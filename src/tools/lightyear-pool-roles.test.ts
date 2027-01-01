@@ -39,7 +39,7 @@ function roles(rows: string[][]): Map<string, string> {
 }
 
 function tradesTool(options: Parameters<typeof setupPoolTool>[2] = {}) {
-  return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", { investment_account: 1550, broker_account: 1120 }, options);
+  return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", { reporting_method: "efs_fair_value", investment_account: 1550, broker_account: 1120 }, options);
 }
 
 function reviewCode(payload: LightyearTradesPayload, reference: string): string | undefined {

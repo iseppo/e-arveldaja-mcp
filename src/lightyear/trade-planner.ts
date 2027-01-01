@@ -1,9 +1,10 @@
 import { isRateDayFor } from "../fx/target-days.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { AccountFact, SaleCostFact } from "./account-facts.js";
-import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis, type ReportingMethod } from "./cost-basis.js";
+import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis } from "./cost-basis.js";
 import type { State } from "./coverage.js";
 import { parseLightyearDate, type CapitalGainsRow } from "./csv.js";
+import { feeMethodOn, type FeePolicy } from "./fee-method.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { replayPositions, type Opening, type Positions } from "./positions.js";
 import type { Replay } from "./replay.js";
@@ -21,7 +22,8 @@ export interface LightyearTradesPlanInput {
   period: BookingPeriod;
   /** Confirmed positions, for a calculated cost. */
   opening?: Opening;
-  reporting_method?: ReportingMethod;
+  /** Where purchase fees go. Without it the caller must not book a purchase with a fee. */
+  reporting_method?: FeePolicy;
   /** Parsed capital-gains rows; null without a gains file. */
   gainsRows: CapitalGainsRow[] | null;
   gains_method?: CostMethod;
@@ -55,7 +57,7 @@ export function investmentDebit(trade: InvestmentTrade, rates: Run["rates"], isM
 export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProjection & { replay: Replay } {
   const { run, period, opening, reporting_method, gainsRows, skipSet, accounts } = input;
   if (opening && (!reporting_method || gainsRows !== null)) throw new CostBasisError("Select the reporting method and supply reconciled opening lots without a broker gains file.");
-  const { of } = run.coverage, warnings: string[] = [], isMicro = reporting_method === "efs_micro_abridged_cost";
+  const { of } = run.coverage, warnings: string[] = [], isMicro = (date: string) => feeMethodOn(reporting_method, date) === "efs_micro_abridged_cost";
   const inPeriod = (row: Pick<Row, "date" | "reference">) => selected(period, run.since, row);
   // A row without a name or a day is shown each time, whatever its period.
   const rows = [...run.rows, ...run.odd.map((row, index) => ({ ...row, row_index: run.rows.length + index }))], odd = new Set(run.odd.map(row => row.reference));
@@ -66,14 +68,15 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const all = extraction.trades.filter(trade => !isFund(trade)), trades = all.filter(trade => !isLeftOut(trade) && (isOdd(trade) || inPeriod(trade))), allConversions = extractPoolConversions(run.rows), conversions = allConversions.filter(inPeriod);
   const funds = all.filter(trade => isLeftOut(trade) && inPeriod(trade) && of(trade.reference).state === "open" && !KNOWN_CASH_EQUIVALENT_TICKERS.has(trade.ticker));
   if (funds.length) warnings.push(`${funds.length} trade(s) are left out because of skip_tickers and are not booked: ${funds.slice(0, 10).map(trade => `${wrap(trade.reference)} (${trade.date} ${trade.type} ${wrap(trade.ticker)})`).join(", ")}${funds.length > 10 ? `, and ${funds.length - 10} more` : ""}.`);
-  if (isMicro && run.coverage.journals.some(journal => /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
+  if (run.coverage.journals.some(journal => isMicro(journal.effective_date?.slice(0, 10) ?? "") && /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
     warnings.push("Earlier Lightyear orders do not show the micro cost method. Reconcile their purchase fees and carrying values before approving these entries. Earlier journals are not adjusted automatically.");
   }
 
   const isOpen = (row: Row) => isOdd(row) || of(row.reference).state === "open";
   const open = trades.filter(isOpen), openConversions = conversions.filter(isOpen);
   const booked = new Set(all.filter(trade => of(trade.reference).state === "booked").map(trade => trade.reference));
-  const gains = isMicro || gainsRows === null ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(trades.filter(trade => trade.type === "Sell"), gainsRows, warnings, booked);
+  const reported = trades.filter(trade => trade.type === "Sell" && !isMicro(trade.date));
+  const gains = gainsRows === null || (!reported.length && isMicro(period.to)) ? new Map<string, CapitalGainsRow>() : matchSellsToCapitalGains(reported, gainsRows, warnings, booked);
 
   // 1. Why a movement cannot be booked, whatever is before it.
   const held = new Map<string, FxReviewReason>(), values = new Map<string, Exclude<ReturnType<typeof ecbValue>, FxReviewReason>>();
@@ -94,7 +97,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     if (trade.pool.kind === "buy_relief" || opening) return undefined;
     const gain = gains.get(trade.reference);
     if (gain && moneyToSafeCents(gain.cost_basis_eur) === null) return fxReason("trade_amount_conflict");
-    if (!gain) return fxReason(isMicro ? "micro_sale_carrying_value" : "pool_sell_gains_unmatched");
+    if (!gain) return fxReason(isMicro(trade.date) ? "micro_sale_carrying_value" : "pool_sell_gains_unmatched");
     const gross = usdCentsToEurCents(trade.pool.gross_usd_cents, value.ecb.rate);
     return gross === null || gain.proceeds_eur <= 0 || !withinProceedsTolerance(gross / 100, gain.proceeds_eur, 0.02, IDENTITY_PROCEEDS_RELATIVE_BOUND) ? fxReason("pool_sell_proceeds_conflict") : undefined;
   };
@@ -107,7 +110,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
 
   // 2. What depends on what is before it: the average cost of the USD, and the cost of the sold securities.
   const rowOf = new Map(rows.map(row => [row.reference, row]));
-  const debitOf = (trade: InvestmentTrade) => investmentDebit(trade, run.rates, isMicro);
+  const debitOf = (trade: InvestmentTrade) => investmentDebit(trade, run.rates, isMicro(trade.date));
   const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
   let replay: Replay, positions: Positions | undefined;
   for (;;) {

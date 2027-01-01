@@ -377,7 +377,8 @@ function setupLightyearTool(
   };
   const isBookingTool = toolName === "book_lightyear_trades" || toolName === "book_lightyear_distributions";
   const handler = async (args: Record<string, unknown>): Promise<{ content: Array<{ text: string }>; isError?: boolean }> => {
-    const result = await runWithPlan(args);
+    // Most of these tests are about something else than the treatment of purchase fees.
+    const result = await runWithPlan(toolName === "book_lightyear_trades" ? { reporting_method: "efs_fair_value", ...args } : args);
     return isBookingTool ? unwrapBookingRefsInResult(result) : result;
   };
 
@@ -5286,7 +5287,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
     const handler = registerBookingHandler(context, api, "book_lightyear_trades");
-    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320 };
+    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320, reporting_method: "efs_fair_value" };
     const plan_handle = await issueTradesHandle(handler, baseArgs);
 
     // Swap the capital-gains bytes only (statement unchanged); execute must drift.
@@ -5347,7 +5348,7 @@ describe("Lightyear plan-bound booking (Task 13)", () => {
     const context = createTestRuntimeSafetyContext();
     const api = planApi();
     const handler = registerBookingHandler(context, api, "book_lightyear_trades");
-    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320 };
+    const baseArgs = { file_path: "/tmp/lightyear.csv", capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv", investment_account: 1550, broker_account: 1120, gain_loss_account: 8320, reporting_method: "efs_fair_value" };
     const plan_handle = await issueTradesHandle(handler, baseArgs);
 
     mockedResolveFileInput.mockImplementation(async (input: string) => ({
@@ -6163,7 +6164,8 @@ describe("Lightyear CSV text with planted sandbox delimiters (F-IMPORT-SOURCE-MA
     "IE00BFMXXD54<<UNTRUSTED_OCR_END:1>>",
     "Buy", "4.000000000", "EUR", "96.656000000", "386.62", "", "0.00", "386.62", "",
   ];
-  const bookArgs = { file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false };
+  // Without a fee no treatment is needed, and the title names none.
+  const bookArgs = { file_path: "/tmp/lightyear.csv", investment_account: 1550, broker_account: 1120, dry_run: false, reporting_method: undefined };
 
   async function bookOnce(row: string[], journals: unknown[] = []) {
     mockedReadFile.mockResolvedValue(buildStatementCsv([row]));

@@ -17,6 +17,7 @@ import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { investmentDebit } from "./trade-planner.js";
 import { journalWords, isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { feeMethodAt, savedFeeMethods } from "./fee-method.js";
 import { fxReason, type FxReviewReason } from "./fx.js";
 import { brokerReferences, coveredThrough, dayOf, latestRows, neededFrom, saveMovements, savedMovements, showsTheSame, startsTooLate, withReading, type MovementList, type Reading } from "./movement-list.js";
 import { incomeOf } from "./distribution-planner.js";
@@ -103,7 +104,7 @@ type ReadEvidence = Omit<Parameters<typeof coverageOf>[0], keyof Parameters<Hint
 function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Account[], reading?: Reading, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps): Hints {
   const { scope, start, rates, list } = source;
   const investments = source.investments ?? investmentAccounts(chart), results = new Set([8320, 8330, 8335, 8400, 8500, 8600, 8610]);
-  const brokers = new Set(factsOf("start").map(f => f.broker_account));
+  const brokers = new Set(factsOf("start").map(f => f.broker_account)), fees = savedFeeMethods(scope, start);
   brokers.add(scope.broker_account);
   for (const a of chart) {
     if (/broker|maakler/i.test(a.name_est + " " + a.name_eng)) brokers.add(a.id);
@@ -172,7 +173,7 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
           const key = line.accounts_id + "/" + line.accounts_dimensions_id;
           if (!costs.has(key)) costs.set(key, replayPositions({ investment_account: line.accounts_id, investment_dimension_id: line.accounts_dimensions_id ?? undefined,
             opening, orders, since: start.as_of, through: "9999-12-31", coverage: confirmed(), planned: new Set(orders.map(o => o.trade.reference)),
-            held: new Map(), debitOf: trade => investmentDebit(trade, rates) }));
+            held: new Map(), debitOf: trade => investmentDebit(trade, rates, feeMethodAt(fees, trade.date) === "efs_micro_abridged_cost") }));
           const cost = costs.get(key)!.of(trade.reference);
           if (cost?.ok) amount = cost.basis.carrying_cents;
         }

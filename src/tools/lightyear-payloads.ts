@@ -6,6 +6,7 @@ import type { CostMethodChangeReview, ReportingMethod } from "../lightyear/cost-
 import type { Coverage, EntryQuestion } from "../lightyear/coverage.js";
 import { isBookableDistribution } from "../lightyear/distribution-extraction.js";
 import { distributionManualResult, distributionSourceFields, type DistributionsProjection } from "../lightyear/distribution-projection.js";
+import { describeFeeMethod, type FeeMethodView } from "../lightyear/fee-method.js";
 import type { LightyearSuppressedWarnings, LyPosting } from "../lightyear/projection-types.js";
 import { MONTH_PAGE } from "../lightyear/monthly-mixed.js";
 import type { TradeResultPool, TradesProjection } from "../lightyear/trade-projection.js";
@@ -213,7 +214,10 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   /** Owner-confirmed change of the cost method, with what to tell the owner. */
   method_change?: CostMethodChangeReview;
   reporting_method?: ReportingMethod;
-  fee_policy: { trade_fee: "expensed"; fx_conversion_fee: "expensed"; account: number; cost_basis: "fee_exclusive" }
+  /** The owner's saved or proposed choice for purchase fees, in plain words. */
+  purchase_fee_method?: FeeMethodView;
+  fee_policy: { trade_fee: "undecided"; fx_conversion_fee: "expensed"; account: number }
+    | { trade_fee: "expensed"; fx_conversion_fee: "expensed"; account: number; cost_basis: "fee_exclusive" }
     | { trade_fee: "capitalized"; fx_conversion_fee: "expensed"; fx_fee_account: number; account: number; cost_basis: "fee_inclusive" };
   warnings?: string[];
   /** Counts of FX warnings left out: rows already booked, or tickers skipped. Only when > 0. */
@@ -228,7 +232,7 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   execution_report?: PlanExecutionReport;
 };
 
-export function renderTradesPayload(input: RenderInput & { projection: TradesProjection; reportingMethod?: ReportingMethod; /** The approved cost method was saved. */ methodSaved?: boolean; /** Of the monthly list, from 1. */ page?: number }): LightyearTradesPayload {
+export function renderTradesPayload(input: RenderInput & { projection: TradesProjection; reportingMethod?: ReportingMethod; /** The choice for purchase fees was saved. */ feeMethodSaved?: boolean; /** The approved cost method was saved. */ methodSaved?: boolean; /** Of the monthly list, from 1. */ page?: number }): LightyearTradesPayload {
   const { projection, mode } = input, { month } = projection, dryRun = mode === "DRY_RUN";
   let commandIndex = 0;
   const results = projection.planned.map(row => {
@@ -255,7 +259,8 @@ export function renderTradesPayload(input: RenderInput & { projection: TradesPro
     ...(projection.cost_basis && (dryRun || projection.commands.every((_, index) => { const created = input.createdByIndex?.get(index); return created?.status === "created" && !created.confirmation_blocked; })) ? { cost_basis: projection.cost_basis } : {}),
     ...(projection.methodChange ? { method_change: { ...projection.methodChange, ...(dryRun ? {} : { status: input.methodSaved ? "recorded" : "not_recorded" }) } } : {}),
     ...(input.reportingMethod ? { reporting_method: input.reportingMethod } : {}),
-    fee_policy: isMicro
+    ...(projection.feeMethod ? { purchase_fee_method: describeFeeMethod(projection.feeMethod, projection.feeMethod.source === "saved" ? "already_saved" : dryRun ? "saved_on_execution" : input.feeMethodSaved ? "saved" : "not_saved") } : {}),
+    fee_policy: !input.reportingMethod ? { trade_fee: "undecided", fx_conversion_fee: "expensed", account: accounts.fee } : isMicro
       ? { trade_fee: "capitalized", fx_conversion_fee: "expensed", fx_fee_account: accounts.fee, account: accounts.investment, cost_basis: "fee_inclusive" }
       : { trade_fee: "expensed", fx_conversion_fee: "expensed", account: accounts.fee, cost_basis: "fee_exclusive" },
     ...confirmation,

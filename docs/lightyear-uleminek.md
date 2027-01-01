@@ -86,7 +86,7 @@ Programm ei vähenda dividendimakse maksusummat automaatselt. Enne oma väljamak
 
 > Kontrolli Lightyeari väljavõtet. Kui võtame soetusmaksumuse maakleri aruandest, võrdle ka kapitalitulu aruannet. Näita kuude kaupa ostud, müügid, tasud, dollarisaldo kasutus ja kontrollimist vajavad read. Ära veel midagi kirjenda.
 
-Kasuta ühendatud kontot või algset väljavõtet. Vali tööriistas `book_lightyear_trades` ettevõtte arvestuspõhimõttele vastav `reporting_method`. Üksikkannete puhul vaata üle iga kande summa ja kontod. Koondkande jaoks lisa `monthly_mixed` ning võrdle iga tehingut ja kuu kogusummasid alusandmetega.
+Kasuta ühendatud kontot või algset väljavõtet. Programm küsib ühe korra, kas ostutasu läheb aktsia soetusmaksumusse (`efs_micro_abridged_cost`) või kuludesse (`efs_fair_value`), ja salvestab vastuse esimese kinnitatud kirjendamisega. Hiljem ei ole `reporting_method` vaja lisada. Kui ettevõte muudab käsitlust, ütle assistendile, mis päevast ja miks. Varasemad kanded ja ostupartiid jäävad siis muutmata. Üksikkannete puhul vaata üle iga kande summa ja kontod. Koondkande jaoks lisa `monthly_mixed` ning võrdle iga tehingut ja kuu kogusummasid alusandmetega.
 
 Ostuks võib kasutada varem kontol olnud dollareid kas täielikult või koos juurde vahetatud summaga. Kontrolli algsaldot dollarites, selle väärtust eurodes ja varasemaid liikumisi. Soetusmaksumuse meetodil on müükide jaoks vaja kontrollitud algpartiisid ja ostutasusid.
 

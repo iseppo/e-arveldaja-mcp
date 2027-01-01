@@ -5,6 +5,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { Journal } from "../types/api.js";
 import { resolveFxAccount } from "../account-resolution.js";
+import { dayAfter } from "../financial-period.js";
 import { resolveBundleStorePath, withBundleLock } from "../accounting-rules.js";
 import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
@@ -22,7 +23,7 @@ import type { PlanExecutionReport } from "../plan-execution.js";
 import type { PlanData, PlanRecord } from "../plan-store.js";
 import { isStrictDate } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
-import { accountFacts, balanceDigest, brokerlessFact, evidenceDigest, factKey, factsOf, isOfAccount, openWrites, openWritesText, removeFacts, type AccountScope, type LotsFact, type StartFact, type ValuationFact } from "../lightyear/account-facts.js";
+import { accountFacts, balanceDigest, brokerlessFact, evidenceDigest, factKey, factsOf, isOfAccount, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type LotsFact, type StartFact, type ValuationFact } from "../lightyear/account-facts.js";
 import { CostBasisError, COST_METHOD_NAMES } from "../lightyear/cost-basis.js";
 import { earlierPeriods } from "../lightyear/cost-method.js";
 import { COST_METHOD_PERIODS_FILE, costMethodPeriods, periodAt, periodRecords, storedPeriods, type CostMethodPeriod } from "../lightyear/cost-method-periods.js";
@@ -39,6 +40,7 @@ import { closedPeriodSchema, reconcileClosedPeriod, type ClosedPeriodPreview } f
 import { checkHistoricalPositions, type HistoricalPositionsPreview } from "../lightyear/historical-positions.js";
 import { residualNotes } from "../lightyear/replay.js";
 import { positionsDigest } from "../lightyear/positions.js";
+import { describeFeeMethod, FEE_TREATMENTS, feeMethodAt, planFeeMethod, savedFeeMethods, type FeeMethodPlan, type FeeMethodView } from "../lightyear/fee-method.js";
 import { FX_REVIEW_MESSAGES, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewCode, type FxReviewReason } from "../lightyear/fx.js";
 import { activityHelp, activitySchema, HISTORY_FROM, historyGap } from "../lightyear/mcp-activity.js";
 import { historicalCloseSchema, checkHistoricalClose } from "../lightyear/historical-close.js";
@@ -213,6 +215,8 @@ export type LightyearFxRevaluationPayload = Partial<LightyearDraftConfirmationFi
   latest_not_booked?: string[];
   /** Opening: the company's cost method so far, as earlier versions show it. It is saved with the start. */
   cost_method?: Array<{ method: string; from: string | null }>;
+  /** Opening: the owner's choice for purchase fees, in plain words. It is saved with the start. */
+  purchase_fee_method?: FeeMethodView;
   /** Opening dry run: the books' USD carrying value and its difference to target_eur (shown, not booked). */
   books_carrying_value?: number;
   carrying_value_difference?: number;
@@ -646,7 +650,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
             upTo, documents.map(reviewedDocumentDigest).sort(), anomalies?.reused_references, coverage.answers]);
         }
         let reviewedPositions;
-        let reviewedLots: LotsFact | undefined;
+        let reviewedLots: LotsFact | undefined, fees: FeeMethodPlan | undefined;
         const positions = closed_period?.positions ?? historical_review?.positions;
         if (positions) {
           const refuse = (message: string) => review(scope, "usd_pool_opening_day", message,
@@ -655,6 +659,9 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               !("historical_close" in carrying && carrying.historical_close && carrying.carrying_value_difference === 0)) {
             return refuse(decision.reason ?? "Check the complete fresh activity, FIFO policy, closing balances and conflicting entries.");
           }
+          const planned = planFeeMethod(savedFeeMethods(scope, undefined), as_of, as_of, positions.reporting_method);
+          if ("refused" in planned) return refuse(`${planned.refused} A change is given to book_lightyear_trades, not to the opening.`);
+          fees = planned;
           const ids = anomalies?.blocking_journal_ids ?? [];
           const { investment_account, investment_dimension_id } = positions;
           if (reviewed && (investment_account !== reviewed.investment_account || (investment_dimension_id ?? null) !== reviewed.investment_dimension_id))
@@ -711,7 +718,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               return refuse("Historical review is unavailable or stale. Omit historical_review and check a new preview.");
             const issue = referenceConflict(historical_review, ids, { ...context, journals: throughDay });
             if (issue) return refuse(issue);
-            checked = await checkHistoricalPositions(historical_review.positions, { ...context, ecb: deps.ecb, frozen });
+            checked = await checkHistoricalPositions(historical_review.positions, { ...context, ecb: deps.ecb, frozen, fees: day => feeMethodAt(planned.periods, day) });
             if (!checked.ok) return refuse(checked.message);
             Object.assign(fxOutcomes, checked.fxOutcomes);
             ({ links, review_id } = historical_review);
@@ -725,6 +732,9 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
             shown.cost_method = periods;
           }
           shown.note += ` Approval saves the FIFO lots and confirms FIFO for the company at this date. For later trades use investment account ${investment_account}${investment_dimension_id ? " dimension " + investment_dimension_id : ""} and reporting_method ${positions.reporting_method}. Omit the gains file and ticker filters.`;
+          shown.purchase_fee_method = describeFeeMethod(fees, fees.source === "saved" ? "already_saved" : "saved_on_execution");
+          shown.note += ` Purchases after ${as_of}: ${FEE_TREATMENTS[feeMethodAt(fees.periods, dayAfter(as_of))!]}. Ask the owner to confirm this choice. The carrying amounts of the opening lots are taken as given: fees already booked as expenses are not added to them.` +
+            (closed ? "" : " The reviewed entries use this treatment too. If the owner wants the other one for later purchases, give reporting_method_change in book_lightyear_trades before booking them.");
           const { ledger_sha256: reviewedLedger, ...preview } = reviewedPositions;
           if (preview.next_opening) shown.note += " Check next_opening before approval. Only next-day quantities change. FIFO costs and the verified close stay unchanged.";
           start.historical_review = { as_of, investment_account, investment_dimension_id: investment_dimension_id ?? null,
@@ -761,7 +771,8 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
                 kind === "income" ? "A reference alone does not prove a booking. Check gross income, withholding, fees and net payment. The deduction summary includes covered payments. A consistent USD rate only checks rounding. Missing evidence does not prove a deduction is absent." : "",
               ].filter(Boolean).join(" ") });
         }
-        const proposed = reviewedLots ? [start, reviewedLots] : [start];
+        const proposed: AccountFact[] = reviewedLots ? [start, reviewedLots] : [start];
+        if (fees && fees.source !== "saved") proposed.push({ ...scope, kind: "fee_method", periods: fees.periods });
         const openingFiles = (mode: "preview" | "save") => {
           const methods = periods.length ? periodRecords(periods, new Date().toISOString(), costMethodPeriods.readOnly() ?? []) : undefined;
           const { records, reading } = movementRecords(scope, known.list, as_of, known.covered, movementStore.readOnly() ?? []);
@@ -801,7 +812,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
             const refusal = withBundleLock(directory, () => openingFiles("save"));
             if (refusal) return refusal.shown;
             const { note: _, not_booked: __, not_booked_by_year: ___, ...stored } = shown;
-            return { ...stored, status: "opening_stored" };
+            return { ...stored, ...(fees?.source === "given" ? { purchase_fee_method: describeFeeMethod(fees, "saved") } : {}), status: "opening_stored" };
           },
         };
       };

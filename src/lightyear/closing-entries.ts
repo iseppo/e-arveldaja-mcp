@@ -1,6 +1,6 @@
 import type { Journal } from "../types/api.js";
-import type { ReportingMethod } from "./cost-basis.js";
 import type { BookedGroup, Coverage } from "./coverage.js";
+import { feeMethodOn, type FeePolicy } from "./fee-method.js";
 import { balancedEuroPostings, canonicalPoolPostings, hasCorrectionMarker, isEurJournal, isPosting, samePostings } from "./journal-evidence.js";
 import type { LightyearActivity } from "./mcp-activity.js";
 import { monthEnd, monthlyEvidence } from "./monthly-mixed.js";
@@ -13,7 +13,7 @@ import type { TradeCommand } from "./trade-projection.js";
 export interface MonthlyInput {
   commands: readonly TradeCommand[];
   account: string;
-  reporting_method: ReportingMethod;
+  reporting_method: FeePolicy;
   complete: boolean;
   verifiedPrefix?: boolean;
 }
@@ -51,7 +51,7 @@ export function compareMonth(group: BookedGroup, activity: LightyearActivity, ex
   if (claim?.kind !== "month" || !commands.length || commands.length !== group.keys.length ||
       byHash.size !== commands.length || claim.members.length !== commands.length || new Set(claim.members).size !== commands.length ||
       claim.members.some(hash => !byHash.has(hash))) return different("The monthly member list differs from the simulated trades and conversions.");
-  const rebuilt = monthlyEvidence(claim.members.map(hash => byHash.get(hash)!), activity.rows, account, month, reporting_method);
+  const rebuilt = monthlyEvidence(claim.members.map(hash => byHash.get(hash)!), activity.rows, account, month, feeMethodOn(reporting_method, monthEnd(month))!);
   if (typeof rebuilt === "string") return unknown("Check the statement, securities and amounts of the month.");
   if (baseNumber(number) !== "LY:" + rebuilt.reference) return different("Check the account, month and member count.");
   if (!samePostings(canonicalPoolPostings(entry.postings, entry), canonicalPoolPostings(rebuilt.postings)))

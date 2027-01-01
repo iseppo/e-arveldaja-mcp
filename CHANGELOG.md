@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+- **Share purchase fees are no longer booked as expenses without asking you.** The broker's fee on a purchase goes either into the share's price or into expenses. Which one is right depends on your annual report: a micro-enterprise with the abridged report must add it to the price. Before, the fee went into expenses if nobody said otherwise. Now nothing is booked until you have answered once. Say for example "We file the micro-enterprise abridged report, so add purchase fees to the share's price". Purchases without a fee, currency exchanges and cash-fund sweeps are booked as before.
+
+  Details: `book_lightyear_trades` refuses with `lightyear_reporting_method` when a purchase has a fee, or a sale depends on the treatment, and `reporting_method` is neither given nor saved. The same applies to `monthly_mixed` and `cost_basis`. `npm run lightyear:rebuild-compare` has a new `--reporting-method`. The values stay `efs_micro_abridged_cost` (into the share's cost) and `efs_fair_value` (into expenses). Currency conversion fees are still expenses under both.
+
+- **Your answer is remembered, and the preview shows it.** It is saved for your Lightyear account with the first approved booking that uses it, and a later request that says something else is refused. If you already use Lightyear booking, you are asked once. The program does not guess from earlier entries, because an earlier mistake is not your accounting policy.
+
+  Details: new saved record `fee_method` with the day it applies from, and `purchase_fee_method` in the answers of `book_lightyear_trades` and of an opening with positions. A dry run saves nothing. The record is part of what you approve and moves with the data export. An export made with this version that contains it cannot be imported into an older version. Older exports can still be imported.
+
+- **You can change the treatment from a given day.** Say for example "From 1 January 2027 add purchase fees to the share's price. We move to the abridged report". Earlier entries and holdings stay as they are, and a later sale uses what the books hold for each purchase. Ask your accountant whether fees already booked as expenses need a correction.
+
+  Details: `reporting_method_change` with `from`, `first_day`, `reason` and `owner_confirmed`. An entry that contradicts the recorded days is still refused. After a change, sales need reconciled lots in `cost_basis` instead of the Capital Gains report. One monthly entry cannot span a change.
+
 ## [0.82.1] - 2027-01-01
 
 - **Instructions in English now use e-arveldaja's own English names.** Before, English answers sent you to Estonian menus such as "Personal → Väljamaksete arvestus", even if you use e-arveldaja in English. Now you see "Personnel → Salary calculation" first, with the Estonian name in brackets. The README, this changelog and the English web pages use the English names too.

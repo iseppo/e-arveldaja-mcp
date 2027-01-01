@@ -11,6 +11,7 @@ import { addUtcDays } from "../date-utils.js";
 import { fxOutcomeKey, replayApplicableFx, resolveFrozenFxOutcomes, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import type { StartFact } from "./account-facts.js";
 import { CostBasisError, type ReportingMethod } from "./cost-basis.js";
+import type { FeePolicy } from "./fee-method.js";
 import { lightyearTimestampSeconds, parseAccountStatement, parseCapitalGains, type AccountStatementRow, type CapitalGainsRow } from "./csv.js";
 import { incomeOf, planLightyearDistributions } from "./distribution-planner.js";
 import { isBookableDistribution } from "./distribution-extraction.js";
@@ -122,6 +123,8 @@ export interface SimulateParams {
    * month-end holding is reported without it.
    */
   statementPeriod?: { from: string; to: string } | null;
+  /** Where purchase fees go. Needed when a purchase has a fee or a sale uses the gains report. */
+  reportingMethod?: ReportingMethod;
 }
 
 function rowDay(row: AccountStatementRow): string | null {
@@ -146,7 +149,7 @@ export interface SimulateBookingsParams {
   chart?: SimulateParams["chart"];
   /** Confirmed positions instead of the broker's gains, as in book_lightyear_trades. */
   opening_lots?: Opening;
-  reporting_method?: ReportingMethod;
+  reporting_method?: FeePolicy;
 }
 
 /** The booking planners over `rows` from an asserted start. Income first, as the owner books it, then trades and conversions beside it. */
@@ -228,6 +231,8 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
     return day === null || (day > opening.as_of && day <= params.to);
   });
   const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv);
+  if (!params.reportingMethod && rows.some(row => !KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker) && ((row.type === "Buy" && row.fee > 0) || (row.type === "Sell" && gainsRows !== null))))
+    throw new CostBasisError("Pass --reporting-method: efs_micro_abridged_cost (purchase fee into the share's cost) or efs_fair_value (into expenses).");
   const replayFrom = addUtcDays(opening.as_of, 1);
   // The export's own coverage, never the replay/report bounds (rr-lightyear #1): the declared period, else
   // what its rows prove — a row at or before the opening (as book_lightyear_trades without a file-name
@@ -243,6 +248,7 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
 
   const { journals, reviews, warnings, replay } = await simulateLightyearBookings({
     rows, gainsRows, lightyearAccount: params.lightyearAccount, opening, accounts, period, ecb: params.ecb, chart: params.chart,
+    ...(params.reportingMethod ? { reporting_method: params.reportingMethod } : {}),
   });
 
   // 3. Month ends: the replayed pool and its ECB value.
@@ -429,10 +435,12 @@ export interface RebuildArgs {
   connection?: number;
   /** Skip the books comparison: no credentials, no API call (statement-only run). */
   noBooks: boolean;
+  reportingMethod?: ReportingMethod;
 }
 
 export const REBUILD_USAGE = "Usage: npm run lightyear:rebuild-compare -- --statement <csv> [--gains <csv>] --from YYYY-MM-DD --to YYYY-MM-DD "
   + "--opening-as-of YYYY-MM-DD --start-usd-holding <usd> [--lightyear-account <id>] [--broker-dimension <id>] [--investment-dimension <id>] "
+  + "[--reporting-method efs_micro_abridged_cost|efs_fair_value] "
   + "[--out <file.md>] [--connection <index>] [--no-books]";
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -444,7 +452,7 @@ export function parseRebuildArgs(argv: readonly string[]): RebuildArgs {
   for (let index = 0; index < argv.length; index++) {
     const arg = argv[index]!;
     if (arg === "--no-books") { noBooks = true; continue; }
-    const known = ["--statement", "--gains", "--from", "--to", "--opening-as-of", "--start-usd-holding", "--lightyear-account", "--broker-dimension", "--investment-dimension", "--out", "--connection"];
+    const known = ["--statement", "--gains", "--from", "--to", "--opening-as-of", "--start-usd-holding", "--lightyear-account", "--broker-dimension", "--investment-dimension", "--reporting-method", "--out", "--connection"];
     if (!known.includes(arg)) throw new Error(`Unknown argument ${arg}. ${REBUILD_USAGE}`);
     const value = argv[++index];
     if (value === undefined || value.startsWith("--")) throw new Error(`${arg} needs a value. ${REBUILD_USAGE}`);
@@ -476,10 +484,12 @@ export function parseRebuildArgs(argv: readonly string[]): RebuildArgs {
   const brokerDimension = integer("--broker-dimension");
   const investmentDimension = integer("--investment-dimension");
   const connection = integer("--connection");
+  const reportingMethod = values.get("--reporting-method");
+  if (reportingMethod !== undefined && reportingMethod !== "efs_micro_abridged_cost" && reportingMethod !== "efs_fair_value") throw new Error("--reporting-method must be efs_micro_abridged_cost or efs_fair_value.");
   return {
     statement: required("--statement"), gains: values.get("--gains") ?? null, from, to, openingAsOf,
     startUsdHolding: Number(holding), lightyearAccount: values.get("--lightyear-account") ?? null,
-    ...(brokerDimension !== undefined ? { brokerDimension } : {}), ...(investmentDimension !== undefined ? { investmentDimension } : {}),
+    ...(brokerDimension !== undefined ? { brokerDimension } : {}), ...(investmentDimension !== undefined ? { investmentDimension } : {}), ...(reportingMethod ? { reportingMethod } : {}),
     out: values.get("--out") ?? null, ...(connection !== undefined ? { connection } : {}), noBooks,
   };
 }

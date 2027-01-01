@@ -11,6 +11,7 @@ import {
 import { roundMoney } from "../money.js";
 import { compareExact, exactAbsDifference, exactAbsDifferenceAtMost, exactDecimal, exactEuroAmount, multiplyExact } from "../money-cents.js";
 import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
+import { feeMethodOn, type FeeMethodPlan, type FeePolicy } from "./fee-method.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting } from "./projection-types.js";
 import type { PlanRecord } from "../plan-store.js";
@@ -334,6 +335,8 @@ export interface TradesProjection {
   methodChange?: CostMethodChangeReview;
   /** The company's cost method after this plan, saved before its first journal. */
   costMethod?: import("./cost-method.js").CostMethodPlan;
+  /** Where purchase fees go in this plan. Saved with it unless it is saved already. */
+  feeMethod?: FeeMethodPlan;
   /** The owner's statement of the method used until now. */
   methodStatement?: string;
   /** A sale takes its cost from a gains report whose method nobody has named. */
@@ -364,7 +367,7 @@ interface TradesProjectionParams {
   gains_method?: CostMethod;
   /** The cost of the orders, when it is calculated from the positions. */
   costs?: ReadonlyMap<string, OrderCostBasis>;
-  reporting_method?: ReportingMethod;
+  reporting_method?: FeePolicy;
   trades: InvestmentTrade[];
   gainsMap: ReadonlyMap<string, CapitalGainsRow>;
 
@@ -484,11 +487,11 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   const planned: PlannedTradeRow[] = [];
   const commands: TradeCommand[] = [];
 
-  const capitalize = params.reporting_method === "efs_micro_abridged_cost";
   const brokerDim = broker_dimension_id ? { accounts_dimensions_id: broker_dimension_id } : {};
   const investmentDim = investment_dimension_id ? { accounts_dimensions_id: investment_dimension_id } : {};
 
   for (const trade of newTrades) {
+    const capitalize = feeMethodOn(params.reporting_method, trade.date) === "efs_micro_abridged_cost";
     if (capitalize && trade.type === "Sell" && !params.costs && !(trade.cash_equivalent && trade.ccy === "EUR")) {
       const reason = fxReason("micro_sale_carrying_value");
       if (trade.fx_review_reason?.code !== reason.code) warnings.push(fxReviewWarning(trade.reference, reason));
@@ -783,9 +786,10 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     }
   }
 
-  if (params.reporting_method) for (const command of commands) {
-    if (command.tradeType === "Conversion") continue;
-    command.reporting_method = params.reporting_method;
+  for (const command of commands) {
+    const reporting_method = feeMethodOn(params.reporting_method, command.date);
+    if (!reporting_method || command.tradeType === "Conversion") continue;
+    command.reporting_method = reporting_method;
     const basis = params.costs?.get(command.reference);
     if (basis) {
       command.cost_basis = basis;
@@ -793,9 +797,9 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
       command.reviewProjection = { ...command.reviewProjection, cost_basis_detail: basis, isin: command.isin! };
       command.auditDetails.cost_basis_detail = basis;
     }
-    if (command.tradeType === "Buy" || command.cost_basis) command.title += " [" + params.reporting_method + "]";
-    command.reviewProjection = { ...command.reviewProjection, reporting_method: params.reporting_method };
-    command.auditDetails.reporting_method = params.reporting_method;
+    if (command.tradeType === "Buy" || command.cost_basis) command.title += " [" + reporting_method + "]";
+    command.reviewProjection = { ...command.reviewProjection, reporting_method };
+    command.auditDetails.reporting_method = reporting_method;
   }
   if (params.gains_method) for (const command of commands) {
     // A cash fund sold at par has no row in the report and uses no cost from it.
@@ -806,8 +810,9 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     if (params.gains_method === "weighted_average" && command.title.startsWith("Lightyear Sell: ")) command.title += AVERAGE_COST_TITLE;
   }
   const gainsMethodMissing = !params.gains_method && commands.some(command => command.tradeType === "Sell" && gainsMap.has(command.reference));
-  const skippedSells = planned.filter(p => p.kind === "result" && p.row.status === "skipped" && p.row.type === "Sell");
-  if (!capitalize && skippedSells.length > 0 && params.gainsRows === null) {
+  const skippedSells = planned.filter(p => p.kind === "result" && p.row.status === "skipped" && p.row.type === "Sell" &&
+    feeMethodOn(params.reporting_method, p.row.date) !== "efs_micro_abridged_cost");
+  if (skippedSells.length > 0 && params.gainsRows === null) {
     warnings.push(
       `${skippedSells.length} sell trade(s) skipped — use reconciled cost_basis for calculated FIFO or weighted_average. For the broker's cost, provide capital_gains_file for the same account and period.`,
     );

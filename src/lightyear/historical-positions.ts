@@ -8,6 +8,7 @@ import { CostBasisError, costBasisSchema, decimal, holdingsFromLots, holdingsSch
 import { costComparisonSchema, openingFromHistory, splitQuantity, withSplits } from "./cost-comparison.js";
 import { reviewedLedgerDigest } from "./coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import type { FeePolicy } from "./fee-method.js";
 import { moneyToSafeCents } from "./fx.js";
 import { balancedEuroPostings, hasCorrectionMarker, isEurJournal, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
 import { HISTORY_FROM } from "./mcp-activity.js";
@@ -34,6 +35,8 @@ interface Context {
   investments: ReadonlySet<number>;
   ecb?: EcbRateDeps;
   frozen?: FrozenFxOutcomes;
+  /** The saved treatment of purchase fees by day, when it has changed. */
+  fees?: FeePolicy;
 }
 
 type Positions = z.infer<typeof historicalPositionsSchema>;
@@ -136,7 +139,7 @@ export async function checkHistoricalPositions(input: Positions, context: Contex
   try {
     const history = historicalOrders(input, context), { orders, throughClose } = history;
     const replay = await openingFromHistory({ rows: [...rows], period: { from: HISTORY_FROM, to: as_of } }, [],
-      { method: "fifo", reporting_method, splits: throughClose, no_split_isins }, ecb, frozen);
+      { method: "fifo", reporting_method: context.fees ?? reporting_method, splits: throughClose, no_split_isins }, ecb, frozen);
     const { opening, evidence } = checkedOpening(input, history, replay.lots);
     const costs = new Map(replay.orderCosts.map(c => [c.reference, c.cents]));
     for (const row of orders) {

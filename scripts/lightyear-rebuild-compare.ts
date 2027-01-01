@@ -93,7 +93,7 @@ async function main(): Promise<void> {
     from: args.from, to: args.to, lightyearAccount, opening, accounts, ecb,
     // The export's own coverage from its file name; without one the rows must prove it.
     statementPeriod: statementPeriodFromFileName(basename(args.statement)),
-    ...(chart ? { chart } : {}),
+    ...(chart ? { chart } : {}), ...(args.reportingMethod ? { reportingMethod: args.reportingMethod } : {}),
   });
 
   let compare = null;

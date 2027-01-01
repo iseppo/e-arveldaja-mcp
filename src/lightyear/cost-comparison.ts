@@ -10,6 +10,7 @@ import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow
 import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, holdingsFromLots, lotsDigest, requireKnownMovements, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
 import { withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
+import type { FeePolicy } from "./fee-method.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
 import { LOGGED_POOL_ROLES, type StatementPoolEvent } from "./pool-statement.js";
 import type { Opening } from "./positions.js";
@@ -25,7 +26,7 @@ import { replayUsdOpening } from "./usd-pool.js";
 export const costComparisonSchema = z.object({
   to: costBasisSchema.shape.method.describe("The method considered instead of the current one."),
   through: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe("Compare holdings at the end of this day, normally the last day of a financial year."),
-  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).describe("The company's purchase fee treatment, as in book_lightyear_trades."),
+  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).describe("efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner."),
   complete_history_confirmed: z.literal(true).describe("The statement starts before the account's first purchase and nothing is missing."),
   no_valuation_adjustments_confirmed: z.literal(true).describe("Apart from the splits listed here, no split, transfer of securities, impairment, revaluation or other carrying amount change is missing from this statement."),
   ...splitShape,
@@ -198,7 +199,7 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 }
 
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
-async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: Options["reporting_method"], ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes) {
+async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: FeePolicy, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes) {
   requireKnownMovements(rows);
   const trades = extractTrades(rows).trades.filter(t => !skip.has(t.ticker));
   if (!trades.length) return undefined;
@@ -228,7 +229,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
  * `later` are the rows read for the period to book: a price jump there is a split question too. Those dated before it are in `history`.
  */
 export async function openingFromHistory(history: { rows: AccountStatementRow[]; period: Year }, later: readonly AccountStatementRow[],
-  options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: Options["reporting_method"] }, ecb?: EcbRateDeps, frozen?: FrozenFxOutcomes) {
+  options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: FeePolicy }, ecb?: EcbRateDeps, frozen?: FrozenFxOutcomes) {
   const { splits = [], method, reporting_method } = options;
   const inside = splits.find(split => split.first_day > dayAfter(history.period.to));
   if (inside) {

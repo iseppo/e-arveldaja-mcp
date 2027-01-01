@@ -3,6 +3,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { accountFacts } from "../lightyear/account-facts.js";
 import { movementStore } from "../lightyear/movement-list.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
@@ -66,18 +67,17 @@ describe("Lightyear explicit purchase fee policy", () => {
     const env = tool();
     load(trade("12", "OR-BUY", currency));
     await env.book({ reporting_method: micro });
-    for (const args of [{}, { reporting_method: fair }]) {
-      const wrongMethod = await env.run(args);
-      expect(wrongMethod.payload).toMatchObject({ created: 0, duplicates_skipped: 1, pending_duplicate_journal_ids: [9001] });
-    }
+    // The saved choice is used when the call names none. Another one is refused.
+    expect((await env.run()).payload).toMatchObject({ created: 0, duplicates_skipped: 1, pending_duplicate_journal_ids: [9001], reporting_method: micro });
+    expect((await env.run({ reporting_method: fair })).payload).toMatchObject({ category: "lightyear_reporting_method" });
     env.ledger.get(9001)!.document_number = "renamed";
     const retry = await env.run({ reporting_method: micro });
     expect(retry.result.isError || retry.payload.created === 0).toBe(true);
     expect(retry.payload).toMatchObject({ created: 0, needs_decision: [{ journal_id: 9001 }] });
     env.ledger.get(9001)!.document_number = env.created[0]!.document_number!;
     load(trade("12", "OR-BUY", currency), trade("14", "OR-NEXT", "EUR"));
-    for (const args of [{}, { reporting_method: fair }]) expect((await env.run(args)).result.isError).toBe(true);
-    expect((await env.run({ reporting_method: micro })).payload.created).toBe(1);
+    expect((await env.run({ reporting_method: fair })).result.isError).toBe(true);
+    for (const args of [{}, { reporting_method: micro }]) expect((await env.run(args)).payload).toMatchObject({ created: 1, reporting_method: micro });
     load(trade("12", "OR-BUY", currency), trade("20", "OR-SALE", "EUR", "Sell"));
     const gains = { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
     expect((await env.run(gains)).result.content[0]!.text).toContain("carrying value");
@@ -97,13 +97,15 @@ describe("Lightyear explicit purchase fee policy", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it.each([fair, undefined])("does not silently switch a prior expense to the micro basis (%s)", async reporting_method => {
+  it.each(["saved", "not saved"])("does not silently switch a prior expense to the micro basis (%s)", async remembered => {
     const env = tool();
     load(trade("12", "OR-FAIR", "EUR"));
-    await env.book({ reporting_method });
+    await env.book({ reporting_method: fair });
+    // As an earlier version left it.
+    if (remembered === "not saved") accountFacts.replace(accountFacts.read()!.filter(fact => fact.kind !== "fee_method"));
     load(trade("12", "OR-FAIR", "EUR"), trade("14", "OR-NEW", "USD"));
     expect((await env.run({ reporting_method: micro })).result.isError).toBe(true);
-    expect((await env.run()).payload.created).toBe(1);
+    expect((await env.run({ reporting_method: fair })).payload.created).toBe(1);
     expect(env.create).toHaveBeenCalledOnce();
   });
 

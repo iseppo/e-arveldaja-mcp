@@ -1,0 +1,241 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileCapped } from "../bounded-read.js";
+import { resolveFileInput } from "../file-validation.js";
+import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
+import { poolOpening, POOL_KEY, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { factsOf, type AccountFact } from "../lightyear/account-facts.js";
+import { planFeeMethod } from "../lightyear/fee-method.js";
+import type { LightyearTradesPayload } from "./lightyear-investments.js";
+
+vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
+vi.mock("../file-validation.js", () => ({ resolveFileInput: vi.fn() }));
+vi.mock("../progress.js", () => ({ reportProgress: vi.fn() }));
+vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
+
+const micro = "efs_micro_abridged_cost", fair = "efs_fair_value", isin = "US0079031078";
+const scope = { lightyear_account: POOL_KEY.lightyear_account, broker_account: 1120, broker_dimension_id: null };
+const basis = { method: "fifo", as_of: "2025-12-31", reconciliation_id: "OPEN", lots: [] as object[], complete_statement_confirmed: true, balances_and_fees_reconciled: true };
+const change = (first_day: string, from = fair) => ({ from, first_day, reason: "The abridged report requires cost", owner_confirmed: true });
+const gains = { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
+type Refusal = LightyearTradesPayload & { error?: string; category?: string };
+
+const tool = (facts: AccountFact[] = [poolOpening(0, 0, "1.25")]) => setupPoolTool<Refusal>("book_lightyear_trades", {
+  investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500, statement_exported_on: "2026-10-31",
+}, { pool: facts, fetch: rateFetch("1.2500") });
+/** Of `quantity` shares at 100 each, with a fee. */
+const buy = (day: string, quantity = 1, fee = 1, currency = "EUR") => {
+  const net = quantity * 100;
+  return [`${day.slice(8)}/${day.slice(5, 7)}/2026 10:00:00`, "OR-B" + day.slice(5).replace("-", ""), "AMD", isin, "Buy", String(quantity), currency, "100", String(net + fee), "0", String(fee), String(net), "0"];
+};
+const sell = (day: string, quantity = 1, price = 120) =>
+  [`${day.slice(8)}/${day.slice(5, 7)}/2026 10:00:00`, "OR-S" + day.slice(5).replace("-", ""), "AMD", isin, "Sell", String(quantity), "EUR", String(price), String(quantity * price), "0", "0", String(quantity * price), "0"];
+const conversion = (day: string, currency: string, amount: number) => ["EUR", currency].map((ccy, index) => [
+  `${day.slice(8)}/${day.slice(5, 7)}/2026 10:00:00`, "CN-" + day.slice(5).replace("-", ""), "", "", "Conversion", "0", ccy, "0",
+  ...index ? [String(amount), "0.8", "0", String(amount)] : [(-amount * 0.8 - 0.3).toFixed(2), "1.25", "0.3", (-amount * 0.8).toFixed(2)], "0"]);
+function load(...rows: string[][]) {
+  vi.mocked(readFileCapped).mockImplementation(async path => Buffer.from(String(path).includes("CapitalGains")
+    ? "Date,Ticker,Name,ISIN,Country,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n" +
+      `20/06/2026 10:00:00,AMD,AMD,${isin},US,0,1,100,120,20\n` : lightyearStatementCsv(rows)));
+}
+const line = (accounts_id: number, type: string, amount: number) => ({ accounts_id, type, amount });
+const periods = () => factsOf("fee_method", scope)[0]?.periods;
+const total = (env: ReturnType<typeof tool>, account: number) =>
+  Math.round(env.created.flatMap(j => j.postings!).filter(p => p.accounts_id === account).reduce((sum, p) => sum + (p.type === "D" ? p.amount : -p.amount), 0) * 100) / 100;
+
+beforeEach(() => { vi.mocked(resolveFileInput).mockImplementation(async input => ({ path: input })); });
+
+describe("the owner's choice for purchase fees", () => {
+  it.each([
+    [micro, [line(1550, "D", 101), line(1120, "C", 101)], "purchase fee into the share's cost"],
+    [fair, [line(1550, "D", 100), line(8335, "D", 1), line(1120, "C", 101)], "purchase fee into expenses"],
+  ] as const)("books a fee with %s, and saves the choice only with the approved plan", async (reporting_method, postings, treatment) => {
+    const env = tool();
+    load(buy("2026-06-10"));
+    const dry = await env.run({ reporting_method });
+    expect(dry.payload.purchase_fee_method).toMatchObject({ status: "saved_on_execution", periods: [{ treatment, applies_from: "2026-01-01" }] });
+    expect(periods()).toBeUndefined();
+    const exec = await env.run({ reporting_method, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(exec.payload.purchase_fee_method?.status).toBe("saved");
+    expect(env.created.map(j => j.postings)).toEqual([postings.map(p => expect.objectContaining(p))]);
+    expect(periods()).toEqual([{ method: reporting_method, from: "2026-01-01" }]);
+
+    // The next call need not repeat it, and says what it uses.
+    load(buy("2026-06-10"), buy("2026-07-10"));
+    const next = await env.book();
+    expect(next.dry.payload).toMatchObject({ created: 1, reporting_method, purchase_fee_method: { status: "already_saved", note: expect.stringContaining(treatment) } });
+    expect(env.created[1]!.postings).toEqual(postings.map(p => expect.objectContaining(p)));
+  });
+
+  it.each([[micro, 100.5, 19.5], [fair, 100, 20]])("a partial sale takes its share of the fee with %s", async (reporting_method, cost, gain) => {
+    const env = tool();
+    load(buy("2026-06-10", 2), sell("2026-06-20"));
+    const { exec } = await env.book({ reporting_method, cost_basis: basis });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+    expect(env.created[1]!.postings).toEqual([line(1120, "D", 120), line(1550, "C", cost), line(8330, "C", gain)].map(p => expect.objectContaining(p)));
+    expect(exec.payload.cost_basis?.closing_lots).toMatchObject([{ quantity: "1", carrying_cents: reporting_method === micro ? 10050 : 10000 }]);
+  });
+
+  it("asks instead of assuming, and books nothing", async () => {
+    const env = tool();
+    load(buy("2026-06-10"), buy("2026-06-11", 1, 0));
+    for (const args of [{}, { dry_run: false, plan_handle: "x" }]) {
+      const { result, payload } = await env.run(args);
+      expect(result.isError).toBe(true);
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    const { payload } = await env.run();
+    expect(payload.category).toBe("lightyear_reporting_method");
+    expect(payload.error).toMatch(/into the share's price.*micro-enterprise.*or into expenses/);
+    load(sell("2026-06-20"));
+    expect((await env.run(gains)).payload.category).toBe("lightyear_reporting_method");
+    expect((await env.run({ cost_basis: basis })).payload.category).toBe("lightyear_reporting_method");
+    expect(env.create).not.toHaveBeenCalled();
+    expect(periods()).toBeUndefined();
+  });
+
+  it("does not ask for what has no purchase fee, and such an entry decides nothing later", async () => {
+    const env = tool();
+    const sweep = (type: string, day: string, ticker: string, currency: string) => [`${day}/06/2026 10:00:00`, `OR-${type}${ticker}`, ticker, "IE00B3L10356", type, "50", currency, "1", "50", "0", "0", "50", "0"];
+    load(...conversion("2026-06-09", "USD", 100), sweep("Buy", "10", "ICSUSSDP", "USD"), sweep("Buy", "10", "BRICEKSP", "EUR"), sweep("Sell", "11", "BRICEKSP", "EUR"), buy("2026-06-12", 1, 0));
+    const { dry, exec } = await env.book({ skip_tickers: "none" });
+    expect(dry.payload.fee_policy).toMatchObject({ trade_fee: "undecided" });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(4);
+    expect(periods()).toBeUndefined();
+    // Nor is a choice saved by a plan that does not use it.
+    load(...conversion("2026-06-20", "USD", 100));
+    const unused = await env.book({ reporting_method: fair });
+    expect(unused.exec.payload.created, JSON.stringify(unused.exec.payload)).toBe(1);
+    expect([unused.dry.payload.purchase_fee_method, periods()]).toEqual([undefined, undefined]);
+    load(buy("2026-06-12", 1, 0), buy("2026-07-10"));
+    const next = await env.book({ reporting_method: micro });
+    expect(next.exec.payload.created, JSON.stringify(next.dry.payload)).toBe(1);
+  });
+
+  it("refuses a call that differs from the saved choice, naming both and the day", async () => {
+    const env = tool();
+    load(buy("2026-06-10"));
+    await env.book({ reporting_method: micro });
+    load(buy("2026-06-10"), buy("2026-07-10"));
+    const { payload } = await env.run({ reporting_method: fair });
+    expect(payload).toMatchObject({ category: "lightyear_reporting_method", mutation_occurred: false });
+    for (const text of [micro, fair, "2026-01-01", "reporting_method_change"]) expect(payload.error).toContain(text);
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it("drops an approval when the choice was saved meanwhile", async () => {
+    const env = tool();
+    load(buy("2026-06-10"));
+    const first = await env.run({ reporting_method: fair }), second = await env.run({ reporting_method: fair });
+    await env.run({ reporting_method: fair, dry_run: false, plan_handle: first.payload.plan_handle });
+    const late = await env.run({ reporting_method: fair, dry_run: false, plan_handle: second.payload.plan_handle });
+    expect(JSON.stringify(late.payload)).toContain("plan_drift");
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it("an opening saved without the choice is asked once, and its lots keep their cost", async () => {
+    const lot = { isin, reference: "OLD", acquired_on: "2025-11-30", quantity: "1", carrying_cents: 9000 };
+    const env = tool([poolOpening(0, 0, "1.25"), { ...scope, kind: "lots", as_of: "2025-12-31", method: "fifo", reconciliation_id: "OPEN", lots: [lot] }]);
+    load(sell("2026-06-20"));
+    // The lots were approved without evidence here, so they are confirmed again below.
+    const asked = await env.run();
+    expect(asked.payload, JSON.stringify(asked.payload)).toMatchObject({ category: "lightyear_reporting_method" });
+    load(buy("2026-06-10"), sell("2026-06-20"));
+    const { exec } = await env.book({ reporting_method: micro, cost_basis: { ...basis, lots: [lot] } });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+    expect(env.created[1]!.postings).toContainEqual(expect.objectContaining(line(1550, "C", 90)));
+    expect(periods()).toEqual([{ method: micro, from: "2026-01-01" }]);
+    expect(exec.payload.cost_basis?.closing_lots).toMatchObject([{ carrying_cents: 10100 }]);
+  });
+});
+
+describe("a change of the choice", () => {
+  const booked = async () => {
+    const env = tool();
+    load(buy("2026-06-10", 2));
+    await env.book({ reporting_method: fair, cost_basis: basis });
+    return env;
+  };
+
+  it("applies from its day, and sales use the cost of each lot", async () => {
+    const env = await booked();
+    load(buy("2026-06-10", 2), buy("2026-06-25"), buy("2026-07-10"), sell("2026-07-20", 4));
+    const args = { reporting_method: micro, reporting_method_change: change("2026-07-01") };
+    const dry = await env.run(args);
+    expect(dry.payload.purchase_fee_method, JSON.stringify(dry.payload)).toMatchObject({ status: "saved_on_execution", periods: [{ reporting_method: fair }, { reporting_method: micro, applies_from: "2026-07-01", changed_from: fair }] });
+    expect(periods()).toEqual([{ method: fair, from: "2026-01-01" }]);
+    const exec = await env.run({ ...args, dry_run: false, plan_handle: dry.payload.plan_handle });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(3);
+    // The late purchase of June still has the treatment of its day.
+    expect(env.created[1]).toMatchObject({ title: expect.stringContaining(fair), postings: [line(1550, "D", 100), line(8335, "D", 1), line(1120, "C", 101)] });
+    expect(env.created[2]).toMatchObject({ title: expect.stringContaining(micro), postings: [line(1550, "D", 101), line(1120, "C", 101)] });
+    expect(env.created[3]!.postings).toContainEqual(expect.objectContaining(line(1550, "C", 401)));
+    expect(total(env, 1550)).toBe(0);
+    expect(periods()).toMatchObject([{ method: fair }, { method: micro, from: "2026-07-01", changed_from: fair }]);
+
+    // The title check accepts the recorded change afterwards.
+    load(buy("2026-06-10", 2), buy("2026-06-25"), buy("2026-07-10"), sell("2026-07-20", 4), buy("2026-08-10"));
+    expect((await env.run()).payload).toMatchObject({ created: 1, reporting_method: micro });
+    expect((await env.run(args)).payload.error).toContain("already saved");
+    // The broker's report knows nothing of the capitalised fees.
+    load(buy("2026-06-10", 2), buy("2026-06-25"), buy("2026-07-10"), sell("2026-07-20", 4), sell("2026-08-20"));
+    expect((await env.run(gains)).payload.created ?? 0).toBe(0);
+  });
+
+  it("is refused over an entry with the earlier treatment, or without the owner's words", async () => {
+    const env = await booked();
+    load(buy("2026-06-10", 2), buy("2026-07-10"));
+    const early = await env.run({ reporting_method: micro, reporting_method_change: change("2026-06-01") });
+    expect(early.payload).toMatchObject({ category: "lightyear_cost_basis_review", error: expect.stringContaining("9001") });
+    for (const reporting_method_change of [change("2026-07-01", micro), { ...change("2026-07-01"), owner_confirmed: false }, { ...change("2026-07-01"), reason: "" }, change("2026-02-30")])
+      expect((await env.run({ reporting_method: micro, reporting_method_change })).payload.category).toBe("lightyear_reporting_method");
+    expect((await env.run({ reporting_method_change: change("2026-07-01") })).payload.category).toBe("lightyear_reporting_method");
+    expect(env.create).toHaveBeenCalledOnce();
+  });
+
+  it("covers entries that were booked before the choice was saved", async () => {
+    const env = await booked();
+    // As an earlier version left it: booked, but nothing remembered.
+    env.ledger.get(9001)!.title = env.ledger.get(9001)!.title!.replace(/ \(FIFO\).*/, "");
+    const { accountFacts } = await import("../lightyear/account-facts.js");
+    accountFacts.replace(accountFacts.read()!.filter(fact => fact.kind !== "fee_method"));
+    load(buy("2026-06-10", 2), buy("2026-07-10"));
+    expect((await env.run()).payload.category).toBe("lightyear_reporting_method");
+    const unrecorded = await env.run({ reporting_method: micro });
+    expect(unrecorded.payload).toMatchObject({ category: "lightyear_cost_basis_review", error: expect.stringContaining("reporting_method_change") });
+    const { exec } = await env.book({ reporting_method: micro, reporting_method_change: change("2026-07-01") });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(1);
+    expect(env.created[1]!.postings).toContainEqual(expect.objectContaining(line(1550, "D", 101)));
+    expect(periods()).toMatchObject([{ method: micro, from: "2026-07-01", changed_from: fair }]);
+  });
+
+  it("cannot fall inside a monthly entry", async () => {
+    const env = await booked();
+    load(buy("2026-06-10", 2), buy("2026-07-10"), buy("2026-07-20"));
+    const monthly_mixed = { month: "2026-07", reconciliation_id: "JUL", complete_statement_confirmed: true, balances_and_fees_reconciled: true };
+    expect((await env.run({ monthly_mixed, reporting_method: micro, reporting_method_change: change("2026-07-15") })).payload).toMatchObject({ category: "lightyear_monthly_review", error: expect.stringContaining("2026-07-15") });
+    const whole = await env.run({ monthly_mixed, reporting_method: micro, reporting_method_change: change("2026-07-01") });
+    expect(whole.payload.month, JSON.stringify(whole.payload)).toMatchObject({ month: "2026-07", reporting_method: micro });
+  });
+
+  it("can be taken back on its own day, but not moved before it", () => {
+    const saved = [{ method: fair, from: "2026-01-01" }, { method: micro, from: "2026-07-01", changed_from: fair, reason: "Abridged report" }] as const;
+    const back = (first_day: string) => planFeeMethod([...saved], "2025-12-31", "2026-07-31", fair, { from: micro, first_day, reason: "Entered by mistake", owner_confirmed: true });
+    expect(back("2026-07-01")).toMatchObject({ source: "change", periods: [saved[0]] });
+    expect(back("2026-06-01")).toHaveProperty("refused");
+    expect(back("2026-08-01")).toMatchObject({ periods: [...saved, { method: fair, from: "2026-08-01", changed_from: micro }] });
+  });
+});
+
+describe("the currency conversion fee", () => {
+  it.each([[micro, "USD"], [fair, "USD"], [micro, "GBP"], [fair, "GBP"]])("is an expense once, and never part of the share (%s, %s)", async (reporting_method, currency) => {
+    const env = tool();
+    // 101 exchanged for 80.80 EUR plus a fee of 0.30, all spent on one share at 100 with a fee of 1.
+    load(...conversion("2026-06-10", currency, 101), buy("2026-06-10", 1, 1, currency));
+    const { exec } = await env.book({ reporting_method });
+    expect(exec.payload.skipped, JSON.stringify(exec.payload)).toBe(0);
+    expect(total(env, 1120)).toBe(-81.1);
+    expect(total(env, 1550)).toBe(reporting_method === micro ? 80.8 : 80);
+    expect(total(env, 8335)).toBe(reporting_method === micro ? 0.3 : 1.1);
+    expect(env.created.flatMap(j => j.postings!).filter(p => p.accounts_id === 8335 && p.amount === 0.3)).toHaveLength(1);
+  });
+});

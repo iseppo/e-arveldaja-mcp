@@ -154,7 +154,7 @@ describe("a printed inverse rate that is cut off by a whole last decimal", () =>
   const pair = (day: string) => [twinConversion(`${day}T14:59:59Z`, "EUR", 5017.56, 5825, 17.56, undefined, 1.165), twinOrder(`${day}T15:00:00Z`, "Buy", "AMD", 32, 182, 1)];
 
   it.each(both)("is booked at the dealt amounts (%s)", async source => {
-    const env = tool<LightyearTradesPayload>("trades"), { dry } = await env.book(input(source, pair("2026-03-10"), ...MARCH));
+    const env = tool<LightyearTradesPayload>("trades"), { dry } = await env.book({ ...input(source, pair("2026-03-10"), ...MARCH), reporting_method: "efs_fair_value" });
     expect(env.created, JSON.stringify(dry.payload)).toHaveLength(2);
     expect(await replay(env)).toEqual({ usd_cents: 100000, eur_cents: 580000 - Math.round(580000 * 582500 / 682500) });
   });

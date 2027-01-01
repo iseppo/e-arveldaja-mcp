@@ -215,7 +215,7 @@ describe("Lightyear history across methods, periods and transaction types", () =
     expect(tool.created).toHaveLength(3);
   });
 
-  it.each([undefined, "efs_fair_value", "efs_micro_abridged_cost"])("withholds the confirmation of an ordinary purchase on mismatched readback (%s)", async reporting_method => {
+  it.each(["efs_fair_value", "efs_micro_abridged_cost"])("withholds the confirmation of an ordinary purchase on mismatched readback (%s)", async reporting_method => {
     const tool = env();
     load(first);
     tool.api.journals.get.mockImplementation(async id => {
