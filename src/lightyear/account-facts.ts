@@ -41,6 +41,8 @@ export interface StartFact extends AccountScope {
     /** The owner's source links are audit evidence only, never movement coverage. */
     links: { journal_id: number; reference: string }[];
   };
+  /** How much of it was cash, not in the cash fund. Only when the movements prove it. */
+  usd_cash_cents?: number;
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
@@ -124,6 +126,7 @@ export function isAccountFact(row: AccountFact): boolean {
     case "brokerless": return cents(row.id) && typeof row.number === "string" && isStrictDate(row.day);
     case "start": return (row.balanced === undefined || row.balanced === true) && isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
       (row.eur_position === undefined || (cents(row.eur_position?.cash_cents) && row.eur_position.cash_cents >= 0 && cents(row.eur_position.fund_units_cents) && row.eur_position.fund_units_cents >= 0)) &&
+      (row.usd_cash_cents === undefined || (cents(row.usd_cash_cents) && row.usd_cash_cents >= 0 && row.usd_cash_cents <= row.usd_cents)) &&
       (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && (row.first_movement === undefined || isStrictDate(row.first_movement)) && keys(row.before) &&
       (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(Number.isSafeInteger))) &&

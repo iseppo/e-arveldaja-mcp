@@ -6,7 +6,7 @@ import type { AccountFact, SaleCostFact } from "./account-facts.js";
 import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis } from "./cost-basis.js";
 import type { BookedGroup, State } from "./coverage.js";
 import { parseLightyearDate, type CapitalGainsRow } from "./csv.js";
-import { dollarExchanges, type DollarExchange, type DollarFee } from "./exchange-fees.js";
+import { dollarExchanges, usdShortfalls, type DollarExchange, type DollarFee } from "./exchange-fees.js";
 import { feeMethodOn, type FeePolicy } from "./fee-method.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { canonicalPoolPostings, isEurJournal } from "./journal-evidence.js";
@@ -32,6 +32,8 @@ export interface LightyearTradesPlanInput {
   reporting_method?: FeePolicy;
   /** The entries that hold purchases and their exchanges, when it is not this run that knows them. */
   booked?: BookedEntries;
+  /** Hold a purchase at cost whose exchange is missing from the reading. Only for booking: a calculation shows what the rows give. */
+  needs_exchanges?: true;
   /** Parsed capital-gains rows; null without a gains file. */
   gainsRows: CapitalGainsRow[] | null;
   gains_method?: CostMethod;
@@ -202,6 +204,17 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     const state = of(fee.conversion.reference), journals = state.state === "disputed" ? run.coverage.journals.filter(journal => state.ids.includes(journal.id!)) : [];
     const isInCost = journals.some(journal => !journal.is_deleted && journal.postings?.some(posting => !posting.is_deleted && posting.accounts_id === accounts.investment_account));
     if (isInCost) fee.unknown = `Entry ${journals.map(journal => journal.id).join(" and ")} may hold the exchange fee of this purchase. Settle it first.`;
+  }
+  // A fee-bearing exchange that arrives after its purchase is booked could no longer reach the cost.
+  const canBeInCost = (trade: InvestmentTrade) => feeMethodOn(reporting_method, trade.date) !== "efs_fair_value";
+  const shortfalls = input.needs_exchanges && open.some(trade => trade.pool?.kind === "buy_relief" && canBeInCost(trade))
+    ? usdShortfalls([...run.rows, ...run.later].filter(row => parseLightyearDate(row.date) > run.since), run.start) : new Map<string, number>();
+  for (const trade of open) {
+    const missing = shortfalls.get(trade.reference);
+    if (missing && canBeInCost(trade) && !dollarFees.has(trade.reference) && !held.has(trade.reference)) held.set(trade.reference, { ...fxReason("usd_pool_insufficient"), message:
+      `The USD cash before this purchase was ${(missing / 100).toFixed(2)} USD too small, so the exchange that paid for it, or a sale of the cash fund, is missing from what was read. Dollars in the fund do not count until they are sold. ` +
+      "Read all activity again, or export the statement through today: the fee of that exchange belongs to the cost of this share. If Lightyear shows no such movement either, the same reading will not help. " +
+      'Then book the purchase by hand and answer own_entries, or confirm a new start (book_lightyear_fx_revaluation, mode "opening") on or after its day.' });
   }
   const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
   let replay: Replay, positions: Positions | undefined;

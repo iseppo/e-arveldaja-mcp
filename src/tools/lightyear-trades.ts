@@ -424,7 +424,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         const changed = month && fees.periods.find(p => p.changed_from && p.from > period.from && p.from > dayAfter(run.since) && p.from <= period.to);
         if (changed) return { error: planErrorResult("lightyear_monthly_review", `The treatment of purchase fees changes on ${changed.from}, inside ${month}. One monthly entry can have only one treatment. Book this month with one entry per trade.`) };
         const planWith = (opening: Opening | undefined, days: LightyearTradesPlanInput["period"]) => planLightyearTrades({
-          run, period: days, ...(opening ? { opening } : {}), ...(policy ? { reporting_method: policy } : {}), gainsRows, ...(gainsMethod ? { gains_method: gainsMethod } : {}), skipSet, accounts, ...(hold ? { hold } : {}),
+          run, period: days, needs_exchanges: true, ...(opening ? { opening } : {}), ...(policy ? { reporting_method: policy } : {}), gainsRows, ...(gainsMethod ? { gains_method: gainsMethod } : {}), skipSet, accounts, ...(hold ? { hold } : {}),
         });
         let opening: Opening | undefined;
         try {

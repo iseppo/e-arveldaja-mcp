@@ -529,8 +529,11 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
         } else if (eur !== kept) residual = undefined;
         const seen_from = neededFrom(as_of), periods: CostMethodPeriod[] = earlierPeriods(journals);
         const before = [...known.list].filter(([, entry]) => latestRows(entry).some(row => parseLightyearDate(row.date) <= as_of && inOverlap(row, seen_from, as_of))).map(([key]) => key).sort();
+        // A later purchase is paid from cash, never from the fund.
+        const cashBefore = previous && (previous.usd_cents === 0 ? 0 : previous.usd_cash_cents), position = whole ?? (later && since !== null && cashBefore !== undefined
+          ? replayUsdOpening(openingReplayRows(later), endOfDaySeconds(as_of), KNOWN_CASH_EQUIVALENT_TICKERS, "USD", { cash_cents: cashBefore, fund_units_cents: previous!.usd_cents - cashBefore }) : undefined);
         const start: StartFact = {
-          ...scope, kind: "start", as_of, usd_cents: held, eur_cents: eur, basis: ownValue !== null ? "owner" : kept !== undefined ? "carried" : "ecb",
+          ...scope, kind: "start", as_of, usd_cents: held, ...(held && position?.ok && position.value.usd_cents === held ? { usd_cash_cents: position.value.cash_cents } : {}), eur_cents: eur, basis: ownValue !== null ? "owner" : kept !== undefined ? "carried" : "ecb",
           ledger_sha256: startDigest(throughDay, scope, as_of, coverage), ...(residual ? { residual_cents: residual } : {}),
           ...(outcome.ok && held !== 0 ? { rate: outcome.rate.rate, rate_date: outcome.rate.rate_date } : { rate: "1", rate_date: as_of }),
           supporting: throughDay.flatMap(j => evidence.possible.has(j.id!) ? [j.id!] : []),

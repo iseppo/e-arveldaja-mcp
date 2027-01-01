@@ -64,6 +64,8 @@ For example, you exchange euros for $300 with a €0.90 fee and buy $200 of shar
 
 In every other case the dollar exchange fee is an expense: an exchange at another time, one before two purchases, selling dollars, or moving dollars into a cash fund. The preview shows each fee and where it goes.
 
+If your dollar cash was too small for a purchase and no exchange is in the statement, something is missing. The purchase then waits, because its exchange fee could not be added later. Dollars in the cash fund count only after they are sold. If you had enough dollars, the purchase is booked without an exchange fee.
+
 ## When to ask your accountant
 
 - Subsidiaries and associates, bonds, and companies that report under IFRS follow other rules.

@@ -1,5 +1,8 @@
-import { lightyearTimestampSeconds } from "./csv.js";
+import { addUtcDays } from "../date-utils.js";
+import { isCashEquivalentTicker, lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { normalizedCurrency } from "./fx.js";
+import { LATE_INCOME_DAYS } from "./mcp-activity.js";
+import { getStatementRowCashDelta } from "./statement-cash.js";
 import type { InvestmentTrade } from "./trade-extraction.js";
 import type { PoolConversion } from "./trade-valuation.js";
 
@@ -50,4 +53,33 @@ export function dollarExchanges(trades: readonly InvestmentTrade[], conversions:
     if (cents > 0) result.linked.push({ conversion, purchase, cents });
   }
   return result;
+}
+
+/**
+ * Share purchases for which the USD cash was too small, with the cents that were missing: what brought them is not in these rows.
+ * Dollars in the cash fund pay for nothing until they are sold. The cash is known from a proven opening, or once no USD is left at
+ * all. A shortage shows that something is missing, so after it nothing is known and no later purchase is judged.
+ */
+export function usdShortfalls(rows: readonly AccountStatementRow[], start: { usd_cents: number; usd_cash_cents?: number }): Map<string, number> {
+  const short = new Map<string, number>(), usd = rows.filter(row => normalizedCurrency(row.ccy) === "USD").map(row => {
+    const cash = Math.round((getStatementRowCashDelta(row)?.amount ?? 0) * 100), isTrade = row.type === "Buy" || row.type === "Sell", isFund = isTrade && isCashEquivalentTicker(row.ticker);
+    const day = parseLightyearDate(row.date), ts = lightyearTimestampSeconds(row.date) ?? Date.parse(`${day}T${cash > 0 ? "00:00:00" : "23:59:59"}Z`) / 1000;
+    return { row, day, ts, cash, total: isFund ? 0 : cash, isShare: row.type === "Buy" && !isFund };
+  }).sort((a, b) => a.ts - b.ts);
+  let total = start.usd_cents, cash = total === 0 ? 0 : start.usd_cash_cents;
+  for (let index = 0; index < usd.length;) {
+    const { ts, day } = usd[index]!, first = index;
+    while (index < usd.length && usd[index]!.ts === ts) index++;
+    const second = usd.slice(first, index);
+    total += second.reduce((sum, row) => sum + row.total, 0);
+    if (cash === undefined) { if (total === 0) cash = 0; continue; }
+    cash += second.reduce((sum, row) => sum + row.cash, 0);
+    if (cash >= 0) continue;
+    // Lightyear can date income after its money was used.
+    const late = usd.slice(index).filter(({ row, day: paid }) => ["Interest", "Distribution"].includes(row.type) && paid <= addUtcDays(day, LATE_INCOME_DAYS)).reduce((sum, row) => sum + row.cash, 0);
+    if (cash + late >= 0) continue;
+    for (const { row, isShare } of second) if (isShare) short.set(row.reference, -cash);
+    break;
+  }
+  return short;
 }

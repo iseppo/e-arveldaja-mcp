@@ -1,9 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, POOL_KEY, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
-import { twinConversion, twinDeposit, twinOrder, twinPages } from "../__fixtures__/lightyear-twin.js";
+import { twinConversion, twinDeposit, twinOrder, twinPages, twinRows } from "../__fixtures__/lightyear-twin.js";
 import { factsOf, type AccountFact } from "../lightyear/account-facts.js";
 import { planFeeMethod } from "../lightyear/fee-method.js";
 import { baseNumber, withDigest } from "../lightyear/numbers.js";
@@ -586,6 +586,99 @@ describe("the fee of an exchange into dollars", () => {
     expect(compareWithBooks(simulated.journals, journals, { from: "2026-01-01", to: "2026-07-31", accounts: [1120, 1550, 8335], broker_account: 1120, investment_account: 1550 }).byRef)
       .toMatchObject({ matched_equal: [1, 2, 3, 4].map(() => expect.any(String)), matched_different: [], proposed_only: [] });
     await expect(simulateLightyearYear({ ...params, statementCsv: lightyearStatementCsv(dollars("2026-06-10", { fee: 0 })) })).rejects.toThrow("--reporting-method");
+  });
+});
+
+describe("a dollar purchase without an exchange", () => {
+  const fundRow = (time: string, side: string, units: number) => at(["10/06/2026 10:00:00", `OR-F${side}`, "ICSUSSDP", "IE00B44BQ083", side, String(units), "USD", "1", String(units), "0", "0", String(units), "0"], time);
+  /** 200 USD at 1.25, of which this much is cash. */
+  const opened = (usd_cash_cents?: number) => tool([{ ...poolOpening(20000, 16000, "1.25"), ...usd_cash_cents === undefined ? {} : { usd_cash_cents } }]);
+  const alone = at(buy("2026-06-10", 1, 1, "USD"), "12:00:00");
+  const result = async (env: ReturnType<typeof tool>, reporting_method: string, ...rows: string[][]) => { load(...rows); return (await env.run({ reporting_method })).payload; };
+
+  it.each([
+    ["the cash is enough", 20000, []], ["the fund was sold first", 0, [fundRow("11:00:00", "Sell", 101)]], ["the cash is not known", undefined, [fundRow("11:00:00", "Buy", 200)]],
+  ] as const)("is booked without an exchange fee or a question when %s", async (_, cash, before) => {
+    const env = opened(cash);
+    load(...before.map(row => [...row]), alone);
+    const { dry, exec } = await env.book({ reporting_method: micro });
+    expect(exec.payload, JSON.stringify(exec.payload)).toMatchObject({ created: 1, skipped: 0 });
+    expect(dry.payload).not.toHaveProperty("needs_decision");
+    expect(sums(env).slice(1)).toEqual([80.8, 0]);
+    expect(JSON.stringify(dry.payload)).not.toMatch(/exchange_fee_eur|exchange is missing/i);
+  });
+
+  it("waits at cost when the cash is too small, and says what to do", async () => {
+    // The pool has 200 USD, but all of it is in the cash fund.
+    const payload = await result(opened(20000), micro, fundRow("11:00:00", "Buy", 200), alone), row = payload.results.find(row => row.type === "Buy");
+    expect(row, JSON.stringify(payload)).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/101\.00 USD.*exchange.*missing.*again.*own_entries.*opening/i) });
+    expect(payload.new_entries).toBe(0);
+    // At fair value the fee is an expense wherever the exchange is.
+    expect((await result(opened(20000), fair, fundRow("11:00:00", "Buy", 200), alone)).results.find(row => row.type === "Buy")).toMatchObject({ status: "would_create" });
+  });
+
+  it("does not wait again once the purchase is in the books", async () => {
+    const env = opened(20000);
+    load(alone);
+    await env.book({ reporting_method: micro });
+    expect(env.created).toHaveLength(1);
+    // The fund purchase was not in the first file.
+    const payload = await result(env, micro, fundRow("11:00:00", "Buy", 200), alone, at(buy("2026-06-11", 0.5, 0, "USD"), "12:00:00"));
+    expect(payload.results.filter(row => row.status === "skipped"), JSON.stringify(payload.results)).toEqual([]);
+  });
+
+  describe("at the edge of a reading", () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"] }); });
+    afterEach(() => { vi.useRealTimers(); });
+    // Executed together, but the order settles a day before its exchange.
+    const order = twinOrder("2026-10-13T14:24:10.45Z", "Buy", "AMD", 1, 100, 1, "2026-10-14T06:24:00Z"), exchange = twinConversion("2026-10-13T14:24:10.3Z", "EUR", 81.1, 101, 0.3, "2026-10-15T03:00:00Z");
+    const deposit = twinDeposit("2026-10-01T10:00:00Z", 200);
+    const reading = (today: string, through: string, twins: typeof order[]) => {
+      vi.setSystemTime(new Date(today + "T12:00:00Z"));
+      return { file_path: undefined, statement_exported_on: undefined, lightyear_account: scope.lightyear_account, reporting_method: micro,
+        mcp_activity: { account_id: "acct-example", booked_through: today, reconciled: true, read_from: "2026-09-10", from: "2026-10-01", through, pages: twinPages(twins) } };
+    };
+    const start = () => tool([poolOpening(0, 0, "1.25", "2026-09-30")]);
+
+    it("is not booked before its exchange can have arrived, and then gets the fee", async () => {
+      const env = start(), early = (await env.run(reading("2026-10-14", "2026-10-13", [deposit, order]))).payload;
+      expect(early.new_entries, JSON.stringify(early)).toBe(0);
+      expect(JSON.stringify(early)).toContain("2026-10-20");
+      const { exec } = await env.book(reading("2026-10-21", "2026-10-14", [deposit, order, exchange]));
+      expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+      expect(sums(env)).toEqual([-81.1, 81.1, 0]);
+    });
+
+    it("waits when the exchange is missing from a complete reading, until one shows it", async () => {
+      const env = start(), held = (await env.run(reading("2026-10-21", "2026-10-14", [deposit, order]))).payload;
+      expect(held.results.find(row => row.type === "Buy"), JSON.stringify(held)).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/exchange.*missing/i) });
+      const { exec } = await env.book(reading("2026-10-22", "2026-10-14", [deposit, order, exchange]));
+      expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+      expect(sums(env)).toEqual([-81.1, 81.1, 0]);
+    });
+  });
+});
+
+describe("the same link from a file and from Lightyear itself", () => {
+  // A file cuts the time to the second, so both compare whole seconds.
+  it.each([
+    ["10:00:00.3Z", "10:00:00.45Z", true], ["10:00:00.9Z", "10:00:01.1Z", true], ["10:00:00.01Z", "10:00:01.99Z", true],
+    ["10:00:00.99Z", "10:00:02.01Z", false], ["10:00:00.9Z", "10:00:00.1Z", true], ["10:00:01.1Z", "10:00:00.9Z", false],
+  ])("exchange at %s, purchase at %s", async (exchanged, bought, isLinked) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-31T12:00:00Z"));
+    try {
+      const twins = [twinDeposit("2026-06-01T10:00:00Z", 200), twinConversion("2026-06-10T" + exchanged, "EUR", 81.1, 101, 0.3), twinOrder("2026-06-10T" + bought, "Buy", "AMD", 1, 100, 1)];
+      const from = (source: "file" | "mcp") => source === "file" ? {} : { file_path: undefined, statement_exported_on: undefined, lightyear_account: scope.lightyear_account,
+        mcp_activity: { account_id: "acct-example", booked_through: "2026-10-31", reconciled: true, read_from: "2025-12-01", from: "2026-01-01", through: "2026-10-30", pages: twinPages(twins) } };
+      for (const source of ["file", "mcp"] as const) {
+        const env = funded();
+        load(...twinRows(twins));
+        const { exec } = await env.book({ ...from(source), reporting_method: micro });
+        expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+        expect(sums(env).slice(1), source).toEqual(isLinked ? [81.1, 0] : [80.8, 0.3]);
+      }
+    } finally { vi.useRealTimers(); }
   });
 });
 
