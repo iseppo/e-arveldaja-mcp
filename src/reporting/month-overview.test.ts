@@ -4,10 +4,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeAccount, makeJournal } from "../__fixtures__/accounting.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { LAST, MONTHS, investingCompany, monthBooks, serviceCompany, stockCompany, type MonthBooks } from "../__fixtures__/month-books.js";
+import { assertConstantBoundary, edgeProbes, type ConstantProbe } from "../__fixtures__/boundary-mutation.js";
 import { resetApiCaches } from "../__fixtures__/nondeductible-vat.js";
 import { TOOL_SURFACE_SETUP_INFO } from "../__fixtures__/tool-surface.js";
 import { RequestPace } from "../api-health.js";
+import { ClientsApi } from "../api/clients.api.js";
+import { JournalsApi } from "../api/journals.api.js";
+import { ProductsApi } from "../api/products.api.js";
+import { PurchaseInvoicesApi } from "../api/purchase-invoices.api.js";
+import { ReferenceDataApi } from "../api/readonly.api.js";
+import { SaleInvoicesApi } from "../api/sale-invoices.api.js";
+import { TransactionsApi } from "../api/transactions.api.js";
 import { getMonthLastDay } from "../date-utils.js";
+import { HttpClient } from "../http-client.js";
 import { createMcpServer } from "../server/create-server.js";
 import type { ApiContext } from "../tools/crud/shared.js";
 import { closingJournalTest, computeProfitAndLossReport } from "../tools/financial-statements.js";
@@ -18,8 +27,8 @@ type Overview = Extract<MonthOverviewResult, { profit: unknown }>;
 const day = (month: string) => `${month}-${getMonthLastDay(month)}`;
 const r2 = (n: number) => Math.round(n * 100) / 100;
 
-/** The real server over invented books. Only HTTP is replaced. */
-async function serve(books: MonthBooks, options: { sales?: boolean; fail?: (path: string) => number | undefined } = {}) {
+/** Answers every request from the invented books and lists the requests. */
+function answerFrom(books: MonthBooks, fail?: (path: string) => number | undefined) {
   resetApiCaches();
   forgetVerifiedDetails();
   const calls: string[] = [];
@@ -30,7 +39,7 @@ async function serve(books: MonthBooks, options: { sales?: boolean; fail?: (path
   vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
     const path = new URL(url).pathname.replace(/^\/v1/, "");
     calls.push((init?.method ?? "GET") + " " + path);
-    const status = options.fail?.(path);
+    const status = fail?.(path);
     if (status) return json({ message: "fixture failure" }, status);
     const [, list, id] = /^(\/\w+)\/(\d+)$/.exec(path) ?? [];
     if (id) return json(lists[list!]!.find(row => row.id === Number(id)));
@@ -39,6 +48,13 @@ async function serve(books: MonthBooks, options: { sales?: boolean; fail?: (path
       // The live list never carries the allocation of a bank row.
       : { current_page: 1, total_pages: 1, items: (lists[path] ?? []).map(row => path === "/transactions" ? { ...row, items: undefined } : row) });
   });
+  vi.spyOn(RequestPace.prototype, "reserve").mockReturnValue(0);
+  return calls;
+}
+
+/** The real server over invented books. Only HTTP is replaced. */
+async function serve(books: MonthBooks, options: { sales?: boolean; fail?: (path: string) => number | undefined } = {}) {
+  const calls = answerFrom(books, options.fail);
   if (options.sales === false) vi.stubEnv("EARVELDAJA_DISABLE_SALES", "1");
   const { server } = await createMcpServer({
     configs: [{ name: "fixture", config: { apiKeyId: "fixture", apiPublicValue: "public-fixture", apiPassword: "synthetic-only",
@@ -46,7 +62,6 @@ async function serve(books: MonthBooks, options: { sales?: boolean; fail?: (path
     setupInfo: TOOL_SURFACE_SETUP_INFO, toolProfile: "guided", connect: false,
   });
   const client = new Client({ name: "month-overview", version: "1" });
-  vi.spyOn(RequestPace.prototype, "reserve").mockReturnValue(0);
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(ct), server.connect(st)]);
   close = async () => { await Promise.allSettled([client.close(), server.close()]); };
@@ -690,6 +705,56 @@ describe("month_overview answer", () => {
     const { text } = await s.raw({ report: "month_overview", month: LAST });
     expect(parseToolPayload<Overview>(text)).toMatchObject({ overdue: { receivables: { count: 7 } }, unusual_costs: { count: 7 } });
     expect(Buffer.byteLength(text)).toBeLessThan(16 * 1024);
+  });
+});
+
+describe("limits in euros, one cent to each side", () => {
+  type Module = typeof import("./month-overview.js");
+  /** The question and the blocks it leaves open, as `module` (the real one or a copy with the limit moved) decides. */
+  async function decide(module: Module, books: MonthBooks, code: string, block: "profit" | "cash") {
+    answerFrom(books);
+    const http = new HttpClient({ apiKeyId: "fixture", apiPublicValue: "public-fixture", apiPassword: "synthetic-only", baseUrl: "https://demo-rmp-api.rik.ee/v1" });
+    const api: ApiContext = { clients: new ClientsApi(http), products: new ProductsApi(http), journals: new JournalsApi(http), transactions: new TransactionsApi(http),
+      saleInvoices: new SaleInvoicesApi(http), purchaseInvoices: new PurchaseInvoicesApi(http), readonly: new ReferenceDataApi(http) };
+    const o = await module.loadMonthOverview(api, LAST, true) as Overview;
+    return { affects: question(o, code)?.affects ?? null, status: o[block].status };
+  }
+  const SETTLED = { affects: null, status: "ok" };
+
+  it("asks about a bank account more than EUR 0.10 below zero", async () => {
+    const probes: ConstantProbe<Module>[] = ([[-0.1, SETTLED], [-0.11, { affects: ["cash"], status: "provisional" }]] as const).map(([offset, expected]) => ({
+      id: `balance EUR ${offset}`, offset, group: "single", expected,
+      run: module => {
+        const b = serviceCompany();
+        b.row(LAST + "-12", "C", -offset, [b.d(5200, -offset)], { accounts_dimensions_id: 2 });
+        return decide(module, b, "negative_cash", "cash");
+      },
+    }));
+    expect((await assertConstantBoundary("month_overview_negative_cash", probes)).pairs.map(pair => pair.side)).toEqual(["negative"]);
+  });
+
+  it("takes a silent bank account within EUR 0.10 of zero for a closed one", async () => {
+    const asked = { affects: ["profit", "comparisons", "cash", "overdue", "unusual_costs"], status: "provisional" };
+    const probes: ConstantProbe<Module>[] = ([[-0.11, asked], [-0.1, SETTLED], [0.1, SETTLED], [0.11, asked]] as const).map(([offset, expected]) => ({
+      id: `balance EUR ${offset}`, offset, group: "single", expected,
+      run: module => {
+        const b = serviceCompany();
+        for (const m of ["2022-07", "2022-08", "2022-09"]) b.row(m + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+        b.entry("2022-09-20", [b.d(5200, r2(45 - offset)), { ...b.c(1020, r2(45 - offset)), accounts_dimensions_id: 2 }]);
+        return decide(module, b, "bank_rows_missing", "profit");
+      },
+    }));
+    expect((await assertConstantBoundary("month_overview_silent_bank_empty", probes)).pairs.map(pair => pair.side)).toEqual(["negative", "positive"]);
+  });
+
+  it("leaves the result open from EUR 100 of missing documents", async () => {
+    const probes = edgeProbes<Module>("missing EUR", [[99.99, 1, "outside", { affects: [], status: "ok" }], [100, 1, "inside", { affects: ["profit", "unusual_costs"], status: "provisional" }]],
+      (module, amount) => {
+        const b = serviceCompany();
+        b.purchase(LAST + "-22", 5200, amount / 1.2, 29, { gross_price: amount, base_document_files_id: null });
+        return decide(module, b, "missing_documents", "profit");
+      });
+    expect((await assertConstantBoundary("month_overview_missing_documents", probes)).pairs.map(pair => pair.side)).toEqual(["positive"]);
   });
 });
 

@@ -359,6 +359,30 @@ export const CONSTANT_BOUNDARIES = {
     scope: "one statement balance against one ledger balance: there is no candidate group",
     harness: "scenario/constant-boundary-probes.test.ts",
   },
+  month_overview_negative_cash: {
+    module: "reporting/month-overview.ts", constant: "STATEMENT_BALANCE_TOLERANCE_EUR", definedIn: "statement-balance-check.ts", value: 0.10, unit: "eur",
+    site: "cents < -toCents(STATEMENT_BALANCE_TOLERANCE_EUR)",
+    decision: "monthly overview: a cash account whose month-end ledger balance is more than EUR 0.10 below zero raises the negative_cash question and makes the cash block provisional (negativeCash)",
+    sides: ["negative"], groups: ["single"],
+    scope: "only a balance below zero is asked about, and each bank account is compared with zero on its own: there is no positive side and no candidate group",
+    harness: "reporting/month-overview.test.ts",
+  },
+  month_overview_silent_bank_empty: {
+    module: "reporting/month-overview.ts", constant: "STATEMENT_BALANCE_TOLERANCE_EUR", definedIn: "statement-balance-check.ts", value: 0.10, unit: "eur",
+    site: "<= toCents(STATEMENT_BALANCE_TOLERANCE_EUR)",
+    decision: "monthly overview: a bank account without rows is asked about (bank_rows_missing) unless its ledger balance at the end of that month is within EUR 0.10 of zero, when it was probably closed (silentBanks)",
+    sides: ["negative", "positive"], groups: ["single"],
+    scope: "one bank account's balance against zero, month by month: there is no candidate group",
+    harness: "reporting/month-overview.test.ts",
+  },
+  month_overview_missing_documents: {
+    module: "reporting/month-overview.ts", constant: "MISSING_DOCUMENTS_MIN_EUR", value: 100, unit: "eur", bound: "min",
+    site: "sum < MISSING_DOCUMENTS_MIN_EUR",
+    decision: "monthly overview: missing source documents of at least EUR 100 in total make profit and unusual costs provisional; a smaller total is listed but leaves them settled (openQuestions)",
+    sides: ["positive"], groups: ["single"],
+    scope: "a one-sided minimum on the month's absolute total: there is no negative side and no candidate group",
+    harness: "reporting/month-overview.test.ts",
+  },
   // ---- Astra EV3 (owner 2026-12-16): every decision threshold of the inventory, probed per site.
   // money tolerances
   ecb_invoice_rate_match: {

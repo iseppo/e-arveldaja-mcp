@@ -35,7 +35,7 @@ export const UNUSUAL_COST = {
 const LARGEST_OVERDUE = 5;
 const NAMED_PARTNERS = 3;
 /** Missing documents below this total are listed, but leave the figures settled. */
-const MISSING_DOCUMENTS_MIN_EUR = UNUSUAL_COST.minEur;
+const MISSING_DOCUMENTS_MIN_EUR = 100;
 /** The cash register has no bank statement. */
 const CASH_REGISTER = 1010;
 
