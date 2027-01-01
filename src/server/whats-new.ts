@@ -4,15 +4,15 @@ import { RESPONSE_BUDGETS } from "../response-budget.js";
 
 // Keep editorial highlights in the installed package. Never fetch instructions
 // or marketing copy during initialization or an accounting call.
-const version = "0.80.0";
+const version = "0.81.0";
 const news = {
   year: {
     et: "Profiilides standard ja full saad koostada raamatupidajale aastaaruande võrdluse koos selgituste, tõendiviidete ja lahtiste küsimustega.",
     en: "On standard and full profiles, prepare an annual report handover for your accountant with explanations, evidence references and open questions.",
   },
   month: {
-    et: "Kuukontroll jätab kontrollitud maksed meelde, seega läheb järgmise kuu kontroll palju kiiremini. Näed, mis takistab kuu sulgemist.",
-    en: "Checking the next month is much faster because verified payments are not read again. See what blocks month-end close.",
+    et: "Kuukontroll jätab kontrollitud maksed meelde ka pärast taaskäivitust, seega läheb järgmise kuu kontroll palju kiiremini. Näed, mis takistab kuu sulgemist.",
+    en: "Checking the next month is much faster because verified payments are not read again, even after a restart. See what blocks month-end close.",
   },
   forms: {
     et: "Profiilides standard ja full näed enne võrdlust, millistele aruanderidadele eelmise aasta tabeli summad paigutuvad.",

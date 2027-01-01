@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.81.0] - 2027-01-01
+
 - **The first month-end check after a restart is fast too.** Verified payments are now kept on your computer, so a new session reads again only what changed. Details: one private file per company in the folder `verified-payments` of the server's config directory. It holds IDs, accounts, currencies and amounts, without names or document numbers. Every payment is read again after 90 days at the latest. `clear_cache` or `fresh: true` deletes the active company's file. `EARVELDAJA_DISABLE_VERIFIED_STORE=1` turns the store off but does not delete an existing file.
 
 ## [0.80.0] - 2027-01-01
