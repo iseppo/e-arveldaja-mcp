@@ -28,7 +28,7 @@ export type PayrollLink =
 export const PAYROLL_LINKS_NOTE =
   "Covers only this page's confirmed, not incoming rows whose text names salary; a row not named here was not checked. " +
   "unknown: open the row by id (read_failed: later, not in a loop). not_linked: open the row and ask the owner before advising; " +
-  "1360 (aruandev isik) can be correct, for example an advance or a payment made in another month than its payout.";
+  "1360 (Settlements with reporting persons) can be correct, for example an advance or a payment made in another month than its payout.";
 
 /** Confirmed, not incoming, with explicit salary evidence: the rows whose link is worth a read. */
 function needsLinkCheck(row: Transaction): row is Transaction & { id: number } {

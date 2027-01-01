@@ -267,7 +267,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       monthly_mixed: monthlyMixedSchema.optional().describe("One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate."),
       monthly_page: z.number().int().min(1).optional().describe("With monthly_mixed: the page of the month's list to show."),
       skip_tickers: z.string().optional().describe("Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default."),
-      fx_account: z.number().optional().describe("Realised FX gain/loss account for USD paid out (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
+      fx_account: z.number().optional().describe("Realised FX gain/loss account for USD paid out (default: auto-detect 'Kasum/kahjum valuutakursi muutustest' / Profit (loss) from exchange rate differences, standard 8500)."),
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it."),
       ...answerShape,
       dry_run: z.boolean().optional().describe("Preview without creating entries (default true)"),

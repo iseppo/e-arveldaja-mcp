@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 87,
-    "toolsListBytes": 120756,
+    "toolsListBytes": 120803,
     "descriptionsBytes": 17678,
-    "inputSchemasBytes": 82187,
+    "inputSchemasBytes": 82234,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9675
@@ -2925,7 +2925,7 @@
             "type": "boolean"
           },
           "fx_gain_account_id": {
-            "description": "Account for FX gains (diff > 0, paid less than booked) — default: auto-detect combined \"Kasum/kahjum valuutakursi muutustest\" (standard 8500)",
+            "description": "Account for FX gains (diff > 0, paid less than booked) — default: auto-detect combined \"Kasum/kahjum valuutakursi muutustest\" / Profit (loss) from exchange rate differences (standard 8500)",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"

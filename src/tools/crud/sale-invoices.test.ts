@@ -93,7 +93,7 @@ describe("sale invoice VAT readback (vat_check)", () => {
     expect(body.ok).toBe(true);
     expect(body.vat_check).toMatchObject({ status: "warning", findings: ["vat_replaced"], invoice_vat: 600, lines_with_unrequested_vat: [{ item: 1, vat_rate: 24, vat_amount: 600 }] });
     expect(body.warnings![0]).toContain("e-arveldaja replaced the requested VAT: item 1 was sent without VAT but reads back with VAT (invoice VAT 600.00 EUR).");
-    expect(body.warnings![0]).toContain("limited VAT payer");
+    expect(body.warnings![0]).toContain("Limited VAT entity");
     expect(body.warnings![0]).toContain("Käibemaksuvaba käive");
     expect(api.saleInvoices.get).toHaveBeenCalledWith(7);
     expect(api.saleInvoices.update).not.toHaveBeenCalled();

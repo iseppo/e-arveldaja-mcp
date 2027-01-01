@@ -126,7 +126,7 @@ Use decimal points and optional US thousands separators. Request a corrected exp
 
 Call `parse_lightyear_capital_gains { "file_path": "<capital_gains_path>" }` or use `file_ref`. If filename-based `method` is null, ask which export method the owner chose. Pass `capital_gains_method` when booking. Never guess.
 - Use gains-file costs only if they match the books and purchase fees are expensed. Otherwise reconcile the affected holdings.
-- Name-resolved defaults are **gain → 8330** "Tulu aktsiatelt ja osadelt" and **loss and expensed Buy/Sell fees → 8335** "Kulu aktsiatelt ja osadelt". Override via `gain_loss_account`, `loss_account` or `fee_account`. Verify `fee_policy`. Monthly cost-method purchases capitalise direct fees.
+- Name-resolved defaults are **gain → 8330** "Income from stocks and shares" (Estonian: "Tulu aktsiatelt ja osadelt") and **loss and expensed Buy/Sell fees → 8335** "Kulu aktsiatelt ja osadelt". Override via `gain_loss_account`, `loss_account` or `fee_account`. Verify `fee_policy`. Monthly cost-method purchases capitalise direct fees.
 
 ### Step 3: Preview analytical weighted-average-cost (WAC) estimate
 
@@ -201,11 +201,11 @@ CSV or MCP activity. For foreign dividends received by an Estonian company, show
 3. Give the ready lines by month and the totals by country. Tell the owner that credit already used in earlier TSD returns must be subtracted, and that the return is filed in e-MTA, not here. This does not block the booking below.
 <!-- E_ARVELDAJA_FEATURE_END:foreign-tax-credit -->
 
-If there are distributions in the statement and no `income_account` is known, ask the user for an income_account number before calling `book_lightyear_distributions`. Use it for dividends on directly held shares (**8330** "Tulu aktsiatelt ja osadelt"). Name-resolved defaults are `fund_distribution_account` **8320** "Tulu fondiosakute ümberhindlusest" and `interest_account` **8400** "Intressitulu hoiustelt". Withholding requires `tax_account` without a default. Recommend **8610** "Muud finantskulud" and obtain confirmation before booking.
+If there are distributions in the statement and no `income_account` is known, ask the user for an income_account number before calling `book_lightyear_distributions`. Use it for dividends on directly held shares (**8330** "Income from stocks and shares" (Estonian: "Tulu aktsiatelt ja osadelt")). Name-resolved defaults are `fund_distribution_account` **8320** "Income from revaluation of fund units" (Estonian: "Tulu fondiosakute ümberhindlusest") and `interest_account` **8400** "Interest income from deposits" (Estonian: "Intressitulu hoiustelt"). Withholding requires `tax_account` without a default. Recommend **8610** "Other financial expenses" (Estonian: "Muud finantskulud") and obtain confirmation before booking.
 
 When the required accounts are known, call `book_lightyear_distributions` with `mcp_activity` or the account statement's `file_path` or matching `file_ref` and `dry_run: true`.
 - Include `broker_account`, `income_account`, optional `tax_account`, optional `interest_account` / `fund_distribution_account` overrides, and optional `broker_dimension_id`.
-- Map supplied distribution fees to `"fee_account": <distribution_fee_account>` or omit for default 8610 "Muud finantskulud". Never pass either workflow fee argument by its original name or use trade fees here.
+- Map supplied distribution fees to `"fee_account": <distribution_fee_account>` or omit for default 8610 "Other financial expenses" (Estonian: "Muud finantskulud"). Never pass either workflow fee argument by its original name or use trade fees here.
 - USD income uses the ECB reference rate of the statement day (last earlier published rate on a weekend or holiday). A later exchange of the USD belongs to the trades tool. Income in another foreign currency uses its own conversion when available, otherwise ECB. Show `fx_rate_text` on the approval card. For `ecb_rate_not_final` or `ecb_rate_unavailable`, retry later and never guess a rate. The plan binds the rate. Supply `lightyear_account` when the file name lacks it or when using MCP. Book distributions before trades of the same period.
 - Platform rewards and bonuses default to `reward_account` 8600 ("Muud finantstulud", name-resolved). Treat them as other financial income. Pass only to override.
 - Present dividends, fund distributions, interest, platform rewards, withheld tax, skipped entries, duplicate-detection basis, and warnings.

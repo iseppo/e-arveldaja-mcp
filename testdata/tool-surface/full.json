@@ -2,12 +2,12 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 312459,
+    "toolsListBytes": 312668,
     "descriptionsBytes": 37894,
-    "inputSchemasBytes": 237583,
+    "inputSchemasBytes": 237792,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
-      "bytes": 21312
+      "bytes": 21359
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 13387,
@@ -4226,7 +4226,7 @@
             "type": "boolean"
           },
           "fx_gain_account_id": {
-            "description": "Account for FX gains (diff > 0, paid less than booked) — default: auto-detect combined \"Kasum/kahjum valuutakursi muutustest\" (standard 8500)",
+            "description": "Account for FX gains (diff > 0, paid less than booked) — default: auto-detect combined \"Kasum/kahjum valuutakursi muutustest\" / Profit (loss) from exchange rate differences (standard 8500)",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -5097,7 +5097,7 @@
             "type": "boolean"
           },
           "liability_account": {
-            "description": "month: output-VAT account number the PKM journal credits (default: by name 'Käibemaks müügil (täismäär)' = standard 2511, else 'Käibemaksukohustis' / 'Arvestatud käibemaks'; the 2510 collection account is refused because the KMD-based entry credits it; never guessed)",
+            "description": "month: output-VAT account number the PKM journal credits (default: by name 'Käibemaks müügil (täismäär)' / VAT upon sale (full rate) = standard 2511, else 'Käibemaksukohustis' / 'Arvestatud käibemaks'; the 2510 collection account is refused because the KMD-based entry credits it; never guessed)",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -7394,7 +7394,7 @@
             "type": "string"
           },
           "fx_account": {
-            "description": "Realised FX gain/loss account for USD paid out (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
+            "description": "Realised FX gain/loss account for USD paid out (default: auto-detect 'Kasum/kahjum valuutakursi muutustest' / Profit (loss) from exchange rate differences, standard 8500).",
             "type": "number"
           },
           "gain_loss_account": {
@@ -7668,7 +7668,7 @@
             "type": "string"
           },
           "fund_distribution_account": {
-            "description": "Account for fund Distribution rows — both Lightyear cash funds (BRICEKSP, ICSUSSDP) alike (default: auto-detect 'Tulu fondiosakute ümberhindlusest', standard 8320).",
+            "description": "Account for fund Distribution rows — both Lightyear cash funds (BRICEKSP, ICSUSSDP) alike (default: auto-detect 'Tulu fondiosakute ümberhindlusest' / Income from revaluation of fund units, standard 8320).",
             "type": "number"
           },
           "income_account": {
@@ -8318,7 +8318,7 @@
             "type": "string"
           },
           "fx_account": {
-            "description": "FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500).",
+            "description": "FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest' / Profit (loss) from exchange rate differences, standard 8500).",
             "type": "number"
           },
           "historical_close": {

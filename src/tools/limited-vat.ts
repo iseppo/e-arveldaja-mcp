@@ -226,7 +226,7 @@ function wrapView<T extends { supplier: string; number: string }>(row: T): T {
 
 /** Status `limited`: what e-arveldaja's own "limited VAT payer" setting does and does not change. */
 export const LIMITED_VAT_SETTINGS_NOTE =
-  "e-arveldaja has its own \"limited VAT payer\" (piiratud käibemaksukohustuslane) company setting; the API does not expose it, so it cannot be compared with EMTA here. " +
+  "e-arveldaja has its own \"Limited VAT entity\" („Piiratud käibemaksukohustuslane”) setting (Settings → VAT registrations); the API does not expose it, so it cannot be compared with EMTA here. " +
   "The EMTA registration applies whatever that setting says: the monthly check (mode \"month\", KMS § 30 foreign services) stays needed until EMTA removes the registration, which is possible no earlier than 2 years after registration (KMS § 23 lg 2). " +
   "While the setting is on, e-arveldaja prints the company's VAT number in every sale invoice footer and can force the product's sale-article VAT onto sale invoices; with it off, the footer says \"ei ole KM kohustuslane\". Changing the setting is the owner's decision.";
 
@@ -452,7 +452,7 @@ function resolveLiabilityAccount(accounts: Account[], override: number | undefin
   const found = override ?? findAccountByName(accounts, VAT_LIABILITY_NAME_RE);
   if (found === undefined) {
     return {
-      error: refuse("limited_vat_liability_account_unresolved", "No output-VAT account (\"Käibemaks müügil (täismäär)\", standard 2511; or \"Käibemaksukohustis\" / \"Arvestatud käibemaks\") was found in the chart. Pass liability_account explicitly (the account number of the output-VAT account the KMD entry clears, not the 2510 collection account); it is never guessed."),
+      error: refuse("limited_vat_liability_account_unresolved", "No output-VAT account (\"VAT upon sale (full rate)\", Estonian \"Käibemaks müügil (täismäär)\", standard 2511; or \"Käibemaksukohustis\" / \"Arvestatud käibemaks\") was found in the chart. Pass liability_account explicitly (the account number of the output-VAT account the KMD entry clears, not the 2510 collection account); it is never guessed."),
     };
   }
   const account = accounts.find(entry => entry.id === found);
@@ -925,7 +925,7 @@ export function registerLimitedVatTool(
       status: z.enum(["none", "limited", "full"]).optional().describe("set_status: the company VAT status"),
       effective_from: z.string().refine(isStrictDate, { message: "Expected valid YYYY-MM-DD date" }).optional().describe("set_status: first day the status applies (required for limited: the day the obligation arose)"),
       month: monthSchema.optional().describe("month: the month to compute (YYYY-MM)"),
-      liability_account: z.number().int().positive().optional().describe("month: output-VAT account number the PKM journal credits (default: by name 'Käibemaks müügil (täismäär)' = standard 2511, else 'Käibemaksukohustis' / 'Arvestatud käibemaks'; the 2510 collection account is refused because the KMD-based entry credits it; never guessed)"),
+      liability_account: z.number().int().positive().optional().describe("month: output-VAT account number the PKM journal credits (default: by name 'Käibemaks müügil (täismäär)' / VAT upon sale (full rate) = standard 2511, else 'Käibemaksukohustis' / 'Arvestatud käibemaks'; the 2510 collection account is refused because the KMD-based entry credits it; never guessed)"),
       supplier_classifications: z.array(z.object({
         clients_id: z.number().int().positive(),
         classification: z.enum(["counts", "excluded"]),

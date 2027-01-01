@@ -65,7 +65,7 @@ export function payrollPaymentGuidance(accountNumber: string): { owner_sentence_
       `neither a journal D ${accountNumber} / C bank nor confirming the bank row to ${accountNumber}, and do not delete the row. ` +
       `That leaves e-arveldaja's payroll calculation unpaid and keeps the withheld income tax on 2521 (Accrued personal income tax payable) instead of 2520, which breaks the TSD. ` +
       "The public API has no payroll endpoints, so the MCP cannot do this itself: ask the owner to link the bank payment to the payroll calculation in e-arveldaja " +
-      "(menu Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus; open the calculation; a linked payment appears under \"Receipts\", „Tasumised”), or, when the money went through another route (e.g. Wise money booked to 1360), " +
+      "(menu Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus; open the calculation; a linked payment appears under \"Receipts\" („Tasumised”)), or, when the money went through another route (e.g. Wise money booked to 1360), " +
       "to press \"Void compensation entries\" („Tühista väljamakse kanded”) on the calculation, tick \"Mark as paid\" („Märgi makstuks”) with the paying account and date, and re-confirm. " +
       PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
       "This is a hint only: nothing is held or written, and the row stays unconfirmed until the owner has done this.",

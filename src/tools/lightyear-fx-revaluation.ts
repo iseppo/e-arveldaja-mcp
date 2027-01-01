@@ -304,7 +304,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
       income_fee_account: z.number().int().positive().optional().describe(`Opening income preview only. Account for comparing fees (default ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT}). Omit when executing.`),
       broker_account: z.number().describe("Broker cash account holding the USD (e.g. 1020 / 1120 Lightyear konto)"),
       broker_dimension_id: z.number().optional().describe("Dimension ID for broker account (accounts_dimensions_id)"),
-      fx_account: z.number().optional().describe("FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest', standard 8500)."),
+      fx_account: z.number().optional().describe("FX gain/loss account (default: auto-detect 'Kasum/kahjum valuutakursi muutustest' / Profit (loss) from exchange rate differences, standard 8500)."),
       lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE).optional().describe("Lightyear account id (e.g. EXAMPLE) when the statement's file name does not carry it."),
       ...answerShape,
       dry_run: z.boolean().optional().describe("Preview without writing (default true)"),

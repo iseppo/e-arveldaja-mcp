@@ -125,7 +125,7 @@ function invoiceVatTotal(invoice: SaleInvoice): number | null {
 }
 
 const VAT_CAUSES_AND_OPTIONS =
-  "Likely causes: the \"limited VAT payer\" (piiratud käibemaksukohustuslane) setting in e-arveldaja's company settings forces the product's sale-article VAT onto sale invoices, or the product / sale article itself carries a VAT default. " +
+  "Likely causes: the \"Limited VAT entity\" („Piiratud käibemaksukohustuslane”) setting in e-arveldaja (Settings → VAT registrations) forces the product's sale-article VAT onto sale invoices, or the product / sale article itself carries a VAT default. " +
   "Options: use a VAT-free sale article or product (e.g. a \"Käibemaksuvaba käive\" sale article), or — the owner's decision — change that setting in e-arveldaja. " +
   "Nothing was changed automatically; check the invoice (get_sale_invoice) before confirming it.";
 

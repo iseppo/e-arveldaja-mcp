@@ -146,7 +146,7 @@ function refusal(input: {
       owner_sentence_et: guidance.owner_sentence_et,
       next_action: `Only the amount matches the open payroll liability ${input.account}; nothing in the row says it is a salary payment. ` +
         "Check the payee and the payroll calculation with the owner first. If it is salary, keep the draft and ask the owner to link it to the " +
-        "payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus). " + PAYROLL_OTHER_MONTH_ROUTE_EN + " If it is not salary, continue matching the payment as usual " +
+        "payroll calculation in e-arveldaja (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus). " + PAYROLL_OTHER_MONTH_ROUTE_EN + " If it is not salary, continue matching the payment as usual " +
         "(e.g. confirm it against the supplier's invoice); a draft that is wrong is corrected in the e-arveldaja UI. Do not retry this write.",
     };
   }
@@ -165,7 +165,7 @@ function refusal(input: {
     owner_sentence_et: guidance.owner_sentence_et,
     next_action: "This is a salary payment: do not book it straight to the payroll liability " + input.account + " and do not delete the bank row. " +
       "The public API cannot link a payment to the payroll calculation, so ask the owner to do it in e-arveldaja: " +
-      "Personnel → Salary calculation (Estonian: Personal → Väljamaksete arvestus), open the calculation and link the bank payment (it then shows under \"Receipts\", „Tasumised”), or, when the money went " +
+      "Personnel → Salary calculation (Estonian: Personal → Väljamaksete arvestus), open the calculation and link the bank payment (it then shows under \"Receipts\" („Tasumised”)), or, when the money went " +
       "through another route (e.g. Wise money booked to 1360), press \"Void compensation entries\" („Tühista väljamakse kanded”), tick \"Mark as paid\" („Märgi makstuks”) with the paying " +
       "account and date, and re-confirm. " + PAYROLL_OTHER_MONTH_ROUTE_EN + " A duplicate CAMT row is removed only with cleanup_camt_possible_duplicate; any other correction is made in " +
       "the e-arveldaja UI. Do not retry this write.",
@@ -173,7 +173,7 @@ function refusal(input: {
 }
 
 function advisory(account: string, what: string, unavailable?: string): string {
-  return `${what} the payroll liability ${account} ("Võlad töövõtjatele"). No explicit salary evidence was found` +
+  return `${what} the payroll liability ${account} ("Employee payables", Estonian „Võlad töövõtjatele”). No explicit salary evidence was found` +
     (unavailable ? ` (the payroll check was incomplete: ${unavailable})` : "") +
     ", so the write went ahead. If this is a salary payment, it must not be booked to " + account +
     ": " + payrollPaymentGuidance(account).next_action.replace(/ This is a hint only:.*$/, "");

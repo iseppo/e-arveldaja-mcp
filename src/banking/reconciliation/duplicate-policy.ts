@@ -464,7 +464,7 @@ export function computeExactMatchProjection(
         transaction_id: tx.id,
         reason: `${SALARY_PAYMENT}: this row carries salary evidence (the owner's answer or payroll wording), so it is not matched to an invoice automatically. ` +
           "Keep the draft; it is booked through the payroll calculation in e-arveldaja, which the API cannot reach. Either the owner links this bank payment " +
-          "to the payroll calculation (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus; open the calculation; a linked payment shows under \"Receipts\", „Tasumised”), or, when the salary " +
+          "to the payroll calculation (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus; open the calculation; a linked payment shows under \"Receipts\" („Tasumised”)), or, when the salary " +
           "went another way (e.g. through Wise to the owner's own account), the row is confirmed to 1360 (Settlements with reporting persons) and the owner presses " +
           "\"Void compensation entries\" („Tühista väljamakse kanded”) on the calculation, ticks \"Mark as paid\" („Märgi makstuks”) with the paying account and date, and re-confirms. " +
           PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
