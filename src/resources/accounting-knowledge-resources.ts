@@ -16,11 +16,12 @@ import {
  *   The `list` callback enumerates the current concept set on every
  *   `resources/list`, so newly saved rules show up without restarting.
  *
- * Trust boundary: like `static-resources.ts`, these expose operator-curated
- * configuration (booking rules, VAT policy, report overrides), not imported
- * OCR/CAMT/CSV content. Rules only enter the bundle through the approval-gated
- * `save_auto_booking_rule` path, so the output is treated as trusted reference
- * data and is intentionally NOT wrapped in the untrusted-OCR sandbox.
+ * The installed bundle is trusted operator configuration, emitted unwrapped.
+ * Besides the rule-saving tools, `accounting_data_transfer` can install rules
+ * after operator approval. Show the operator each proposed rule's untrusted
+ * `imported_text` and `diff` plus all holds before approval. Invalid rules and
+ * incomplete previews stay held. Replacements require explicit selection in
+ * `apply_rule_files` and a fresh review.
  */
 export function registerAccountingKnowledgeResources(server: McpServer): void {
   registerResource(server,

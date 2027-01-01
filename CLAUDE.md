@@ -1057,9 +1057,13 @@ context.
   templates), not imported content.
 - MCP resources in `src/resources/accounting-knowledge-resources.ts`
   (`earveldaja://accounting_knowledge` and `…/{path}`) expose the OKF
-  accounting-rules bundle. This is operator-curated configuration entering
-  only through the approval-gated `save_auto_booking_rule` / `save_annual_report_account_rule` paths, so it is
-  treated as trusted and emitted unwrapped, same as static reference data.
+  accounting-rules bundle as trusted, unwrapped operator configuration.
+  Alongside `save_auto_booking_rule` and `save_annual_report_account_rule`,
+  `accounting_data_transfer` can install rules after operator approval.
+  During import, treat each proposed rule's `imported_text` and `diff` as
+  untrusted data. Show both and all holds to the operator before approval.
+  Invalid or incompletely previewed rules stay held. Replacing a differing
+  rule requires naming it in `apply_rule_files` and reviewing the new preview.
   Concept reads are path-traversal-guarded (resolved/realpath must stay
   inside the bundle, `.md` only).
 
