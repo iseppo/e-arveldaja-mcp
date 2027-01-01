@@ -69,7 +69,7 @@ export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
   // Every public tool registration crosses the same profile/catalog boundary;
   // that boundary delegates into the scoped server above.
   registerCrudTools(publicServer, api, toolExposure, runtimeSafetyContext);
-  registerAccountBalanceTools(publicServer, api);
+  registerAccountBalanceTools(publicServer, api, getActiveConnectionIndex);
   registerPdfWorkflowTools(publicServer, api, runtimeSafetyContext);
   registerDocumentAttachmentTools(publicServer, api);
   registerCurrencyRoundingTools(publicServer, api, runtimeSafetyContext);
@@ -80,7 +80,7 @@ export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
   if (toolExposure.enableTaxTools) registerEstonianTaxTools(publicServer, api, runtimeSafetyContext);
   if (toolExposure.enableTaxTools) registerLimitedVatTool(publicServer, api, runtimeSafetyContext);
   if (toolExposure.enableTaxTools) registerForeignTaxCreditTool(publicServer, runtimeSafetyContext);
-  if (toolExposure.enableAnnualReport) registerAnnualReportTools(publicServer, api, runtimeSafetyContext);
+  if (toolExposure.enableAnnualReport) registerAnnualReportTools(publicServer, api, runtimeSafetyContext, getActiveConnectionIndex);
   registerDocumentAuditTools(publicServer, api);
   registerReceiptInboxTools(publicServer, api, runtimeSafetyContext, toolExposure);
   if (toolExposure.enableLightyear) registerLightyearTools(publicServer, api, runtimeSafetyContext);

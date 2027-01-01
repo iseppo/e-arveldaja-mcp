@@ -1312,11 +1312,11 @@ function annualHandover(sheet: AnnualReportWorksheet) {
 export type AnnualHandover = ReturnType<typeof annualHandover>;
 
 export async function buildAnnualReportData(api: ApiContext, year: number, periodStart?: string, periodEnd?: string,
-  worksheet?: WorksheetInput, fresh = false): Promise<Record<string, unknown>> {
+  worksheet?: WorksheetInput, fresh = false, connectionIndex?: number): Promise<Record<string, unknown>> {
   if (worksheet?.preview_previous) {
     if (Object.keys(worksheet).some(k => k !== "preview_previous"))
       throw new WorksheetError("Send preview_previous alone in worksheet. Check the preview before comparing.");
-    const cache = clearRuntimeCaches();
+    const cache = clearRuntimeCaches({ connectionIndex });
     const [chart, { journals }, info] = await Promise.all([
       api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, { reportOnly: true, fresh: true }),
       api.readonly.getInvoiceInfo(),
@@ -1325,7 +1325,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       accounts: resolveCloseAccounts(chart, undefined, true) });
     return { ...cacheClearMetadata(cache), ...previousPreview(worksheet.preview_previous, info.invoice_company_name, period) };
   }
-  const cache = fresh || worksheet?.rik || worksheet?.allocation || worksheet?.preparation || worksheet?.postings ? clearRuntimeCaches() : undefined;
+  const cache = fresh || worksheet?.rik || worksheet?.allocation || worksheet?.preparation || worksheet?.postings ? clearRuntimeCaches({ connectionIndex }) : undefined;
   const [accounts, { opening, journals: allJournals }, invoiceInfo, vatInfo, allClients, allSales, allPurchases, allTransactions] = await Promise.all([
     api.readonly.getAccounts(),
     loadJournalsWithOpeningBalance(api, { reportOnly: true, ...(cache && { fresh: true }) }),
@@ -2166,7 +2166,8 @@ function refuseAccountRule(errorCode: string, message: string, details?: Record<
   return toolError({ error: message, error_code: errorCode, ...details, note: "Nothing was written." });
 }
 
-export function registerAnnualReportTools(server: McpServer, api: ApiContext, runtimeSafetyContext: RuntimeSafetyContext): void {
+export function registerAnnualReportTools(server: McpServer, api: ApiContext, runtimeSafetyContext: RuntimeSafetyContext,
+  getActiveConnectionIndex?: () => number | undefined): void {
   registerTool(server, "save_annual_report_account_rule",
     "Save, change or remove one company annual-report account rule after the owner has chosen: rule_type 'cash_flow_category' " +
     "(operating | investing | financing; any balance-sheet account, e.g. a 24xx account from cash_flow_account_reviews) or " +
@@ -2235,7 +2236,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     { ...yearShape, ...closeOptionsShape, fresh: z.boolean().optional().describe("Clear cached API and reference data first.") },
     { ...readOnly, title: "Prepare Year-End Close" },
     async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja, fresh }) => {
-      const cache = fresh ? clearRuntimeCaches() : undefined;
+      const cache = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const options: YearEndCloseOptions = {
         annualReportOutsideEArveldaja: annual_report_outside_e_arveldaja === true,
         reserveCapitalAmount: reserve_capital_amount,
@@ -2298,7 +2299,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     async ({ year, period_start, period_end, worksheet, fresh }) => {
       let reportData: Record<string, unknown>;
       try {
-        reportData = await buildAnnualReportData(api, year, period_start, period_end, worksheet, fresh);
+        reportData = await buildAnnualReportData(api, year, period_start, period_end, worksheet, fresh, getActiveConnectionIndex?.());
       } catch (error) {
         if (error instanceof WorksheetError) return toolError({ error_code: "invalid_annual_worksheet", error: error.message });
         if (error instanceof FinancialPeriodError) return toolError(error);

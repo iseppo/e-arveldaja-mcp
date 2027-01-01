@@ -432,7 +432,8 @@ function openingInFilter(opening: OpeningBalanceJournal | null, dateFrom: string
     (dimensionId === undefined || p.accounts_dimensions_id === dimensionId) && verifiedPostingEurAmount(p, opening.journal) !== 0);
 }
 
-export function registerAccountBalanceTools(server: McpServer, api: ApiContext): void {
+export function registerAccountBalanceTools(server: McpServer, api: ApiContext,
+  getActiveConnectionIndex?: () => number | undefined): void {
 
   registerTool(server, "compute_account_balance",
     "Compute account balance from journal postings with optional client/dimension/date filters. With date_from, `balance` / `debit_total` / `credit_total` are the period figures; `opening_balance_at_date_from`, `period_net` and `closing_balance` give the balance before the window and at its end. `group_by: \"client\"` adds per-client rows (journal header client; journals without one form a clients_id null row).",
@@ -456,7 +457,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
           code: "group_by_client_conflict",
         });
       }
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
+      const cacheClear = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const [{ journals: allJournals, journalsFromApi, opening }, dimensions] = await Promise.all([
         loadJournalsWithOpeningBalance(api, { reportOnly: true }),
         accounts_dimensions_id !== undefined ? api.readonly.getAccountDimensions() : undefined,
@@ -557,7 +558,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       const dateError = validateOptionalStrictDateRange("date_from", date_from, "date_to", date_to);
       if (dateError) return toolError({ error: dateError, category: "invalid_date" });
       const grouping = group_by ?? "dimension";
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
+      const cacheClear = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const [{ journals: allJournals, journalsFromApi, opening }, account, dimensions] = await Promise.all([
         loadJournalsWithOpeningBalance(api, { reportOnly: true }),
         api.readonly.getAccount(account_id),
@@ -672,7 +673,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext):
       if (ids.some(id => !Number.isSafeInteger(id) || id <= 0) || new Set(ids).size !== ids.length) {
         return toolError({ category: "invalid_account_ids", error: "Provide distinct positive integer account IDs separated by commas." });
       }
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
+      const cacheClear = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
 
       // Load journals once, share across all account balance computations
       const { journals: allJournals, opening } = await loadJournalsWithOpeningBalance(api, { reportOnly: true });
