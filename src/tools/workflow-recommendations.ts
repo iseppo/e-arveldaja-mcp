@@ -358,7 +358,7 @@ const WORKFLOWS: WorkflowGuide[] = [
     risk_policy: { default_mode: "read_only", interrupt_when: ["uncertain period", "missing evidence", "statement differences"] },
     next_actions: [{
       tool: "run_accounting_report",
-      args: { report: "year_check", year: "<YYYY>", coverage: "complete", fresh: true, annual_review: {} },
+      args: { report: "year_check", year: "<YYYY>", coverage: "complete", annual_review: {} },
       why: "Confirm the period. Resume incomplete reads and resolve gaps before comparing RIK forms. e-arveldaja handles its own closing entries.",
     }],
     keywords: [],

@@ -67,12 +67,13 @@ export function registerCacheControlTool(
     "Clear cached e-arveldaja API and reference data. Use after changing data directly in the e-arveldaja web UI, or before reports that must reflect the latest upstream state.",
     {
       scope: z.enum(["active_connection", "all"]).optional().describe("Cache scope to clear. Default: active_connection."),
+      forget_verified_payments: z.boolean().optional().describe("Also delete saved verified payments, so that every payment is read again. Rarely needed: changed payments are read again anyway."),
     },
     { ...readOnly, title: "Clear Cache" },
-    async ({ scope }) => {
+    async ({ scope, forget_verified_payments }) => {
       const requestedScope = scope ?? "active_connection";
       const activeConnectionIndex = options.getActiveConnectionIndex();
-      const storeDeleted = forgetVerifiedDetails(requestedScope === "all");
+      const storeDeleted = !forget_verified_payments || forgetVerifiedDetails(requestedScope === "all");
       const result = requestedScope === "all" || activeConnectionIndex === undefined
         ? clearRuntimeCaches()
         : clearRuntimeCaches({ connectionIndex: activeConnectionIndex });

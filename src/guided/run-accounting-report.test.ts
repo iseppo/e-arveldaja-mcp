@@ -304,25 +304,40 @@ describe("run_accounting_report façade", () => {
         expect(open(next)).toBe(0);
       } finally { await s.close(); warn.mockRestore(); }
     });
-    it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("does not use a file that fresh could not delete", async () => {
+    it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("does not use a file that could not be deleted", async () => {
       const warn = vi.spyOn(process.stderr, "write").mockReturnValue(true);
       const s = await restartAfterMay();
       const dir = join(storeFiles()[0]!, "..");
       try {
         chmodSync(dir, 0o500);
-        expect((await s.call({ ...june, fresh: true })).details).toHaveLength(100);
+        expect(forgetVerifiedDetails()).toBe(false);
+        expect((await s.call(june)).details).toHaveLength(100);
       } finally { chmodSync(dir, 0o700); await s.close(); warn.mockRestore(); }
     });
-    it("fresh on the month-end checklist forgets the saved payments too", async () => {
+    it("keeps saved payments on fresh and clear_cache, and deletes them only when asked", async () => {
       const s = await restartAfterMay("standard");
       try {
         const [file] = storeFiles();
-        s.headers.splice(60);
-        s.lists["/journals"]!.splice(61);
-        const args = { month: "2022-06" };
-        expect((await s.call(args, "month_end_close_checklist")).details).toEqual([]);
-        expect((await s.call({ ...args, fresh: true }, "month_end_close_checklist")).details).toHaveLength(60);
-        expect(storeFiles()).toEqual([file]);
+        for (const [name, args] of [["clear_cache", {}], ["clear_cache", { scope: "all" }],
+          ["month_end_close_checklist", { month: "2022-06", fresh: true }]] as const) {
+          expect((await s.call(args, name)).details).toEqual([]);
+          expect(storeFiles()).toEqual([file]);
+        }
+        await s.call({ forget_verified_payments: true }, "clear_cache");
+        expect(storeFiles()).toEqual([]);
+      } finally { await s.close(); }
+    });
+    it("does not reload lists for fresh repeated on a continuation or a findings page", async () => {
+      const s = await connect();
+      try {
+        const args = { ...may, fresh: true };
+        const first = await s.call(args);
+        expect(await s.call({ ...args, balance_handle: first.value.balance_progress!.balance_handle })).toMatchObject({ lists: 0 });
+        await s.finish(may);
+        const year = { report: "year_check", year: 2022, coverage: "complete", fresh: true };
+        const check = await s.call(year);
+        expect(check.lists).toBeGreaterThanOrEqual(3);
+        expect(await s.call({ ...year, coverage_handle: check.value.coverage.coverage_handle, offset: 0 })).toMatchObject({ lists: 0, details: [] });
       } finally { await s.close(); }
     });
     it("gives the year check the same fingerprint from read and from saved payments", async () => {
@@ -346,7 +361,7 @@ describe("run_accounting_report façade", () => {
         expect(saved.fingerprint).toBe(read.fingerprint);
       } finally { await second.close(); }
     });
-    it("ignores rows another server saved after fresh, and deletes its interrupted writes", async () => {
+    it("ignores rows another server saved after they were forgotten, and deletes its interrupted writes", async () => {
       const s = await restartAfterMay();
       try {
         const [file] = storeFiles(), saved = readFileSync(file!, "utf8");
@@ -404,11 +419,11 @@ describe("run_accounting_report façade", () => {
         expect((await s.finish(june)).total).toBe(250);
       } finally { await s.close(); }
     });
-    it("reads everything again after clear_cache or with fresh", async () => {
+    it("reads every payment again once they are forgotten, not merely with fresh", async () => {
       const s = await connect();
       try {
         await s.finish(may);
-        expect((await s.call({ ...june, fresh: true })).details).toHaveLength(100);
+        expect((await s.call({ ...june, fresh: true })).details).toEqual([]);
         forgetVerifiedDetails();
         expect((await s.call(june)).details).toHaveLength(100);
       } finally { await s.close(); }

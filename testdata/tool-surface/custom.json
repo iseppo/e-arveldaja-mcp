@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 87,
-    "toolsListBytes": 120611,
+    "toolsListBytes": 120756,
     "descriptionsBytes": 17678,
-    "inputSchemasBytes": 82042,
+    "inputSchemasBytes": 82187,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9675
@@ -176,6 +176,10 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "forget_verified_payments": {
+            "description": "Also delete saved verified payments, so that every payment is read again. Rarely needed: changed payments are read again anyway.",
+            "type": "boolean"
+          },
           "scope": {
             "description": "Cache scope to clear. Default: active_connection.",
             "enum": [
@@ -3219,7 +3223,7 @@
             "type": "string"
           },
           "fresh": {
-            "description": "The checklist always refreshes active-connection records, including attachment links. Pass true to also verify every payment again.",
+            "description": "The checklist always refreshes active-connection records, including attachment links.",
             "type": "boolean"
           },
           "month": {

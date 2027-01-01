@@ -47,7 +47,7 @@ const storeDir = () => resolve(getGlobalConfigDir(), "verified-payments");
 const storeFile = (identity: string) => resolve(storeDir(), createHash("sha256").update(identity).digest("hex") + ".json");
 
 /**
- * For clear_cache and an explicit `fresh`: read every detail again, of the active company or of all.
+ * For clear_cache with forget_verified_payments: read every detail again, of the active company or of all.
  * Returns false when a file could not be deleted. This server then ignores it, a later one may not.
  */
 export function forgetVerifiedDetails(all = false): boolean {

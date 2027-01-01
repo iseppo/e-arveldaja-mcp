@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 271061,
+    "toolsListBytes": 271206,
     "descriptionsBytes": 32853,
-    "inputSchemasBytes": 205156,
+    "inputSchemasBytes": 205301,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21312
@@ -306,6 +306,10 @@
         "$schema": "http://json-schema.org/draft-07/schema#",
         "additionalProperties": false,
         "properties": {
+          "forget_verified_payments": {
+            "description": "Also delete saved verified payments, so that every payment is read again. Rarely needed: changed payments are read again anyway.",
+            "type": "boolean"
+          },
           "scope": {
             "description": "Cache scope to clear. Default: active_connection.",
             "enum": [
@@ -4520,7 +4524,7 @@
             "type": "string"
           },
           "fresh": {
-            "description": "The checklist always refreshes active-connection records, including attachment links. Pass true to also verify every payment again.",
+            "description": "The checklist always refreshes active-connection records, including attachment links.",
             "type": "boolean"
           },
           "month": {

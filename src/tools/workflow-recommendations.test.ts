@@ -670,7 +670,7 @@ describe("recommend_workflow", () => {
       const payload = await callOnProfile(profile, { goal });
       expect(payload.recommended_workflow).toMatchObject({ id: "annual-report-review", prompt: "year-end-check" });
       expect(payload.next_actions).toMatchObject([{ tool: "run_accounting_report",
-        args: { report: "year_check", coverage: "complete", annual_review: {}, fresh: true } }]);
+        args: { report: "year_check", coverage: "complete", annual_review: {} } }]);
     }
   });
 
