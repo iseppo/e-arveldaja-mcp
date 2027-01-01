@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.75.1] - 2027-01-01
+
+- **Review feedback before sending.** The assistant explains why it offers feedback, who receives it, what accompanies the message and what stays out. You can edit or discard a local draft. Sending needs separate approval.
+- **New feedback stays in the private inbox for 180 days.** Messages submitted under the earlier 30-day notice keep that deadline. The preview also explains IP-based rate limiting and the separate retention of daily summaries.
+
 ## [0.75.0] - 2027-01-01
 
 - **Review new rules before importing them.** Check the proposed contents and differences. Incomplete previews hold the affected files. Concurrent document uploads to one record are serialized within one server process. Session filters also find older sales actions.

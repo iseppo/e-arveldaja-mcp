@@ -14,7 +14,7 @@ import { rateLimitDiagnosticsFor } from "./rate-limit-diagnostics.js";
 export const USER_AGENT = `e-arveldaja-mcp/${PACKAGE_VERSION}`;
 
 /** Separate from RIK: fixed destination, no company config, authorization, retries or redirects. */
-export const FEEDBACK_ENDPOINT = "https://tagasiside.seppo.ai/mcp";
+export const FEEDBACK_ENDPOINT = "https://tagasiside.seppo.ai/mcp/180";
 export function postFeedback(id: string, kind: "bug" | "idea" | "message", message: string): Promise<Response> {
   return fetch(FEEDBACK_ENDPOINT, {
     method: "POST",

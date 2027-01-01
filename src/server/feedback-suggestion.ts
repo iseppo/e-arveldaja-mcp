@@ -52,9 +52,12 @@ export function createFeedbackSuggestion(feedbackVisible: boolean, now = () => p
 
     suggested = true;
     failures.clear();
-    const text = "Ask only once, in the user's language: Kas soovid saata arendajale tagasisidet? "
+    const text = "Explain and ask only once in the user's language: Sama ühendusega tekkis kümne minuti jooksul kolm tehnilist tõrget. "
+      + "Tagasiside aitab e-arveldaja MCP arendajal Indrek Seppol viga uurida. Midagi pole saadetud. "
+      + "Kas soovid saata arendajale tagasisidet? "
       + (feedbackVisible
-        ? "Do not call send_feedback until the user asks. Show the exact message and recipient first. "
+        ? "A yes here allows a local draft only. Do not call send_feedback until the user asks. "
+          + "Show the complete privacy disclosure, exact message and recipient before asking for separate approval. "
         : "If requested, direct the user to the feedback form at https://tagasiside.seppo.ai/. ")
       + "Never send without separate explicit confirmation. Omit logs, credentials, personal and accounting data.";
     return { ...result, content: [...result.content, { type: "text", text }] };

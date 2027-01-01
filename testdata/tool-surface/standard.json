@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 247746,
+    "toolsListBytes": 247755,
     "descriptionsBytes": 32173,
-    "inputSchemasBytes": 183264,
+    "inputSchemasBytes": 183273,
     "largestTool": {
       "name": "book_lightyear_trades",
       "bytes": 15106
@@ -88,7 +88,8 @@
           "mode": {
             "enum": [
               "prepare",
-              "send"
+              "send",
+              "cancel"
             ],
             "type": "string"
           },

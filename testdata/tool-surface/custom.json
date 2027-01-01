@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 87,
-    "toolsListBytes": 120055,
+    "toolsListBytes": 120064,
     "descriptionsBytes": 17567,
-    "inputSchemasBytes": 81597,
+    "inputSchemasBytes": 81606,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9675
@@ -88,7 +88,8 @@
           "mode": {
             "enum": [
               "prepare",
-              "send"
+              "send",
+              "cancel"
             ],
             "type": "string"
           },

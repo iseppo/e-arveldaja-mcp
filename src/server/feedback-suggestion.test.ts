@@ -24,6 +24,10 @@ describe("feedback suggestion", () => {
     const notice = result.content[1];
     const text = notice?.type === "text" ? notice.text : undefined;
     expect(text).toContain("Kas soovid saata arendajale tagasisidet?");
+    expect(text).toContain("kümne minuti jooksul kolm tehnilist tõrget");
+    expect(text).toContain("Midagi pole saadetud");
+    expect(text).toContain("local draft only");
+    expect(text).toContain("complete privacy disclosure");
     expect(text).toContain("send_feedback");
     expect(text).toContain("separate explicit confirmation");
     expect(text).not.toContain("Private");

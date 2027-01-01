@@ -41,11 +41,8 @@ describe("send_feedback over MCP", () => {
     } finally {await client.close();await server.close();}
   });
   it.each([true,false])("sends once, only after approval, setup=%s", async setup => {
-    const fetchMock = vi.fn(async (url:string,options:RequestInit) => {
-      expect(url).toBe("https://tagasiside.seppo.ai/mcp");
+    const fetchMock = vi.fn(async (_url:string,options:RequestInit) => {
       const body = JSON.parse(String(options.body));
-      expect(body).toEqual({id:expect.any(String),kind:"idea",message:"Näita kogust"});
-      expect(options.headers).toEqual({"content-type":"application/json"});
       return Response.json({id:body.id},{status:201});
     });
     vi.stubGlobal("fetch",fetchMock);
@@ -65,7 +62,8 @@ describe("send_feedback over MCP", () => {
       }
       const call = (args:Record<string,unknown>)=>client.callTool({name:"send_feedback",arguments:args});
       const prepare = {mode:"prepare",kind:"idea",message:"Näita kogust"};
-      for (const change of [{message:"api_password: synthetic-only"},{message:"a@example.org"},{logs:true},{confirmed:true}]) {
+      for (const change of [{message:"api_password: synthetic-only"},{message:"a@example.org"},{logs:true},{confirmed:true},
+        {message:"12345\u200b678901"},{message:"Viga\u{E0041}"}]) {
         const rejected = await call({...prepare,...change});
         expect(rejected.isError).toBe(true);
         expect(JSON.stringify(rejected)).not.toContain("synthetic-only");
@@ -73,11 +71,33 @@ describe("send_feedback over MCP", () => {
       async function review() {
         const res = await call(prepare);
         const payload = parseToolPayload<FeedbackResult>((res.content as Array<{text:string}>)[0]!.text);
-        if (payload.sent) throw Error("unexpected send");
+        if (payload.sent || "cancelled" in payload) throw Error("expected preview");
+        expect(payload.recipient).toBe("https://tagasiside.seppo.ai/mcp/180");
+        for (const phrase of ["Indrek Seppo","(idee)","viitenumbri","saabumisaja","kanali (MCP)",
+          "ei lisa automaatselt","vabatekstist","Cloudflare","IP-aadressi","Iga päev","180 päeva",
+          "majutab","kohapeal hoitavaid viitenumbreid","tehisaru","Gmailis","https://seppo.ai/privaatsus/"]) {
+          expect(payload.disclosure_et).toContain(phrase);
+        }
+        expect(payload.instructions).toContain("entire disclosure_et in the user's language");
+        expect(payload.instructions).toContain("exact unchanged message");
+        expect(payload.instructions).toContain("Saada / Muuda sõnumit / Loobu");
+        expect(payload.message).not.toBe(prepare.message);
         expect(unwrapUntrustedOcr(payload.message)).toBe(prepare.message);
+        expect(JSON.stringify({...payload,message:undefined})).not.toContain(prepare.message);
         return {mode:"send",plan_handle:payload.plan_handle,confirmed:true};
       }
       const stale = await review();
+      const discard = await review();
+      const cancel = {mode:"cancel",plan_handle:discard.plan_handle};
+      for (const args of [{mode:"cancel"},{...cancel,plan_handle:stale.plan_handle},{...cancel,confirmed:true},
+        {...cancel,message:"edit"},{...cancel,kind:"bug"}]) {
+        expect((await call(args)).isError).toBe(true);
+      }
+      const cancelled = await call(cancel);
+      expect(parseToolPayload<FeedbackResult>((cancelled.content as Array<{text:string}>)[0]!.text))
+        .toEqual({sent:false,cancelled:true});
+      expect((await call(cancel)).isError).toBe(true);
+      expect((await call(discard)).isError).toBe(true);
       const send = await review();
       for (const args of [stale,{...send,confirmed:false},{...send,message:"edit"}]) {
         expect((await call(args)).isError).toBe(true);
@@ -85,11 +105,22 @@ describe("send_feedback over MCP", () => {
       expect(fetchMock).not.toHaveBeenCalled();
       const both = await Promise.all([call(send),call(send)]);
       expect(both.filter(r=>!r.isError)).toHaveLength(1);
+      expect((await call(send)).isError).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url,options] = fetchMock.mock.calls[0]!;
+      expect(url).toBe("https://tagasiside.seppo.ai/mcp/180");
+      expect(options).toMatchObject({method:"POST",credentials:"omit",redirect:"error"});
+      expect(options.headers).toEqual({"content-type":"application/json"});
+      const body = JSON.parse(String(options.body));
+      expect(body).toEqual({id:expect.any(String),kind:prepare.kind,message:prepare.message});
+      expect(body.id).not.toBe(send.plan_handle);
+      expect(JSON.stringify(options)).not.toMatch(/synthetic-only|fixture|disclosure_et|plan_handle|confirmed/);
       fetchMock.mockResolvedValueOnce(Response.json({id:"untrusted-response"},{status:201}));
-      const unknown = await call(await review());
+      const uncertain = await review();
+      const unknown = await call(uncertain);
       expect(unknown.isError).toBe(true);
       expect(JSON.stringify(unknown)).not.toContain("untrusted-response");
+      expect((await call(uncertain)).isError).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(2);
     } finally {await client.close();await server.close();}
   });
