@@ -161,7 +161,7 @@ describe("host supplied Lightyear activity", () => {
     const {dry, exec} = await tool.book({mcp_activity});
     expect(dry.payload.plan_handle, JSON.stringify(dry.payload)).toBeDefined();
     expect(exec.payload.month,JSON.stringify(exec.payload)).toMatchObject({month:"2026-02",journal_id:9001});
-    expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8998);
+    expect(exec.payload.cost_basis?.closing_lots[0]?.carrying_cents).toBe(ccy === "EUR" ? 10100 : 8998 + 20); // The exchange of the same second cost 0.20 EUR.
     const again = await tool.book({mcp_activity});
     expect(again.dry.payload.new_entries).toBe(0);
     expect(again.exec.payload.created).toBe(0);

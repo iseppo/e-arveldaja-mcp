@@ -3,6 +3,7 @@ import { addUtcDays } from "../date-utils.js";
 import { accountFacts, type AccountFact } from "../lightyear/account-facts.js";
 import { investmentAccounts } from "../lightyear/closed-accounts.js";
 import type { ReportingMethod } from "../lightyear/cost-basis.js";
+import { feeOfPurchase, followsAtOnce } from "../lightyear/exchange-fees.js";
 import { canonicalPoolPostings } from "../lightyear/journal-evidence.js";
 import { MONTH_NUMBER } from "../lightyear/movement-key.js";
 import { baseNumber } from "../lightyear/numbers.js";
@@ -85,18 +86,45 @@ function purchaseEntry(journal: Journal, chart: ReadonlyMap<number, Account>, in
   return { ...entry, fee: sum(fees) };
 }
 
-/** What exchanges into dollars left in expenses. Purchases are paid from one dollar balance, so no such fee belongs to one purchase. */
-function dollarExchanges(journals: readonly Journal[], chart: ReadonlyMap<number, Account>) {
-  let count = 0, cents = 0, unknown = 0;
-  for (const journal of journals) {
-    if (!/^(?:LY:)?CN-/i.test(baseNumber(journal.document_number ?? "")) || !/^Lightyear Conversion: .*\(USD-sse\)/.test(journal.title ?? "")) continue;
+const keyTime = (number: string, rest: RegExp) => {
+  const [, y, mo, d, h, mi, s, tail] = /^(?:LY:)?(?:CN|OR)-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)-(.+)$/.exec(number) ?? [];
+  return tail && rest.test(tail) ? Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)) / 1000 : undefined;
+};
+const usdCents = (title: string, pattern: RegExp) => { const amount = pattern.exec(title)?.[1]; return amount === undefined ? 0 : Math.round(Number(amount) * 100); };
+
+/**
+ * What exchanges into dollars left in expenses, and how much of it arose from one purchase, as src/lightyear/exchange-fees.ts ties them.
+ * Only numbers made from the time of both movements can show that. An exchange without a fee has no entry, so it is not seen here.
+ */
+function dollarExchanges(journals: readonly Journal[], chart: ReadonlyMap<number, Account>, shares: ReadonlySet<number>) {
+  const numbered = journals.map(journal => ({ journal, number: baseNumber(journal.document_number ?? ""), title: journal.title ?? "" }));
+  const exchanges = numbered.filter(({ number, title }) => /^(?:LY:)?CN-/i.test(number) && /^Lightyear Conversion: .*\(USD-sse\)/.test(title))
+    .map(row => ({ ...row, ts: keyTime(row.number, /^CONVERSION-EUR-USD$/) }));
+  const buys = numbered.map(row => ({ ...row, ts: keyTime(row.number, /^BUY-USD-/), usd: usdCents(row.title, /\((\d+\.\d{2}) USD USD-st, ECB /) }));
+  // Purchases whose entry does not show the time: made by hand, for a month or by an earlier version.
+  const untimed = buys.filter(({ journal, number, ts }) => ts === undefined && keyTime(number, /./) === undefined &&
+    journal.postings?.some(p => !p.is_deleted && p.type === "D" && shares.has(p.accounts_id)));
+  const ids: number[] = [];
+  let count = 0, cents = 0, tied = 0, hidden = 0, unknown = 0;
+  for (const { journal, title, ts } of exchanges) {
+    let fee = 0, spent = 0;
+    try { for (const p of canonicalPoolPostings(journal.postings ?? [], journal)) if (p.type === "D") { fee += p.amount_cents; if (chart.get(p.accounts_id)?.account_type_est !== "Varad") spent += p.amount_cents; } }
+    catch { count++; unknown++; continue; }
+    if (!spent) continue;
+    const near = ts === undefined ? [] : buys.filter(buy => buy.ts !== undefined && followsAtOnce(buy.ts - ts)), [buy] = near, day = journal.effective_date;
+    const rivals = buy ? exchanges.filter(other => other.ts !== undefined && followsAtOnce(buy.ts! - other.ts)).length : 0;
+    const converted = usdCents(title, /→ (\d+\.\d{2}) USD/), isOne = near.length === 1 && rivals === 1 && buy!.journal.effective_date === day;
+    const missing = isOne && converted && buy!.usd ? Math.max(0, feeOfPurchase(fee, converted, buy!.usd) - (fee - spent)) : 0;
+    if (ts === undefined || (isOne && !(converted && buy!.usd)) || (!near.length && untimed.some(row => row.journal.effective_date === day ||
+      (MONTH_NUMBER.test(row.number) && row.journal.effective_date.slice(0, 7) === day.slice(0, 7))))) hidden++;
+    if (missing) { tied += missing; ids.push(journal.id ?? 0); }
     count++;
-    try { for (const p of canonicalPoolPostings(journal.postings ?? [], journal)) if (p.type === "D" && chart.get(p.accounts_id)?.account_type_est !== "Varad") cents += p.amount_cents; }
-    catch { unknown++; }
+    cents += spent - missing;
   }
-  return count ? { count, fees_eur: cents / 100, entries_with_unknown_fee: unknown,
-    note_et: `Dollarite ostmise vahetustasusid on kuludes ${euros(cents)} (${count} kannet${unknown ? `, neist ${unknown} tasu ei ole teada` : ""}). Aktsiaid ostetakse ühisest dollarisaldost, seega neid tasusid ei saa siduda ühe ostuga. ` +
-      "Need jäävad kuluks ja see ei ole vastuolu aruandega." } : undefined;
+  return { ids: ids.filter(id => id > 0), tied: { count: ids.length, cents: tied }, view: count ? { count, fees_eur: cents / 100, of_one_purchase: { count: ids.length, fees_eur: tied / 100 },
+    entries_that_cannot_show_it: hidden, entries_with_unknown_fee: unknown,
+    note_et: [`Dollarite ostmise vahetustasusid, mida kanded ühe ostuga ei seo, on kuludes ${euros(cents)}${unknown ? ` (${unknown} kande tasu ei ole teada)` : ""}. Kulu on õige, kui vahetust ei tehtud ühe aktsiaostu jaoks.`,
+      ...(hidden ? [`${hidden} kannet ei näita, kas vahetus tehti ühe ostu jaoks. Seda näeb Lightyeari väljavõttelt: siis järgneb ost samal või järgmisel sekundil.`] : [])].join(" ") } : undefined };
 }
 
 /** The accounts that hold or moved shares in the period. Subsidiaries, associates and real estate follow other rules. */
@@ -129,10 +157,10 @@ export function shareMethodCheck({ reportType, period: { from, to }, accounts, j
   const wrong = reportType && !isMicro ? cost : expensed;
   const cents = (kind: PurchaseEntry["kind"]) => expensed.reduce((total, entry) => total + (entry.kind === kind ? entry.fee ?? 0 : 0), 0);
   const fees = { order: cents("order"), exchange: cents("exchange"), both: cents("both") }, unknown = expensed.filter(entry => entry.fee === undefined).length;
-  const listed = wrong.flatMap(entry => entry.id ?? []);
   const edition = EDITIONS.find(({ since }) => from >= since);
-  // Only at cost could the owner expect these fees in the price of the shares.
-  const dollars = isMicro && edition ? dollarExchanges(journals.filter(j => j.effective_date >= from), chart) : undefined;
+  // Only at cost can such a fee belong to the price of the shares.
+  const dollars = isMicro && edition ? dollarExchanges(journals.filter(j => j.effective_date >= from), chart, ids) : undefined;
+  const listed = [...wrong.flatMap(entry => entry.id ?? []), ...(dollars?.ids ?? [])];
 
   // Accounts whose shares these tools book in this period, or for which a choice of this period is saved.
   const ours = new Set([...entries, ...(saved.length ? ever : [])].flatMap(entry => entry.accounts));
@@ -148,7 +176,7 @@ export function shareMethodCheck({ reportType, period: { from, to }, accounts, j
     (saved.length ? ` Praegu on valitud ${[...new Set(saved.map(row => METHOD_ET[row.reporting_method]))].join(" ja ")}.` : ""));
   else {
     const against = saved.filter(row => (row.reporting_method === AT_COST) !== isMicro);
-    if (against.length || wrong.length) conflicts.push([
+    if (against.length || wrong.length || dollars?.tied.count) conflicts.push([
       "Aktsiate arvestus ei sobi valitud aruandega.",
       isMicro ? "Mikroettevõtja lühendatud aruandes on aktsiad soetusmaksumuses ja ostutasu aktsia hinnas. Õiglast väärtust kasutada ei tohi, ka mitte noteeritud aktsiatel (RTJ 1 p 7)."
         : "Väikeettevõtja lühendatud ja täismahus aruandes on noteeritud aktsiad õiglases väärtuses, ostutasu on kulu ja aasta lõpus viiakse väärtus turuhinnale (RTJ 3 p 11, 14, 33).",
@@ -158,6 +186,7 @@ export function shareMethodCheck({ reportType, period: { from, to }, accounts, j
         ...(fees.order ? [`tellimuse tasud ${euros(fees.order)}`] : []), ...(fees.exchange ? [`valuutavahetuse tasud ${euros(fees.exchange)}`] : []),
         ...(fees.both ? [`tellimuse ja valuutavahetuse tasud eristamata ${euros(fees.both)}`] : []), ...(unknown ? [`${unknown} kande tasu ei ole teada`] : [])].join(", ")}.`]
         : [`Soetusmaksumuses on ${wrong.length} ostukannet. Nendes sisalduvat tasu kanded ei näita.`]),
+      ...(dollars?.tied.count ? [`Ühe ostu jaoks tehtud dollarivahetuse tasu on kuludes ${dollars.tied.count} kandes, kokku ${euros(dollars.tied.cents)}.`] : []),
       ...(listed.length ? [`Vaata üle kanded ${listed.slice(0, LISTED).join(", ")}${listed.length > LISTED ? ` ja veel ${listed.length - LISTED}` : ""}.`] : []),
       isMicro ? "Mikroettevõtja võib esitada ka väikeettevõtja lühendatud aruande, siis kehtib õiglane väärtus." : "Noteerimata aktsiad, mille väärtust ei saa usaldusväärselt mõõta, jäävad soetusmaksumusse.",
       "Kas summa on oluline ja mida parandada, otsustavad omanik ja raamatupidaja (RTJ 1 p 80–85). Ühtegi kannet ei muudetud.",
@@ -174,7 +203,7 @@ export function shareMethodCheck({ reportType, period: { from, to }, accounts, j
     saved_methods: saved,
     purchases: { count: entries.length, at_cost: cost.length, with_expensed_fee: expensed.length, order_fees_eur: fees.order / 100, exchange_fees_eur: fees.exchange / 100,
       order_and_exchange_fees_eur: fees.both / 100, entries_with_unknown_fee: unknown, journal_ids: listed.slice(0, LISTED), more_journals: Math.max(0, listed.length - LISTED) },
-    ...(dollars ? { dollar_exchanges: dollars } : {}),
+    ...(dollars?.view ? { dollar_exchanges: dollars.view } : {}),
     attention: [...conflicts, ...questions],
     next_et: conflicts.length || questions.length ? null : isMicro ? "Kontrolli, kas aktsiate väärtus on langenud ja vajab allahindlust." : "Kontrolli, et noteeritud aktsiad on aasta lõpus viidud turuväärtusele.",
   };

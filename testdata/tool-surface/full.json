@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 315507,
+    "toolsListBytes": 315594,
     "descriptionsBytes": 38082,
-    "inputSchemasBytes": 240443,
+    "inputSchemasBytes": 240530,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -7402,7 +7402,7 @@
             "type": "object"
           },
           "fee_account": {
-            "description": "Expensed trade and FX-conversion fees (default 8335).",
+            "description": "Expensed trade and currency exchange fees (default 8335). At cost, the fee of an exchange made for one purchase goes into the share instead.",
             "type": "number"
           },
           "file_path": {

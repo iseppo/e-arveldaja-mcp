@@ -265,7 +265,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       broker_dimension_id: z.number().optional().describe("Dimension ID for broker account (accounts_dimensions_id)"),
       gain_loss_account: z.number().optional().describe("Realized gain account, credited on a sell gain (default: auto-detect 'Tulu aktsiatelt ja osadelt', standard 8330)"),
       loss_account: z.number().optional().describe("Realized loss account, debited on a sell loss (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),
-      fee_account: z.number().optional().describe("Expensed trade and FX-conversion fees (default 8335)."),
+      fee_account: z.number().optional().describe("Expensed trade and currency exchange fees (default 8335). At cost, the fee of an exchange made for one purchase goes into the share instead."),
       reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("Where purchase fees go, by the annual report the company files. efs_micro_abridged_cost: into the share's cost (micro-enterprise abridged report, sales need cost_basis). efs_fair_value: into expenses (small-enterprise abridged or full report with listed shares). No default. Omit once saved."),
       reporting_method_change: reportingMethodChangeSchema.optional().describe("Only when the owner changes the treatment of purchase fees from a day on. Give the new one in reporting_method."),
       cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. No gains file or custom filters."),
@@ -306,7 +306,8 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           if ("refused" in fees) return planErrorResult("lightyear_reporting_method", fees.refused);
           if (!fees.periods.length) return planErrorResult("lightyear_reporting_method", feeMethodQuestion("The cost of the holdings depends on the purchase fees."));
           const history = wholeHistory(activity, input, as_of);
-          const opening = await openingFromHistory(history, activity.rows, { ...splits, method, reporting_method: day => feeMethodAt(fees.periods, day) }, deps.ecb);
+          const opening = await openingFromHistory(history, activity.rows, { ...splits, method, reporting_method: day => feeMethodAt(fees.periods, day) }, deps.ecb, undefined,
+            async () => ({ journals: await api.journals.listAllWithPostings(), isInvestment: account => account === investment_account }));
           const historyDigest = createHash("sha256").update(canonicalPlanJson([history.rows, opening.orderCosts])).digest("hex");
           const splitNote = splits.splits?.some(s => s.first_day === dayAfter(as_of))
             ? "Compare the post-split quantities before the first day's trades. The EUR cost is unchanged from the prior close. " : "";

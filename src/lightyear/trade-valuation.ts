@@ -29,6 +29,8 @@ function divideHalfUp(numerator: bigint, denominator: bigint): number {
 /** A conversion between EUR and USD (statement role conversion_in or conversion_out). */
 export interface PoolConversion {
   reference: string;
+  /** The number printed on the statement. */
+  broker_reference?: string;
   date: string;
   datetime: string;
   ts: number;
@@ -59,7 +61,7 @@ export function extractPoolConversions(rows: AccountStatementRow[]): PoolConvers
     const legRows = group.filter(row => row.type === "Conversion");
     const usd = legRows.find(row => normalizedCurrency(row.ccy) === "USD")!, eur = legRows.find(row => normalizedCurrency(row.ccy) === "EUR")!;
     const conversion: PoolConversion = {
-      reference: ref, date: statementDay(usd.date) ?? parseLightyearDate(usd.date), datetime: usd.date, ts: lightyearTimestampSeconds(usd.date) ?? 0,
+      reference: ref, ...(usd.broker_reference === undefined ? {} : { broker_reference: usd.broker_reference }), date: statementDay(usd.date) ?? parseLightyearDate(usd.date), datetime: usd.date, ts: lightyearTimestampSeconds(usd.date) ?? 0,
       usd_cents: 0, eur_cents: 0, fee_eur_cents: 0, legs: conversionLegsFromRows(legRows, ref), review_reason: null,
     };
     const held = (reason: FxReviewReason) => ({ ...conversion, review_reason: reason });

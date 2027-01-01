@@ -401,6 +401,10 @@ const FEE_GOES_TO = z.enum(["share_cost", "expenses"]);
 const PURCHASE_FEES = refined(z.strictObject({ order_fee_eur: z.number().optional(), order_fee_to: FEE_GOES_TO.optional(), exchange_fee_eur: z.number().optional(), exchange_fee_to: FEE_GOES_TO.optional() }),
   fees => (["order_fee", "exchange_fee"] as const).flatMap(fee => (fees[`${fee}_eur`] === undefined) === (fees[`${fee}_to`] === undefined) ? []
     : [{ message: `${fee} needs its amount and where it goes`, path: [`${fee}_eur`] }]));
+/** src/lightyear/trade-projection.ts ConversionFee: of an exchange into dollars. Only one made for one purchase has a cost part. */
+const CONVERSION_FEE = refined(z.strictObject({ share_cost_eur: z.number().optional(), expenses_eur: z.number().optional(), purchase_reference: z.string().optional() }),
+  fee => (fee.share_cost_eur === undefined && fee.expenses_eur === undefined) || (fee.share_cost_eur !== undefined && fee.purchase_reference === undefined)
+    ? [{ message: "conversion_fee needs an amount, and its purchase for a part in the cost", path: ["share_cost_eur"] }] : []);
 const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number().optional(), lightyear_capital_gains_eur: z.number().optional() };
 /**
  * Dry-run trade rows (src/tools/lightyear-payloads.ts renderTradesPayload; execute-only status, journal ids and
@@ -411,7 +415,7 @@ const TRADE_VALUATION = { cost_basis: z.number().optional(), gain_loss: z.number
  *  - duplicate: a row that another entry books (listedRows: journal_id, skip_reason).
  */
 export const lightyearTradeRowSchema = z.union([
-  z.strictObject({ ...ROW_BASE, status: z.literal("would_create"), ...TRADE_VALUATION, pool: tradeResultPoolSchema.optional(), fx_result: FX_RESULT.optional(), purchase_fees: PURCHASE_FEES.optional(),
+  z.strictObject({ ...ROW_BASE, status: z.literal("would_create"), ...TRADE_VALUATION, pool: tradeResultPoolSchema.optional(), fx_result: FX_RESULT.optional(), purchase_fees: PURCHASE_FEES.optional(), conversion_fee: CONVERSION_FEE.optional(),
     cost_basis_detail: orderCostBasisSchema.optional() }),
   // src/lightyear/trade-projection.ts:449,477-481: a conversion's base row has ticker "", and its pool names the conversion
   // and the relief only (no ECB comparison, which the sell and buy branches add).

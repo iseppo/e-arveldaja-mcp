@@ -3,6 +3,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, POOL_KEY, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { twinConversion, twinDeposit, twinOrder, twinPages } from "../__fixtures__/lightyear-twin.js";
 import { factsOf, type AccountFact } from "../lightyear/account-facts.js";
 import { planFeeMethod } from "../lightyear/fee-method.js";
 import { baseNumber, withDigest } from "../lightyear/numbers.js";
@@ -238,6 +239,7 @@ function expense(env: ReturnType<typeof tool>, id: number, fee: number) {
   const spent = postings.find(p => p.accounts_id === 8335 && p.type === "D");
   if (spent) spent.amount = Math.round((spent.amount + fee) * 100) / 100;
   else postings.push({ ...share, accounts_id: 8335, amount: fee });
+  if (!share.amount) postings.splice(postings.indexOf(share), 1);
   env.ledger.set(id, { ...journal, postings, document_number: withDigest(baseNumber(journal.document_number!), journal.effective_date, postings, () => true) });
 }
 /** Shares for pounds, which were exchanged for this order only with a fee of 0.30 EUR. */
@@ -257,17 +259,6 @@ describe("the fee of a currency exchange", () => {
     expect(env.created.map(j => j.postings)).toEqual([postings.map(p => expect.objectContaining(p))]);
     expect(dry.payload.results[0]).toMatchObject({ purchase_fees: { order_fee_eur: 0.8, order_fee_to: goes_to, exchange_fee_eur: 0.3, exchange_fee_to: goes_to } });
     expect(dry.payload.fee_policy).toMatchObject({ paired_fx_conversion_fee: reporting_method === micro ? "capitalized" : "expensed", fx_conversion_fee: "expensed" });
-  });
-
-  it.each([micro, fair])("for dollars is an expense, because the share is paid from the dollar balance (%s)", async reporting_method => {
-    const env = tool();
-    load(...conversion("2026-06-10", "USD", 101), buy("2026-06-10", 1, 1, "USD"));
-    const { dry, exec } = await env.book({ reporting_method });
-    expect(exec.payload.skipped, JSON.stringify(exec.payload)).toBe(0);
-    expect([total(env, 1120), total(env, 1550), total(env, 8335)]).toEqual(reporting_method === micro ? [-81.1, 80.8, 0.3] : [-81.1, 80, 1.1]);
-    expect(env.created.find(j => j.title!.includes("Buy"))!.postings!.filter(p => p.amount === 0.3)).toEqual([]);
-    expect(dry.payload.results.find(row => row.type === "Buy")).toMatchObject({ purchase_fees: { order_fee_eur: 0.8, order_fee_to: reporting_method === micro ? "share_cost" : "expenses" } });
-    expect(JSON.stringify(dry.payload.results)).not.toContain("exchange_fee_eur");
   });
 
   it("is asked about even when the order itself was free", async () => {
@@ -354,6 +345,250 @@ describe("the fee of a currency exchange", () => {
   });
 });
 
+/** A row at another second of its day, or under another number. */
+const at = (row: string[], time: string, ref = row[1]!) => [row[0]!.slice(0, 11) + time, ref, ...row.slice(2)];
+/** Shares for dollars, bought `time` after an exchange at 10:00:00 that had a fee of 0.30 EUR. */
+const dollars = (day: string, { quantity = 1, fee = 1, converted = quantity * 100 + fee, time = "10:00:00" }: { quantity?: number; fee?: number; converted?: number; time?: string } = {}) =>
+  [...conversion(day, "USD", converted), at(buy(day, quantity, fee, "USD"), time)];
+const sums = (env: ReturnType<typeof tool>) => [1120, 1550, 8335].map(id => total(env, id));
+const books = (env: ReturnType<typeof tool>) => [1120, 1550, 8335].map(id => Math.round([...env.ledger.values()].flatMap(j => j.postings!)
+  .filter(p => p.accounts_id === id).reduce((sum, p) => sum + (p.type === "D" ? p.amount : -p.amount), 0) * 100) / 100 + 0);
+const entryOf = (env: ReturnType<typeof tool>, kind: string) => [...env.ledger.values()].find(j => j.title!.startsWith(`Lightyear ${kind}`))!;
+/** 200 USD at 1.25 are there from the start. */
+const funded = () => tool([poolOpening(20000, 16000, "1.25")]);
+
+describe("the fee of an exchange into dollars", () => {
+  it.each(["10:00:00", "10:00:01"])("goes into the cost of the one purchase right after it (%s)", async time => {
+    const env = tool();
+    load(...dollars("2026-06-10", { time }));
+    const { dry, exec } = await env.book({ reporting_method: micro });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+    // The purchase keeps its own value. Only the account of the fee changes, in the entry of the exchange.
+    expect(entryOf(env, "Conversion").postings).toEqual([line(1550, "D", 0.3), line(1120, "C", 0.3)].map(p => expect.objectContaining(p)));
+    expect(entryOf(env, "Buy").postings).toEqual([line(1550, "D", 80.8), line(1120, "C", 80.8)].map(p => expect.objectContaining(p)));
+    expect(dry.payload.results.find(row => row.type === "Buy")).toMatchObject({ purchase_fees: { order_fee_eur: 0.8, order_fee_to: "share_cost", exchange_fee_eur: 0.3, exchange_fee_to: "share_cost" } });
+    expect(dry.payload.results.find(row => row.type === "Conversion")).toMatchObject({ conversion_fee: { share_cost_eur: 0.3, purchase_reference: expect.stringContaining("OR-20260610T") } });
+  });
+
+  it("stays an expense at fair value, and the preview says so", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    const { dry } = await env.book({ reporting_method: fair });
+    expect(sums(env)).toEqual([-81.1, 80, 1.1]);
+    expect(dry.payload.results.find(row => row.type === "Buy")).toMatchObject({ purchase_fees: { order_fee_to: "expenses", exchange_fee_eur: 0.3, exchange_fee_to: "expenses" } });
+    expect(dry.payload.results.find(row => row.type === "Conversion")).toMatchObject({ conversion_fee: { expenses_eur: 0.3 } });
+  });
+
+  it.each([
+    ["two seconds later", dollars("2026-06-10", { time: "10:00:02" })],
+    ["a second before the exchange", dollars("2026-06-10", { time: "09:59:59" })],
+    ["of a cash fund", [...conversion("2026-06-10", "USD", 101), ["10/06/2026 10:00:00", "OR-FUND", "ICSUSSDP", "IE00B44BQ083", "Buy", "101", "USD", "1", "101", "0", "0", "101", "0"]]],
+  ])("is an expense beside a purchase %s", async (_, rows) => {
+    const env = funded();
+    load(...rows);
+    const { dry, exec } = await env.book({ reporting_method: micro });
+    expect(exec.payload.skipped, JSON.stringify(exec.payload)).toBe(0);
+    expect(entryOf(env, "Conversion").postings).toEqual([line(8335, "D", 0.3), line(1120, "C", 0.3)].map(p => expect.objectContaining(p)));
+    expect(JSON.stringify(dry.payload.results)).not.toContain("exchange_fee_eur");
+  });
+
+  it("is an expense when dollars are sold", async () => {
+    const env = funded();
+    load(at(["10/06/2026 10:00:00", "CN-OUT", "", "", "Conversion", "0", "USD", "0", "-50", "0.8", "0", "-50", "0"], "10:00:00"), at(["10/06/2026 10:00:00", "CN-OUT", "", "", "Conversion", "0", "EUR", "0", "40", "1.25", "0.3", "39.7", "0"], "10:00:00"),
+      buy("2026-06-10", 1, 1, "USD"));
+    const { exec } = await env.book({ reporting_method: micro });
+    expect(exec.payload.skipped, JSON.stringify(exec.payload)).toBe(0);
+    expect(sums(env).slice(1)).toEqual([80.8, 0.3]);
+  });
+
+  it.each([
+    // Only the missing dollars were bought: the whole fee arose from the purchase.
+    [1, 81.1, 0], [101, 81.1, 0], [202, 80.95, 0.15],
+    // 0.30 x 101 / 300 is 0.101.
+    [300, 80.9, 0.2],
+  ])("of %d dollars is divided by the amount of the purchase", async (converted, cost, expense) => {
+    const env = funded();
+    load(...dollars("2026-06-10", { converted }));
+    const { dry } = await env.book({ reporting_method: micro });
+    expect(sums(env).slice(1)).toEqual([cost, expense]);
+    expect(dry.payload.results.find(row => row.type === "Conversion")).toMatchObject({ conversion_fee: { share_cost_eur: Math.round((cost - 80.8) * 100) / 100, ...(expense ? { expenses_eur: expense } : {}) } });
+  });
+
+  it.each([
+    ["two purchases", [...dollars("2026-06-10"), at(buy("2026-06-10", 1, 0, "USD"), "10:00:01", "OR-SECOND")]],
+    ["two exchanges", [...dollars("2026-06-10", { time: "10:00:01" }), ...conversion("2026-06-10", "USD", 50).map(row => at(row, "10:00:01", "CN-SECOND"))]],
+    ["a purchase of the next day", [...conversion("2026-06-30", "USD", 101).map(row => at(row, "23:59:59")), at(buy("2026-07-01", 1, 1, "USD"), "00:00:00")]],
+  ])("is an expense with a note when there are %s, and holds nothing", async (_, rows) => {
+    const env = funded();
+    load(...rows);
+    const { dry, exec } = await env.book({ reporting_method: micro });
+    expect(exec.payload.skipped, JSON.stringify(exec.payload)).toBe(0);
+    expect(total(env, 8335)).toBe(rows.filter(row => row[10] === "0.3").length * 0.3);
+    expect(JSON.stringify(dry.payload.warnings)).toMatch(/exchange fee.*into expenses/i);
+  });
+
+  it("is asked about even when the order itself was free", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10", { fee: 0 }));
+    expect((await env.run()).payload.category).toBe("lightyear_reporting_method");
+    await env.book({ reporting_method: micro });
+    expect(sums(env)).toEqual([-80.3, 80.3, 0]);
+    expect(periods()).toEqual([{ method: micro, from: "2026-01-01" }]);
+  });
+
+  it.each(["fifo", "weighted_average"])("leaves with the sold part of the holding (%s)", async method => {
+    const env = tool();
+    load(...dollars("2026-06-10", { quantity: 2 }), sell("2026-06-20"));
+    const { dry, exec } = await env.book({ reporting_method: micro, cost_basis: { ...basis, method } });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(3);
+    expect(entryOf(env, "Sell").postings).toEqual([line(1120, "D", 120), line(1550, "C", 80.55), line(8330, "C", 39.45)].map(p => expect.objectContaining(p)));
+    expect(exec.payload.cost_basis?.closing_lots).toMatchObject([{ quantity: "1", carrying_cents: 8055 }]);
+    expect(dry.payload.results.find(row => row.type === "Buy")).toMatchObject({ cost_basis_detail: { carrying_cents: 16110 } });
+    expect(total(env, 1550)).toBe(80.55);
+  });
+
+  it.each([
+    ["the exchange holds it", "Buy", false, 81.1, 0], ["an earlier exchange expensed it", "Buy", true, 80.8, 0.3],
+    ["the purchase is booked already", "Conversion", false, 80.8, 0.3],
+  ] as const)("is counted once when one of the two entries is there: %s", async (_, missing, old, cost, spent) => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    if (old) expense(env, entryOf(env, "Conversion").id!, 0.3);
+    env.ledger.delete(entryOf(env, missing).id!);
+    load(...dollars("2026-06-10"), sell("2026-06-20"));
+    const { dry, exec } = await env.book();
+    expect(exec.payload, JSON.stringify(exec.payload)).toMatchObject({ created: 2, skipped: 0 });
+    expect(books(env)).toEqual([38.9, 0, spent]);
+    expect(entryOf(env, "Sell").postings).toContainEqual(expect.objectContaining(line(1550, "C", cost)));
+    if (missing === "Conversion") expect(JSON.stringify(dry.payload.warnings)).toMatch(/exchange fee.*already booked/i);
+    else expect(dry.payload.results.find(row => row.type === "Buy")).toMatchObject({ purchase_fees: { exchange_fee_to: old ? "expenses" : "share_cost" } });
+  });
+
+  it("stays in expenses in earlier entries, and the sale uses what they hold", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    expense(env, entryOf(env, "Conversion").id!, 0.3);
+    load(...dollars("2026-06-10"), ...dollars("2026-07-10"), sell("2026-07-20", 2));
+    const { dry, exec } = await env.book();
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(3);
+    expect(env.created.at(-1)!.postings).toContainEqual(expect.objectContaining(line(1550, "C", 161.9)));
+    expect(JSON.stringify(dry.payload.warnings ?? [])).not.toMatch(/another cost|Restore|exchange fee/i);
+    expect(books(env).slice(1)).toEqual([0, 0.3]);
+    expect(exec.payload.cost_basis?.closing_lots).toEqual([]);
+  });
+
+  it.each([["more than the fee", 0.5], ["less than the fee", 0.2]])("keeps a later sale back when the exchange holds %s in the investment account", async (_, held) => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    const entry = entryOf(env, "Conversion"), postings = [line(1550, "D", held), ...held < 0.3 ? [line(8335, "D", 0.1)] : [], line(1120, "C", Math.max(held, 0.3))];
+    env.ledger.set(entry.id!, { ...entry, postings, document_number: withDigest(baseNumber(entry.document_number!), entry.effective_date, postings, () => true) } as typeof entry);
+    load(...dollars("2026-06-10"), sell("2026-07-20"));
+    const { payload } = await env.run();
+    if (held < 0.3) expect(payload.results.find(row => row.type === "Sell"), JSON.stringify(payload)).toMatchObject({ status: "would_create", cost_basis: 81 });
+    else expect(payload.created + payload.new_entries, JSON.stringify(payload)).toBe(0);
+  });
+
+  it("is recognised when the file is read again, also with two equal exchanges on one day", async () => {
+    const env = tool(), second = [...conversion("2026-06-10", "USD", 101).map(row => at(row, "11:00:00", "CN-LATER")), at(buy("2026-06-10", 1, 1, "USD"), "11:00:01", "OR-LATER")];
+    load(...dollars("2026-06-10"), ...second);
+    expect((await env.book({ reporting_method: micro })).exec.payload).toMatchObject({ created: 4, skipped: 0 });
+    expect(sums(env)).toEqual([-162.2, 162.2, 0]);
+    const { payload } = await env.run();
+    expect(payload, JSON.stringify(payload)).toMatchObject({ new_entries: 0, duplicates_skipped: 4 });
+    expect((payload.warnings ?? []).filter(warning => !warning.includes("unconfirmed draft"))).toEqual([]);
+    expect(payload).not.toHaveProperty("needs_decision");
+  });
+
+  it("is in the opening holdings computed from the history, as the books hold it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-31T12:00:00Z"));
+    try {
+      const twins = [twinDeposit("2026-06-01T10:00:00Z", 200), twinConversion("2026-06-10T10:00:00.4Z", "EUR", 81.1, 101, 0.3), twinOrder("2026-06-10T10:00:01.2Z", "Buy", "AMD", 1, 100, 1)];
+      const activity = (from: string, through: string, rows = twins) => ({ file_path: undefined, statement_exported_on: undefined, lightyear_account: scope.lightyear_account, mcp_activity: { account_id: "acct-example", booked_through: "2026-10-31", reconciled: true, read_from: "2020-01-01", from, through, pages: twinPages(rows) } });
+      const env = tool([poolOpening(0, 0, "1.25", "2026-05-31")]);
+      const { exec } = await env.book({ ...activity("2026-06-01", "2026-06-30"), reporting_method: micro });
+      expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+      for (const [held, cost] of [["new", 81.1], ["old", 80.8]] as const) {
+        if (held === "old") expense(env, entryOf(env, "Conversion").id!, 0.3);
+        const { payload } = await env.run({ ...activity("2026-07-01", "2026-07-31", [...twins, twinOrder("2026-07-20T10:00:00Z", "Sell", "AMD", 1, 120)]),
+          cost_basis: { method: "fifo", as_of: "2026-06-30", reconciliation_id: "JUNE", complete_statement_confirmed: true, opening_from_history: {} } });
+        expect(payload, JSON.stringify(payload)).toMatchObject({ status: "opening_confirmation_required", total_carrying_eur: cost });
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("waits with its purchase when that cannot be booked", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10", { quantity: 5, converted: 101 }));
+    const { dry } = await env.book({ reporting_method: micro });
+    expect(env.create).not.toHaveBeenCalled();
+    expect(dry.payload.results.find(row => row.type === "Conversion")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/together with its purchase/) });
+    // At fair value nothing ties the two.
+    expect((await tool().run({ reporting_method: fair })).payload.results.find(row => row.type === "Conversion")).toMatchObject({ status: "would_create" });
+  });
+
+  it("is in the cost of a sale that is read from a later file", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    load(sell("2026-07-20"));
+    const { exec } = await env.book({ file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-07-01_2026-10-30_en.csv" });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(1);
+    expect(env.created.at(-1)!.postings).toContainEqual(expect.objectContaining(line(1550, "C", 81.1)));
+  });
+
+  it("is the same in a monthly entry, also in one from before", async () => {
+    const rows = [...dollars("2026-06-10"), ...paired("2026-06-11"), buy("2026-06-12", 1, 1)];
+    const env = tool();
+    load(...rows);
+    const { dry, exec } = await env.book({ reporting_method: micro, cost_basis: basis, ...month("2026-06", "OPEN") });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(1);
+    expect(env.created[0]!.postings).toEqual([line(1550, "D", 263.2), line(1120, "C", 263.2)].map(p => expect.objectContaining(p)));
+    expect(dry.payload.month).toMatchObject({ purchase_fees: { order_fee_eur: 2.6, exchange_fee_eur: 0.6, exchange_fee_to: "share_cost" } });
+    for (const [held, carrying] of [["new", 263.2], ["old", 262.6]] as const) {
+      if (held === "old") expense(env, 9001, 0.6);
+      load(...rows, sell("2026-07-20", 3));
+      const sale = await env.run();
+      expect(sale.payload.created, JSON.stringify(sale.payload)).toBe(1);
+      expect(sale.payload.results.find(row => row.type === "Sell")).toMatchObject({ cost_basis: carrying });
+    }
+  });
+
+  it("is in the cost comparison as the books hold it", async () => {
+    const env = tool(), statement = { file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-10-30_en.csv", compare_cost_methods: {
+      to: "fifo", through: "2026-06-30", reporting_method: micro, complete_history_confirmed: true, no_valuation_adjustments_confirmed: true } };
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro });
+    const chart = [1120, 1550].map(id => account(id, `Konto ${id}`, "Varad")).concat(account(8335, "Kulu", "Kulud"));
+    for (const [held, carrying] of [["none", 81.1], ["new", 81.1], ["old", 80.8]] as const) {
+      if (held === "old") expense(env, entryOf(env, "Conversion").id!, 0.3);
+      const summary = setupPoolTool<{ total_carrying_amount?: object }>("lightyear_portfolio_summary", {}, { journals: held === "none" ? [] : [...env.ledger.values()], fetch: rateFetch("1.2500") });
+      summary.api.readonly.getAccounts.mockResolvedValue(chart);
+      const { payload } = await summary.run(statement);
+      expect(payload.total_carrying_amount, JSON.stringify(payload)).toMatchObject({ fifo_eur: carrying, weighted_average_eur: carrying });
+    }
+  });
+
+  it("is compared with the books as each entry holds it", async () => {
+    const env = tool(), rows = [...dollars("2026-06-10"), ...dollars("2026-07-10")];
+    load(...rows);
+    await env.book({ reporting_method: micro });
+    expense(env, entryOf(env, "Conversion").id!, 0.3);
+    const accounts = { broker_account: 1120, investment_account: 1550, income_account: 8320, interest_account: 8400, fund_distribution_account: 8320, reward_account: 8600,
+      tax_account: 8610, trade_fee_account: 8335, distribution_fee_account: 8610, gain_account: 8330, loss_account: 8335, fx_account: 8500 }, journals = [...env.ledger.values()];
+    const params = { statementCsv: lightyearStatementCsv(rows), gainsCsv: null, from: "2026-01-01", to: "2026-07-31", lightyearAccount: "TESTACCT1", opening: { as_of: "2025-12-31", usd_cents: 0, eur_cents: 0, rate: "1.25" },
+      accounts, ecb: { fetch: rateFetch("1.2500"), today: () => "2026-10-31" }, statementPeriod: { from: "2025-12-31", to: "2026-07-31" }, books: journals };
+    const simulated = await simulateLightyearYear({ ...params, reportingMethod: micro });
+    expect(simulated.reviews).toEqual([]);
+    expect(compareWithBooks(simulated.journals, journals, { from: "2026-01-01", to: "2026-07-31", accounts: [1120, 1550, 8335], broker_account: 1120, investment_account: 1550 }).byRef)
+      .toMatchObject({ matched_equal: [1, 2, 3, 4].map(() => expect.any(String)), matched_different: [], proposed_only: [] });
+    await expect(simulateLightyearYear({ ...params, statementCsv: lightyearStatementCsv(dollars("2026-06-10", { fee: 0 })) })).rejects.toThrow("--reporting-method");
+  });
+});
+
 describe("the yearly check of the report type", () => {
   const chart = [account(1120, "Maaklerikonto", "Varad"), account(1550, "Finantsinvesteeringud", "Varad"), account(8330, "Tulu", "Tulud"), account(8335, "Kulu", "Kulud"), account(8500, "Valuutakursi kahjum", "Kulud")];
   const check = (env: ReturnType<typeof tool>) => shareMethodCheck({ reportType: "micro", period: { from: "2026-01-01", to: "2026-12-31" }, accounts: chart,
@@ -364,10 +599,15 @@ describe("the yearly check of the report type", () => {
     const atCost = tool();
     load(...rows);
     expect((await atCost.book({ reporting_method: micro, cost_basis: basis })).exec.payload.created).toBe(5);
-    expect(check(atCost)).toMatchObject({ status: "compatible", purchases: { count: 3, at_cost: 3, with_expensed_fee: 0 }, dollar_exchanges: { count: 1, fees_eur: 0.3 } });
+    expect(check(atCost)).toMatchObject({ status: "compatible", purchases: { count: 3, at_cost: 3, with_expensed_fee: 0 } });
+    expect(check(atCost)).not.toHaveProperty("dollar_exchanges");
     // As versions up to 0.82.1 booked the pounds.
     expense(atCost, 9002, 0.3);
     expect(check(atCost)).toMatchObject({ status: "conflict", purchases: { with_expensed_fee: 1, order_fees_eur: 0, exchange_fees_eur: 0.3, journal_ids: [9002] } });
+    // And the dollars.
+    const { id } = entryOf(atCost, "Conversion");
+    expense(atCost, id!, 0.3);
+    expect(check(atCost)).toMatchObject({ purchases: { exchange_fees_eur: 0.3, journal_ids: [9002, id] }, dollar_exchanges: { count: 1, fees_eur: 0, of_one_purchase: { count: 1, fees_eur: 0.3 }, entries_that_cannot_show_it: 0 } });
   });
 
   it("adds up what was expensed at fair value", async () => {

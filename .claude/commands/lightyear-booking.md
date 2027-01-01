@@ -166,7 +166,7 @@ Ask which annual report the company files. That decides where purchase fees go u
 
 - **Micro-enterprise abridged report** (Estonian: mikroettevõtja lühendatud aastaaruanne): `efs_micro_abridged_cost`. Shares stay at cost, even listed ones: €1,005. Review impairment. Sales need reconciled `cost_basis` with capitalised fees.
 - **Small-enterprise abridged or full report, listed shares**: `efs_fair_value`. €1,000 in investments, €5 in expenses. Check the reporting-date valuation separately. Stop for review of IFRS, unlisted shares or other instruments.
-- **Exchange fee**: for an exchange made only for this purchase it follows the order fee. Dollar purchases are paid from the USD balance, so their exchange fee is an expense. Show both fees from `purchase_fees`.
+- **Exchange fee** follows the order fee if made for one purchase (USD: the only share purchase 0–1 s later, pro rata if more was exchanged). Otherwise an expense. Show `purchase_fees`, `conversion_fee` and its warnings.
 
 Show `purchase_fee_method`. The choice is saved with the first approved plan using it, or an opening with positions. Omit `reporting_method` afterwards. If none is saved, ask the owner. To change it on the owner's decision, add `reporting_method_change` with `from`, `first_day`, the owner's `reason` and `owner_confirmed: true`. Earlier entries and lots stay unchanged. The owner confirms that this is immaterial or agreed with the accountant. Later sales need `cost_basis`, not the gains file.
 
@@ -205,7 +205,7 @@ Call `book_lightyear_trades` with `mcp_activity` or the account statement's `fil
 - Map supplied trade fees to `"fee_account": <trade_fee_account>` or omit for default 8335. Never pass either workflow fee argument by its original name or use distribution fees here.
 - Present trades that would be booked, skipped entries, duplicate-detection basis, and warnings.
 - Pool USD cash and `ICSUSSDP` at average EUR cost. Book USD rows individually in time order. Never pair purchases with conversions. For `ecb_rate_day_missing` hold the trade and later USD spending. Retry later without guessing.
-  - EUR→USD costs the EUR exchanged before fees. Journal only the fee (`fee_account` against broker). Otherwise `no_entry_needed`.
+  - EUR→USD costs the EUR exchanged before fees. Journal only the fee (`fee_account` or investment against broker). Otherwise `no_entry_needed`.
   - Value USD purchases at trade-day ECB. Post the difference from average carrying cost to `fx_account` (default **8500** "Profit (loss) from exchange rate differences" (Estonian: "Kasum/kahjum valuutakursi muutustest")).
   - USD sale result equals trade-day ECB value less carrying amount. Broker costs require exact gains date, time, ticker and quantity or `pool_sell_gains_unmatched`.
   - USD→EUR realised FX equals EUR received before fees less average carrying cost. Show fees separately. No journal if both zero.

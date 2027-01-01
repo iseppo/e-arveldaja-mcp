@@ -77,20 +77,52 @@ describe("the share method against the annual report", () => {
     expect(check("micro", [], [month(1, micro, buys)])).toMatchObject({ status: "conflict", purchases: { exchange_fees_eur: 1.5 } });
   });
 
-  it("says that the fee of a dollar exchange belongs to no one purchase, and does not call it a conflict", () => {
-    const exchange = (id: number, lines: Line[], title = "Lightyear Conversion: 348.69 EUR → 390.95 USD (USD-sse)", year?: number) => entry(id, `LY:CN-TEST${id}`, title, lines, year);
-    const fee: Line[] = [[8335, "D", 1.22], [1120, "C", 1.22]];
-    const journals = [atCost(1), exchange(2, fee), exchange(3, [[8335, "D", 0.5], [1120, "C", 0.5]]),
-      // Dollars sold, another year and a draft do not count.
-      exchange(4, [[8335, "D", 4], [1120, "C", 4]], "Lightyear Conversion: 100.00 USD → 90.00 EUR (USD-st, kursivahe 1 EUR)"), exchange(5, fee, undefined, 2025), { ...exchange(6, fee), registered: false }];
+  const fee = (amount: number, account = 8335): Line[] => [[account, "D", amount], [1120, "C", amount]];
+  const exchange = (id: number, lines: Line[], title = "Lightyear Conversion: 348.69 EUR → 390.95 USD (USD-sse)", year?: number) => entry(id, `LY:CN-TEST${id}`, title, lines, year);
+
+  it("says which fees of dollar exchanges the entries cannot tie to a purchase, and does not call them a conflict", () => {
+    const journals = [atCost(1), exchange(2, fee(1.22)), exchange(3, fee(0.5)),
+      // In the cost already, dollars sold, another year and a draft do not count.
+      exchange(8, fee(0.4, 1550)), exchange(4, fee(4), "Lightyear Conversion: 100.00 USD → 90.00 EUR (USD-st, kursivahe 1 EUR)"), exchange(5, fee(1.22), undefined, 2025), { ...exchange(6, fee(1.22)), registered: false }];
     const result = check("micro", saved({ method: micro, from: "2026-01-01" }), journals)!;
-    expect(result).toMatchObject({ status: "compatible", attention: [], purchases: { count: 1, with_expensed_fee: 0, exchange_fees_eur: 0 }, dollar_exchanges: { count: 2, fees_eur: 1.72, entries_with_unknown_fee: 0 } });
-    expect(result.dollar_exchanges!.note_et).toMatch(/1,72 eurot.*ei saa siduda ühe ostuga.*kulu.*ei ole vastuolu/);
+    expect(result).toMatchObject({ status: "compatible", attention: [], purchases: { count: 1, with_expensed_fee: 0, exchange_fees_eur: 0 },
+      dollar_exchanges: { count: 2, fees_eur: 1.72, of_one_purchase: { count: 0, fees_eur: 0 }, entries_that_cannot_show_it: 2, entries_with_unknown_fee: 0 } });
+    expect(result.dollar_exchanges!.note_et).toMatch(/1,72 eurot.*2 kannet ei näita.*ühe ostu/);
     // Beside a real conflict it stays out of the sums and the list.
     expect(check("micro", [], [...journals, expensed(7)])).toMatchObject({ status: "conflict", purchases: { order_fees_eur: 1, exchange_fees_eur: 0, journal_ids: [7] }, dollar_exchanges: { fees_eur: 1.72 } });
     // At fair value every such fee is an expense, so there is nothing to explain.
-    expect(check("small", [], [expensed(1), exchange(2, fee)])).not.toHaveProperty("dollar_exchanges");
-    expect(check("micro", [], [atCost(1)])).not.toHaveProperty("dollar_exchanges");
+    expect(check("small", [], [expensed(1), exchange(2, fee(1.22))])).not.toHaveProperty("dollar_exchanges");
+    expect(check("micro", [], [atCost(1), exchange(2, fee(0.4, 1550))])).not.toHaveProperty("dollar_exchanges");
+  });
+
+  describe("the fee of an exchange made for one dollar purchase", () => {
+    const swap = (id: number, time: string, usd: string, lines = fee(0.3)) => entry(id, `LY:CN-20260610T${time}-CONVERSION-EUR-USD`, `Lightyear Conversion: 80.30 EUR → ${usd} USD (USD-sse)`, lines);
+    const order = (id: number, time: string, usd = "100.00", ticker = "AMD") => entry(id, `LY:OR-20260610T${time}-BUY-USD-${ticker}-1`, `Lightyear Buy: 1.000000 ${ticker} (${usd} USD USD-st, ECB 1.25) [${micro}]`, [[1550, "D", 80], [1120, "C", 80]]);
+    const found = (...journals: Journal[]) => { const { status, attention, purchases, dollar_exchanges } = check("micro", saved({ method: micro, from: "2026-01-01" }), journals)!;
+      return { status, text: attention.join(" "), ids: purchases.journal_ids, expensed: purchases.with_expensed_fee, one: dollar_exchanges?.of_one_purchase, rest: dollar_exchanges?.fees_eur, hidden: dollar_exchanges?.entries_that_cannot_show_it }; };
+    const none = { status: "compatible", text: "", ids: [], expensed: 0, one: { count: 0, fees_eur: 0 } };
+
+    it.each([["100000"], ["100001"]])("is a conflict in expenses when the purchase follows at %s", time => {
+      expect(found(swap(1, "100000", "100.00"), order(2, time))).toEqual({ status: "conflict", ids: [1], expensed: 0, one: { count: 1, fees_eur: 0.3 }, rest: 0, hidden: 0,
+        text: expect.stringMatching(/Ühe ostu jaoks.*0,30 eurot.*Vaata üle kanded 1\./) });
+    });
+
+    it("counts only the part of the purchase, and only what is not in the cost", () => {
+      expect(found(swap(1, "100000", "150.00"), order(2, "100001"))).toMatchObject({ status: "conflict", one: { count: 1, fees_eur: 0.2 }, rest: 0.1, hidden: 0 });
+      expect(found(swap(1, "100000", "150.00", [[1550, "D", 0.2], [8335, "D", 0.1], [1120, "C", 0.3]]), order(2, "100001"))).toMatchObject({ ...none, rest: 0.1, hidden: 0 });
+      expect(found(swap(1, "100000", "0.01"), order(2, "100001"))).toMatchObject({ status: "conflict", one: { count: 1, fees_eur: 0.3 } });
+    });
+
+    it("is none at another time, or with two purchases or two exchanges", () => {
+      const swapped = swap(1, "100000", "100.00");
+      for (const journals of [[swapped, order(2, "100002")], [swapped, order(2, "095959")], [swapped, order(2, "100000"), order(3, "100001", "50.00", "MSFT")],
+        [swapped, swap(3, "100001", "100.00"), order(2, "100001")]]) expect(found(...journals)).toMatchObject({ ...none, hidden: 0 });
+    });
+
+    it("says when a purchase of the same day shows no time", () => {
+      expect(found(swap(1, "100000", "100.00"), { ...order(2, "100001"), document_number: "OR-ABC1234567" })).toMatchObject({ ...none, rest: 0.3, hidden: 1 });
+      expect(found(swap(1, "100000", "100.00"), byHand(2))).toMatchObject({ ids: [], rest: 0.3, hidden: 1 });
+    });
   });
 
   it("finds cost under a fuller report", () => {

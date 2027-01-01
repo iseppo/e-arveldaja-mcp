@@ -8,6 +8,7 @@ import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows } from "../__fixtures__/lightyear-twin.js";
 import { accountFacts, factsOf } from "../lightyear/account-facts.js";
 import { costMethodPeriods } from "../lightyear/cost-method-periods.js";
+import { withDigest } from "../lightyear/numbers.js";
 import type { LightyearFxRevaluationPayload } from "./lightyear-fx-revaluation.js";
 import type { LightyearMonthSimulationPayload } from "./lightyear-month-simulation.js";
 import { MAX_JSON_INPUT_SIZE } from "./crud/shared.js";
@@ -178,6 +179,26 @@ describe("review of a closed Lightyear period", () => {
     repost(env, 9013, posting(1550, 199), posting(1120, -199));
     await expectHeld(env, { ...closed_period, positions: { ...closed_period.positions, cost_basis: { ...positions.cost_basis,
       lots: lots.map((lot, index) => ({ ...lot, carrying_cents: index ? 19900 : 100 })) } } }, request);
+  });
+
+  it.each([[0.3, 8030], [0, 8000]])("adds the exchange fee of %d EUR that its own entry holds to the cost of the dollar purchase", async (held, carrying_cents) => {
+    const env = await setup();
+    const rows = [activity[0]!, twinConversion("2026-03-02T10:00:00Z", "EUR", 80.3, 100, 0.3), twinOrder("2026-03-02T10:00:01Z", "Buy", "AMD", 1, 100)];
+    for (const id of [9013, 9014, 9015, 9016, 9017, 9018]) env.ledger.delete(id);
+    const [, reference, , isin] = rows[2]!.rows[0]!, numbered = (journal: ReturnType<typeof hand>, number: string) => ({ ...journal, document_number: withDigest("LY:" + number, journal.effective_date, journal.postings, id => id !== 8335) });
+    const fee = (amount: number) => numbered(hand(9013, "2026-03-02", posting(held ? 1550 : 8335, amount), posting(1120, -amount)), "CN-20260302T100000-CONVERSION-EUR-USD");
+    env.ledger.set(9012, { ...hand(9012, "2026-03-02", posting(1550, 80), posting(1120, -80)), document_number: reference!, title: "aktsiad AMD +1" });
+    env.ledger.set(9013, fee(0.3));
+    const lot = { reference: reference!, isin: isin!, quantity: "1", acquired_on: "2026-03-02", carrying_cents };
+    const closed_period = { ...proposal(rows), unrelated_journal_ids: [], offsets: [],
+      links: [{ journal_id: 9012, reference, order_evidence: { evidence_id: "USD-PURCHASES", isin, quantity: "1", investment_cents: 8000 } }],
+      positions: { investment_account: 1550, reporting_method: "efs_micro_abridged_cost", holdings: [{ isin, quantity: "1" }], cost_basis: { ...positions.cost_basis, lots: [lot] } } };
+    const request = base(rows, 919.7), preview = (await env.run({ ...request, closed_period })).payload;
+    expect(preview, JSON.stringify(preview)).toMatchObject({ closed_period: { review_id: expect.any(String), carrying_cents } });
+    await expectHeld(env, { ...closed_period, positions: { ...closed_period.positions, cost_basis: { ...positions.cost_basis, lots: [{ ...lot, carrying_cents: 8015 }] } } }, request);
+    // Another amount is not the fee of this exchange.
+    env.ledger.set(9013, fee(0.31));
+    await expectHeld(env, closed_period, request);
   });
 
   it("explains the reversal, replays recorded FIFO and carries only the surviving purchase into a later sale", async () => {

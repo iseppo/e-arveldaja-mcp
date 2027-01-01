@@ -40,6 +40,8 @@ export function sandboxResultRow<T extends Record<string, unknown>>(row: T): T {
     const f = pool as Record<string, unknown>;
     if (typeof f.conversion_reference === "string") wrapped.pool = { ...f, conversion_reference: sandboxExternalText(f.conversion_reference) };
   }
+  const fee = row.conversion_fee as { purchase_reference?: string } | undefined;
+  if (fee?.purchase_reference !== undefined) wrapped.conversion_fee = { ...fee, purchase_reference: sandboxExternalText(fee.purchase_reference) };
   const provenance = row.fx_provenance;
   if (provenance && typeof provenance === "object" && !Array.isArray(provenance)) {
     const p = provenance as Record<string, unknown>;
@@ -216,7 +218,7 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   reporting_method?: ReportingMethod;
   /** The owner's saved or proposed choice for purchase fees, in plain words. */
   purchase_fee_method?: FeeMethodView;
-  /** `paired_fx_conversion_fee`: of an exchange made for one purchase only. Any other exchange fee is an expense. */
+  /** `paired_fx_conversion_fee`: of an exchange made for one purchase, in USD the part that exchange-fees.ts ties to it. Any other exchange fee is an expense. */
   fee_policy: { trade_fee: "undecided"; paired_fx_conversion_fee: "undecided"; fx_conversion_fee: "expensed"; account: number }
     | { trade_fee: "expensed"; paired_fx_conversion_fee: "expensed"; fx_conversion_fee: "expensed"; account: number; cost_basis: "fee_exclusive" }
     | { trade_fee: "capitalized"; paired_fx_conversion_fee: "capitalized"; fx_conversion_fee: "expensed"; fx_fee_account: number; account: number; cost_basis: "fee_inclusive" };

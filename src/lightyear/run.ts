@@ -14,7 +14,8 @@ import { bindClosedLots, closedAllocationIssue, closedLotsIssue, closedScopeIssu
 import { bankEvidence, investmentAccounts } from "./closed-accounts.js";
 export { investmentAccounts } from "./closed-accounts.js";
 import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
-import { expensedExchangeFees, investmentDebit } from "./trade-planner.js";
+import { dollarExchanges } from "./exchange-fees.js";
+import { exchangeFees, investmentDebit } from "./trade-planner.js";
 import { journalWords, isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { feeMethodAt, savedFeeMethods } from "./fee-method.js";
@@ -134,7 +135,7 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
   const opening = factsOf("lots", scope)[0], sales = new Map(factsOf("sale_cost", scope).map(f => [f.key, f.cost_cents]));
   const buys = orders.filter(({ trade }) => trade.type === "Buy");
   let priced = false;
-  let assigned: Coverage | undefined, cash: Replay | undefined, expensed: Set<string> | undefined;
+  let assigned: Coverage | undefined, cash: Replay | undefined, exchanged: ReturnType<typeof exchangeFees> | undefined;
   const costs = new Map<string, ReturnType<typeof replayPositions>>();
   let income: ReturnType<typeof incomeOf> | undefined;
   return async (journal, direct) => {
@@ -172,10 +173,10 @@ function handHints(source: ReadEvidence, rows: AccountStatementRow[], chart: Acc
         if (opening && amount === undefined) {
           const key = line.accounts_id + "/" + line.accounts_dimensions_id;
           const policy = (day: string) => feeMethodAt(fees, day);
-          expensed ??= expensedExchangeFees(confirmed().groups, orders.map(o => o.trade), rates, policy);
+          exchanged ??= exchangeFees({ entries: confirmed().groups, isInvestment: account => investments.has(account) }, orders.map(o => o.trade), dollarExchanges(orders.map(o => o.trade), extractPoolConversions(all)), rates, policy);
           if (!costs.has(key)) costs.set(key, replayPositions({ investment_account: line.accounts_id, investment_dimension_id: line.accounts_dimensions_id ?? undefined,
             opening, orders, since: start.as_of, through: "9999-12-31", coverage: confirmed(), planned: new Set(orders.map(o => o.trade.reference)),
-            held: new Map(), debitOf: trade => investmentDebit(trade, rates, policy(trade.date) === "efs_micro_abridged_cost", expensed!.has(trade.reference)) }));
+            held: new Map(), debitOf: exchanged.debitOf, exchangeFeeOf: exchanged.exchangeFeeOf }));
           const cost = costs.get(key)!.of(trade.reference);
           if (cost?.ok) amount = cost.basis.carrying_cents;
         }

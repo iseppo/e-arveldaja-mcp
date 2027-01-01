@@ -11,6 +11,7 @@ import { lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow
 import { CostBasisError, COST_METHOD_NAMES, costBasisSchema, decimal, holdingsFromLots, lotsDigest, requireKnownMovements, splitShape, units, validStatementOrder, type CostBasisSummary, type CostMethod } from "./cost-basis.js";
 import { withDealtRates } from "./dealt-rates.js";
 import { extractDistributions } from "./distribution-extraction.js";
+import { dollarExchanges } from "./exchange-fees.js";
 import type { FeePolicy } from "./fee-method.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
 import { LOGGED_POOL_ROLES, type StatementPoolEvent } from "./pool-statement.js";
@@ -200,15 +201,20 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
   return { fifo_eur: cents.fifo / 100, weighted_average_eur: cents.weighted_average / 100, difference_eur: difference / 100 };
 }
 
+/** The entries of the company, and the accounts that can hold its shares. */
+export interface Books { journals: readonly Journal[]; isInvestment(account: number): boolean }
+
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
-async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: FeePolicy, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes, books?: () => Promise<readonly Journal[]>) {
+async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: FeePolicy, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes, books?: () => Promise<Books>) {
   requireKnownMovements(rows);
   const trades = extractTrades(rows).trades.filter(t => !skip.has(t.ticker));
   if (!trades.length) return undefined;
   const first = [...trades].sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime))[0]!;
   if (first.type === "Sell") throw new CostBasisError(`The history starts with a sale (${first.date}), so earlier purchases are missing. Use a statement from the first purchase.`);
   const pool = await preparePool(rows, trades, ecb, frozen);
-  const booked = books && trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0) ? entriesOfPurchases(await books(), trades) : undefined;
+  const exchanges = dollarExchanges(trades, extractPoolConversions(rows));
+  const known = books && (exchanges.linked.length || trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0)) ? await books() : undefined;
+  const booked = known && { isInvestment: known.isInvestment, entries: entriesOfPurchases(known.journals, trades, exchanges, pool.rates) };
   const as_of = dayBefore(period.from);
   const run = async (method: CostMethod) => {
     const simulated = await simulateLightyearBookings({
@@ -228,11 +234,12 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
 }
 
 /**
- * Opening lots at the end of `history.period.to`, computed as if every earlier trade had been booked with this method.
+ * Opening lots at the end of `history.period.to`, computed as if every earlier trade had been booked with this method. Only the fee of a
+ * currency exchange is where `books` hold it, when they hold the purchase.
  * `later` are the rows read for the period to book: a price jump there is a split question too. Those dated before it are in `history`.
  */
 export async function openingFromHistory(history: { rows: AccountStatementRow[]; period: Year }, later: readonly AccountStatementRow[],
-  options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: FeePolicy }, ecb?: EcbRateDeps, frozen?: FrozenFxOutcomes) {
+  options: Pick<Options, "splits" | "no_split_isins"> & { method: CostMethod; reporting_method: FeePolicy }, ecb?: EcbRateDeps, frozen?: FrozenFxOutcomes, books?: () => Promise<Books>) {
   const { splits = [], method, reporting_method } = options;
   const inside = splits.find(split => split.first_day > dayAfter(history.period.to));
   if (inside) {
@@ -242,21 +249,22 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
   const all = [...history.rows, ...later.filter(row => parseLightyearDate(row.date) > history.period.to)].map((row, row_index) => ({ ...row, row_index }));
   refuseUnexplainedSplit(withSplits(all, splits), new Map(all.map(row => [row.row_index, row])), options);
   const { rows } = withDealtRates(withSplits(history.rows, splits));
-  const simulated = await simulatedHistory(rows, history.period, reporting_method, ecb, frozen);
+  const simulated = await simulatedHistory(rows, history.period, reporting_method, ecb, frozen, books);
   const result = await simulated?.run(method);
   if (result && result.pool.usd !== simulated!.pool.closingUsdCents) {
     throw new CostBasisError("The USD left at Lightyear does not match the history's own movements, so the opening holdings cannot be computed from it.");
   }
   const lots = result?.cost_basis!.closing_lots ?? [];
-  // The actual broker leg can differ from consideration (fees or USD carried at cost).
-  const orderBrokerCents = new Map<string, number>();
+  // What each entry of an order, or of the exchange before it, moves on the two accounts. The broker leg can differ from the
+  // consideration (fees or USD carried at cost), and the lot of a purchase can include the fee that the exchange holds.
+  const investmentEntries = new Map<string, { broker: number; investment: number }>();
   for (const order of result?.commands ?? []) {
-    const broker = order.postings.filter(p => isPosting(p, accounts.broker_account));
-    if (order.cost_basis && broker.length === 1)
-      orderBrokerCents.set(order.reference, Math.round(broker[0]!.amount * 100) * (broker[0]!.type === "D" ? 1 : -1));
+    const [broker, investment] = [accounts.broker_account, accounts.investment_account].map(id => order.postings.filter(p => isPosting(p, id))
+      .reduce((sum, p) => sum + Math.round(p.amount * 100) * (p.type === "D" ? 1 : -1), 0)) as [number, number];
+    if (order.cost_basis || investment) investmentEntries.set(order.reference, { broker, investment });
   }
   return {
-    lots, opening_sha256: lotsDigest(lots), fxOutcomes: simulated?.pool.rates ?? {}, orderBrokerCents,
+    lots, opening_sha256: lotsDigest(lots), fxOutcomes: simulated?.pool.rates ?? {}, investmentEntries,
     orderCosts: result?.commands.flatMap(command => command.cost_basis
       ? [{ reference: command.reference, cents: command.cost_basis.carrying_cents }] : []) ?? [],
     holdings: holdingsFromLots(lots).map(({ isin, quantity, carrying_cents }) => ({
@@ -269,7 +277,7 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
 /** Run the booking engine over the whole statement with both methods. Anything it would hold refuses the comparison. */
 export async function compareCostMethods(
   rows: AccountStatementRow[], period: Year | null, options: Options,
-  financialYear: (date: string) => Promise<FinancialYear | undefined>, ecb?: EcbRateDeps, books?: () => Promise<readonly Journal[]>,
+  financialYear: (date: string) => Promise<FinancialYear | undefined>, ecb?: EcbRateDeps, books?: () => Promise<Books>,
 ) {
   const { to, through, reporting_method } = options;
   if (!period) throw new CostBasisError("Use the original account statement with its dates in the file name.");

@@ -33,7 +33,7 @@ beforeEach(() => {
 });
 
 describe("Lightyear explicit purchase fee policy", () => {
-  it.each([micro, fair])("keeps funding, conversion expenses and realised FX unchanged (%s)", async reporting_method => {
+  it.each([micro, fair])("keeps funding and realised FX unchanged, whatever account takes the conversion fee (%s)", async reporting_method => {
     load(trade("10", "OR-EUR", "EUR"), ...conversion("11", 100), trade("11", "OR-PAIR", "USD"),
       trade("12", "OR-HELD", "USD"), ...conversion("13", 80), trade("13", "OR-PART", "USD"));
     const env = tool();
@@ -45,7 +45,8 @@ describe("Lightyear explicit purchase fee policy", () => {
     expect(exec.payload.fee_policy).toMatchObject({ trade_fee: cost ? "capitalized" : "expensed", fx_conversion_fee: "expensed" });
     const posting = (account: number, amount: number, type = "D") => ({ accounts_id: account, amount, type });
     const fee = (amount: number) => cost ? [] : [posting(8335, amount)];
-    const usd = [posting(1550, cost ? 80 : 79.2), ...fee(0.8)], conversionFee = [posting(8335, 0.3), posting(1120, 0.3, "C")];
+    // Each exchange comes right before one purchase, so at cost its fee belongs to that share.
+    const usd = [posting(1550, cost ? 80 : 79.2), ...fee(0.8)], conversionFee = [posting(cost ? 1550 : 8335, 0.3), posting(1120, 0.3, "C")];
     const sorted = (rows: object[]) => [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     expect(env.created.map(j => sorted(j.postings!))).toEqual([
       [posting(1550, cost ? 100 : 99), ...fee(1), posting(1120, 100, "C")],

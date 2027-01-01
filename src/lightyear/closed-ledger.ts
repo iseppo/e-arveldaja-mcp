@@ -5,12 +5,15 @@ import type { AccountScope } from "./account-facts.js";
 import { CostBasisError, units, validStatementOrder } from "./cost-basis.js";
 import type { Coverage } from "./coverage.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { dollarExchanges } from "./exchange-fees.js";
 import { moneyToSafeCents } from "./fx.js";
 import { changedIncomeAmounts } from "./income-deductions.js";
 import { balancedEuroPostings, hasCorrectionMarker, isEurJournal, isPosting } from "./journal-evidence.js";
 import { movementKey } from "./movement-key.js";
 import { baseNumber, claimOf, hasStatementPrefix } from "./numbers.js";
 import { tradeTitle } from "./opening-anomalies.js";
+import { extractTrades } from "./trade-extraction.js";
+import { extractPoolConversions } from "./trade-valuation.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
 
 type Row = AccountStatementRow;
@@ -104,6 +107,18 @@ export function statementIdentities(context: ClosedLedgerContext, wanted: Readon
   if (context.rows.some(row => security(row) && !numbers.has(row.reference)))
     throw new CostBasisError("The original Account Statement must include every securities order up to the reviewed close.");
   return { documents, numbers };
+}
+
+/** The entry of an exchange into dollars that holds its fee as the cost of the purchase right after it, by purchase. */
+export function exchangeFeeEntries({ rows }: ClosedLedgerContext, entries: Iterable<ClosedEntry>) {
+  const { linked } = dollarExchanges(extractTrades([...rows]).trades, extractPoolConversions([...rows])), found = new Map<string, ClosedEntry>();
+  const links = new Map(linked.map(link => [link.conversion.reference, link]));
+  for (const entry of entries) {
+    const claim = claimOf(entry.journal.document_number ?? ""), link = claim?.kind === "movement" ? links.get(claim.key) : undefined;
+    if (link && entry.investment > 0 && entry.investment <= -entry.cash && -entry.cash === link.conversion.fee_eur_cents && entry.day === link.conversion.date &&
+        entry.journal.operation_type === "ENTRY" && !found.has(link.purchase.reference)) found.set(link.purchase.reference, entry);
+  }
+  return found;
 }
 
 /** A bank posting can lack a required dimension. It still cannot be used to

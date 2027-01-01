@@ -11,6 +11,7 @@ import {
 import { roundMoney } from "../money.js";
 import { compareExact, exactAbsDifference, exactAbsDifferenceAtMost, exactDecimal, exactEuroAmount, multiplyExact } from "../money-cents.js";
 import { compareOrder, eventOrder, type PoolOrder } from "./pool-order.js";
+import type { DollarFee } from "./exchange-fees.js";
 import { feeMethodOn, type FeeMethodPlan, type FeePolicy } from "./fee-method.js";
 import { FX_REVIEW_MESSAGES, fxReason, moneyToSafeCents, normalizedCurrency } from "./fx.js";
 import type { LightyearSuppressedWarnings, LyPosting } from "./projection-types.js";
@@ -282,7 +283,11 @@ export interface TradeResultRow {
   /** Realised FX of the pool part (relief − ECB or dealt value). */
   fx_result?: { account: number; amount: number; kind: "gain" | "loss" };
   purchase_fees?: PurchaseFees;
+  conversion_fee?: ConversionFee;
 }
+
+/** Where the fee of an exchange into dollars goes, and the purchase that it was made for. */
+export interface ConversionFee { share_cost_eur?: number; expenses_eur?: number; purchase_reference?: string }
 
 /** The two fees of a purchase and where each goes. The exchange counts only when it was made for this purchase. */
 export interface PurchaseFees { order_fee_eur?: number; order_fee_to?: "share_cost" | "expenses"; exchange_fee_eur?: number; exchange_fee_to?: "share_cost" | "expenses" }
@@ -378,8 +383,10 @@ interface TradesProjectionParams {
   /** The cost of the orders, when it is calculated from the positions. */
   costs?: ReadonlyMap<string, OrderCostBasis>;
   reporting_method?: FeePolicy;
-  /** Purchases whose entry holds the fee of their own exchange in expenses (expensedExchangeFees). Only a calculation of booked ones has them. */
+  /** Purchases whose entry holds the fee of their own exchange in expenses (exchangeFees). Only a calculation of booked ones has them. */
   expensed?: ReadonlySet<string>;
+  /** The fees of exchanges into dollars that were made for one purchase, by purchase. */
+  dollarFees?: ReadonlyMap<string, DollarFee>;
   trades: InvestmentTrade[];
   gainsMap: ReadonlyMap<string, CapitalGainsRow>;
 
@@ -421,6 +428,8 @@ function conversionPlannedRows(
 ): PlacedRow[] {
   const rows: PlacedRow[] = [];
   const brokerDim = params.broker_dimension_id ? { accounts_dimensions_id: params.broker_dimension_id } : {};
+  const investmentDim = params.investment_dimension_id ? { accounts_dimensions_id: params.investment_dimension_id } : {};
+  const feeOf = new Map([...params.dollarFees?.values() ?? []].map(fee => [fee.conversion.reference, fee]));
   const cents = (value: number) => value / 100;
   for (const conversion of params.conversions ?? []) {
     const base = { reference: conversion.reference, ticker: "", type: "Conversion", date: conversion.date };
@@ -434,7 +443,10 @@ function conversionPlannedRows(
     }
     const into = conversion.usd_cents > 0, kind = into ? "conversion_in" as const : "conversion_out" as const;
     const postings: LyPosting[] = [];
-    if (conversion.fee_eur_cents > 0) postings.push({ accounts_id: params.feeAccount, type: "D", amount: cents(conversion.fee_eur_cents) });
+    const link = feeOf.get(conversion.reference), inCost = link?.in_cost ?? 0, spent = conversion.fee_eur_cents - inCost;
+    // The share would not have been bought without this exchange, so at cost its fee belongs to the share (RTJ 3). The dollars stay unpaired.
+    if (inCost > 0) postings.push({ accounts_id: params.investment_account, ...investmentDim, type: "D", amount: cents(inCost) });
+    if (spent > 0) postings.push({ accounts_id: params.feeAccount, type: "D", amount: cents(spent) });
     if (valuation.fx_eur_cents > 0) postings.push({ accounts_id: params.fxAccount, type: "D", amount: cents(valuation.fx_eur_cents) });
     if (valuation.fx_eur_cents < 0) postings.push({ accounts_id: params.fxAccount, type: "C", amount: cents(-valuation.fx_eur_cents) });
     if (valuation.broker_net_cents > 0) postings.push({ accounts_id: params.broker_account, ...brokerDim, type: "D", amount: cents(valuation.broker_net_cents) });
@@ -450,6 +462,7 @@ function conversionPlannedRows(
         pool_usd: cents(conversion.usd_cents), pool_eur: cents(valuation.pool_eur_cents), ...(into ? {} : { relief_eur: cents(-valuation.pool_eur_cents) }),
       },
       ...(fxResult ? { fx_result: fxResult } : {}),
+      ...(into && conversion.fee_eur_cents > 0 ? { conversion_fee: { ...(inCost > 0 ? { share_cost_eur: cents(inCost) } : {}), ...(spent > 0 ? { expenses_eur: cents(spent) } : {}), ...(link ? { purchase_reference: link.purchase.reference } : {}) } } : {}),
     };
     const poolRecord = stripUndefinedDeep({
       kind, usd_cents: conversion.usd_cents, eur_cents: conversion.eur_cents,
@@ -466,7 +479,7 @@ function conversionPlannedRows(
       auditSummary: into ? `Lightyear EUR→USD conversion: ${usdText} kept at ${cents(valuation.pool_eur_cents)} EUR`
         : `Lightyear USD→EUR conversion: ${usdText} relieved at ${cents(-valuation.pool_eur_cents)} EUR, FX ${cents(-valuation.fx_eur_cents)} EUR`,
       auditDetails: { effective_date: conversion.date, type: "Conversion", pool: poolRecord, postings: postings.map(p => ({ accounts_id: p.accounts_id, type: p.type, amount: p.amount })) },
-      reviewProjection: stripUndefinedDeep({ ...base, eur_amount: resultRow.eur_amount, pool: poolRecord }) as PlanRecord,
+      reviewProjection: stripUndefinedDeep({ ...base, eur_amount: resultRow.eur_amount, pool: poolRecord, conversion_fee: resultRow.conversion_fee }) as PlanRecord,
       pool: poolRecord,
     };
     push({ kind: "command", command });
@@ -586,6 +599,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
         planned.push({ kind: "command", command: commands[commands.length - 1]! });
         continue;
       }
+      const exchange = params.dollarFees?.get(trade.reference);
       // The broker leg reverses sign if the confirmed carrying value is negative.
       postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: cents(capitalize ? valuation.total_eur_cents : valuation.investment_eur_cents) });
       if (!capitalize && valuation.fee_eur_cents > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: cents(valuation.fee_eur_cents) });
@@ -610,7 +624,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
           fx_rate_text: fxRateText,
         },
         ...(fxResult ? { fx_result: fxResult } : {}),
-        ...purchaseFees(cents(valuation.fee_eur_cents), capitalize),
+        ...purchaseFees(cents(valuation.fee_eur_cents), capitalize, cents(exchange?.in_cost || exchange?.cents || 0), !!exchange?.in_cost),
       };
       const poolRecord = {
         kind: "buy_relief",

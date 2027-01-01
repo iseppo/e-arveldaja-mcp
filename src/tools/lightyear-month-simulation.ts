@@ -183,6 +183,8 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
     opening: { as_of, usd_cents, eur_cents: usd_carrying_eur_cents, rate: "1" },
     opening_lots: { method, as_of, lots, reconciliation_id: "SIMULATION" },
     reporting_method: policy, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
+    // Entries keep the exchange fee where they have it.
+    booked: { entries: comparison.coverage.groups, isInvestment: account => account === resolved.investment_account },
   });
   return {
     ...simulationPage({ ...reading, activity: { ...reading.activity, rows } }, { ...options, accounts: resolved },

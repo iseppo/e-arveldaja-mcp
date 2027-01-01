@@ -25,8 +25,10 @@ import type { LyPosting } from "./projection-types.js";
 import type { Replay } from "./replay.js";
 import { runOver } from "./run.js";
 import { extractTrades } from "./trade-extraction.js";
-import { entriesOfPurchases, planLightyearTrades, type BookedEntry } from "./trade-planner.js";
+import { dollarExchanges } from "./exchange-fees.js";
+import { entriesOfPurchases, planLightyearTrades, type BookedEntries } from "./trade-planner.js";
 import type { TradesProjection } from "./trade-projection.js";
+import { extractPoolConversions, usdRates } from "./trade-valuation.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
 
 /** HTTP client that refuses every non-GET request before it is sent. */
@@ -153,8 +155,8 @@ export interface SimulateBookingsParams {
   /** Confirmed positions instead of the broker's gains, as in book_lightyear_trades. */
   opening_lots?: Opening;
   reporting_method?: FeePolicy;
-  /** What the books hold of these purchases. It decides only how an exchange fee was booked. */
-  booked?: readonly BookedEntry[];
+  /** What the books hold of these purchases and exchanges. It decides only how an exchange fee was booked. */
+  booked?: BookedEntries;
 }
 
 /** The booking planners over `rows` from an asserted start. Income first, as the owner books it, then trades and conversions beside it. */
@@ -235,8 +237,8 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
     // Rows without a valid timestamp stay in: the production checks refuse them (unplaceable).
     return day === null || (day > opening.as_of && day <= params.to);
   });
-  const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv), { trades } = extractTrades(rows);
-  if (!params.reportingMethod && trades.some(trade => !trade.cash_equivalent && (trade.type === "Buy" ? trade.fee_eur > 0 || trade.fx_fee_eur > 0 : gainsRows !== null)))
+  const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv), { trades } = extractTrades(rows), exchanges = dollarExchanges(trades, extractPoolConversions(rows));
+  if (!params.reportingMethod && (exchanges.linked.length || trades.some(trade => !trade.cash_equivalent && (trade.type === "Buy" ? trade.fee_eur > 0 || trade.fx_fee_eur > 0 : gainsRows !== null))))
     throw new CostBasisError("Pass --reporting-method: efs_micro_abridged_cost (purchase fee into the share's cost) or efs_fair_value (into expenses).");
   const replayFrom = addUtcDays(opening.as_of, 1);
   // The export's own coverage, never the replay/report bounds (rr-lightyear #1): the declared period, else
@@ -251,9 +253,11 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   // Rows never prove where the export ends: without a declared period the end is unknown, so a gap.
   const coversReplay = Boolean(params.statementPeriod) && coverageFrom <= replayFrom && coverageTo >= params.to;
 
+  const booked = params.books && { isInvestment: (account: number) => account === accounts.investment_account,
+    entries: entriesOfPurchases(params.books, trades, exchanges, await usdRates(rows, params.ecb)) };
   const { journals, reviews, warnings, replay } = await simulateLightyearBookings({
     rows, gainsRows, lightyearAccount: params.lightyearAccount, opening, accounts, period, ecb: params.ecb, chart: params.chart,
-    ...(params.reportingMethod ? { reporting_method: params.reportingMethod } : {}), ...(params.books ? { booked: entriesOfPurchases(params.books, trades) } : {}),
+    ...(params.reportingMethod ? { reporting_method: params.reportingMethod } : {}), ...(booked ? { booked } : {}),
   });
 
   // 3. Month ends: the replayed pool and its ECB value.

@@ -48,6 +48,8 @@ interface PositionInput {
   orders: ReadonlyArray<{ trade: InvestmentTrade; row: AccountStatementRow }>;
   /** EUR cents that a purchase adds to the investment account. Undefined when they are not known. */
   debitOf(trade: InvestmentTrade): number | undefined;
+  /** EUR cents of a purchase's exchange fee that another entry adds to the investment account, or why they are not known. */
+  exchangeFeeOf?(trade: InvestmentTrade): number | string;
   coverage: Pick<Coverage, "of" | "groups"> & Partial<Pick<Coverage, "ledger" | "unsettled" | "monthlyOf">>;
   planned: ReadonlySet<string>;
   /** Why an order cannot be booked, whatever is before it. */
@@ -132,9 +134,10 @@ export function replayPositions(input: PositionInput): Positions {
       if (!source || trade.date <= as_of) continue;
       if (isOdd) { block("Check its quantity, price and fee against the original statement."); continue; }
       if (isBuy) {
-        if (!cents || cents <= 0) { block(reconcile); continue; }
+        const fee = input.exchangeFeeOf?.(trade) ?? 0;
+        if (!cents || cents <= 0 || typeof fee === "string") { block(typeof fee === "string" ? fee : reconcile); continue; }
         acquired.set(reference, trade.datetime);
-        add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents });
+        add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents + fee });
       } else if (before === undefined) {
         const relief = relieve(isin, quantityOf(row));
         if (typeof relief === "string") { block(relief); continue; }
@@ -167,8 +170,9 @@ export function replayPositions(input: PositionInput): Positions {
     if (isOdd) { stop(`Check order identity, price, quantity and fees on statement row ${(row.file_row ?? row.row_index) + 2}.`); continue; }
     if (seconds.get(isin + trade.datetime)! > 1) { stop("Two orders in one security have the same second. Book them by hand, identify them with own_entries and confirm the ordered lots with cost_basis after that day."); continue; }
     if (isBuy) {
-      const cents = input.debitOf(trade);
-      if (!cents || cents <= 0) { stop("Check the purchase amount."); continue; }
+      const debit = input.debitOf(trade), fee = input.exchangeFeeOf?.(trade) ?? 0;
+      if (!debit || debit <= 0 || typeof fee === "string") { stop(typeof fee === "string" ? fee : "Check the purchase amount."); continue; }
+      const cents = debit + fee;
       add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents });
       costs.set(reference, { ok: true, basis: { ...source, quantity: decimal(units(quantityOf(row))), carrying_cents: cents, allocations: [] } });
     } else {

@@ -118,7 +118,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const mixedFile = statementFile(folder, "2026-02-01_2026-02-28", [
       row("10/02/2026 11:15:16", "OR-FIRST", "AMD", "US0079031078", "Buy", "1", "EUR", "10", "10.50", "", "0.50", "10", "0"),
       row("11/02/2026 10:00:00", "OR-CASH", "BRICEKSP", "IE000GWTNRJ7", "Buy", "1", "EUR", "1", "1", "", "0", "1", "0"),
-      row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "EUR", "0", "-50.50", "1.188119", "0", "-50.50", "0"),
+      row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "EUR", "0", "-50.80", "1.188119", "0.30", "-50.50", "0"),
       row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "USD", "0", "60", "0.841667", "0", "60", "0"),
       row("12/02/2026 15:00:01", "OR-USD", "NVDA", "US67066G1040", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
       row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "EUR", "0", "-58.50", "0.859107", "0.30", "-58.20", "0"),
@@ -143,6 +143,15 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     ]);
     trades("free order with the fee of its own exchange", await dryRun("book_lightyear_trades",
       { ...TRADE_ACCOUNTS, reporting_method: "efs_micro_abridged_cost", file_path: poundsFile }, { pool: [poolOpening(0, 0, "1.2", "2026-01-31")] }));
+
+    // More dollars than the purchase took: one part of the fee is its cost, the rest an expense.
+    const dollarsFile = statementFile(folder, "2026-02-01_2026-02-28", [
+      row("13/02/2026 15:00:00", "CN-USD2", "", "", "Conversion", "0", "EUR", "0", "-75.30", "1.2", "0.30", "-75", "0"),
+      row("13/02/2026 15:00:00", "CN-USD2", "", "", "Conversion", "0", "USD", "0", "90", "0.833333", "0", "90", "0"),
+      row("13/02/2026 15:00:01", "OR-USD2", "NVDA", "US67066G1040", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
+    ]);
+    trades("dollars exchanged for one purchase", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_micro_abridged_cost", file_path: dollarsFile }, { pool: [poolOpening(0, 0, "1.2", "2026-01-31")], fetch: rateFetch("1.2") }));
 
     // A USD→EUR conversion with no fee and no FX needs no entry.
     const journalFreeFile = statementFile(folder, "2026-01-01_2026-01-31", [

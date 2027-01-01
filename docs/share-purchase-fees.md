@@ -42,7 +42,7 @@ If you sell part of a holding at cost, the same share of the fee leaves with it.
 - Material errors from earlier years are corrected retrospectively. Small amounts may be immaterial, but that is for you and your accountant to decide.
 - Moving to another type of report can change the method. A change of method is normally applied retrospectively too, not just from a convenient date.
 
-The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit. Fees for exchanging euros into dollars are shown separately and are not counted as a mismatch.
+The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit. If your shares are kept at cost, this includes the fee for a dollar exchange that was made for one purchase but is in expenses. Other dollar exchange fees are shown separately and are not a mismatch. If an entry does not show whether the exchange was made for one purchase, the check says so.
 
 ## Currency exchange fee when buying foreign shares
 
@@ -51,12 +51,18 @@ The guideline defines a transaction cost as an unavoidable cost that **would not
 | What happened | At cost | At fair value |
 |---|---|---|
 | Euros were exchanged as part of this share order, and the exchange would not have happened without it | Into the share's price, like the broker's fee | Into expenses |
-| You exchanged euros in advance and kept a dollar balance, or paid from dollars you already had | Into expenses. The fee cannot be tied to one purchase | Into expenses |
+| You exchanged euros in advance and kept a dollar balance | Into expenses. The fee cannot be tied to one purchase | Into expenses |
 | The exchange rate moved between exchanging and buying, or differs from the official rate | Exchange gain or loss, not a fee | Exchange gain or loss |
 
 Treat all purchases the same way.
 
-**What the Lightyear tools do.** When the statement shows an exchange that belongs to one purchase, for example pounds for a British share, its fee follows the table. Dollars are different: the tools keep one dollar balance and pay every dollar purchase from it. An exchange into dollars is therefore never tied to one purchase, and its fee goes into expenses. Entries already booked stay as they are.
+**What the Lightyear tools do.** When the statement shows an exchange that belongs to one purchase, for example pounds for a British share, its fee follows the table. Entries already booked stay as they are.
+
+**Dollars.** The tools keep one dollar balance and pay every dollar purchase from it. Lightyear still makes the exchange for a particular order: it happens in the same second as the purchase or one second before it. The fee belongs to that purchase when exactly one dollar share purchase follows the exchange that closely and no other exchange does. The amounts do not have to match, because Lightyear often exchanges only the missing dollars. If you exchanged more than the purchase took, only that part of the fee goes into the share's price.
+
+For example, you exchange euros for $300 with a €0.90 fee and buy $200 of shares in the same second. At cost, €0.60 goes into the share's price and €0.30 into expenses.
+
+In every other case the dollar exchange fee is an expense: an exchange at another time, one before two purchases, selling dollars, or moving dollars into a cash fund. The preview shows each fee and where it goes.
 
 ## When to ask your accountant
 
