@@ -4475,6 +4475,33 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     expect(patch).toHaveBeenCalledTimes(1);
   });
 
+  it("a journal that differs as an exchange rate can is bound to the CAMT digest and worded as not yet confirmed", async () => {
+    const booked = (id: number, amount: number) => ({ ...bookedTransfer, id, operation_type: "TRANSACTION", operations_id: 70 + id, postings: [
+      { accounts_id: 1020, accounts_dimensions_id: 100, type: "C", amount }, { accounts_id: 1020, accounts_dimensions_id: 200, type: "D", amount },
+    ] });
+    const { api, call, patch } = camtHarness();
+    const rows = await api.transactions.listAll() as Array<Record<string, unknown>>;
+    api.transactions.listAll.mockResolvedValue([...rows, ...[79, 80].map(id => ({
+      id, status: "CONFIRMED", is_deleted: false, type: "D", date: bookedTransfer.effective_date, amount: 540, base_amount: 500,
+      cl_currencies_id: "USD", accounts_dimensions_id: 200,
+    }))]);
+    api.journals.listAllWithPostings.mockResolvedValue([booked(9, 500.05)]);
+    const first = await call() as { camt_review_digest?: string; warnings?: string[]; exchange_differing_journal_ids?: number[] };
+    expect(first.exchange_differing_journal_ids).toEqual([9]);
+    // Nothing is confirmed yet, so the warning must not say it is.
+    expect(first.warnings?.join(" ")).toContain("confirming books it twice");
+    expect(first.warnings?.join(" ")).not.toContain("now booked twice");
+    expect(first.camt_review_digest).toBeDefined();
+    // Another such journal appeared after the review: the owner has not seen it.
+    api.journals.listAllWithPostings.mockResolvedValue([booked(9, 500.05), booked(10, 500.04)]);
+    const second = await call(first.camt_review_digest);
+    expect(patch).not.toHaveBeenCalled();
+    expect(second.camt_review_digest).toBeDefined();
+    expect(second.camt_review_digest).not.toBe(first.camt_review_digest);
+    await call(second.camt_review_digest);
+    expect(patch).toHaveBeenCalledTimes(1);
+  });
+
   it("binds a CAMT digest to the bank map when the other bank uses a different GL", async () => {
     const { api, call, patch } = camtHarness([{ ...args.distributions[0]!, related_id: 1030 }]);
     api.journals.listAllWithPostings.mockResolvedValue([]);

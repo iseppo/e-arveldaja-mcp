@@ -999,7 +999,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountExtra.exchange_differing_journal_ids = exchangeJournalIds;
           interAccountWarnings.push(
             `POSSIBLE duplicate: journal(s) ${exchangeJournalIds.join(", ")} already move a close EUR amount between these bank accounts, ` +
-            "and one side is in another currency, so the two banks can state different EUR values. If this is the same transfer, it is now booked twice: compare both statements, and invalidate this transaction after the owner approves.",
+            "and one side is in another currency, so the two banks can state different EUR values. If this is the same transfer, confirming books it twice: compare both statements. If this row was confirmed, invalidate it after the owner approves.",
           );
         }
         if (suspects.length > 0) {
@@ -1106,7 +1106,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             ...(camt_review_digest ? { camtReviewDigest: camt_review_digest } : {}),
             ...(camtScanSnapshot ? { camtScanSnapshot } : {}),
             ...(camtBankMap ? { camtBankMap } : {}),
-            ...(feeJournalIds.length > 0 ? { camtReviewedJournalIds: feeJournalIds } : {}),
+            ...(feeJournalIds.length + exchangeJournalIds.length > 0
+              ? { camtReviewedJournalIds: [...new Set([...feeJournalIds, ...exchangeJournalIds])].sort((a, b) => a - b) } : {}),
             ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
             ...(requestedInvoiceClient ? { requestedInvoiceClient, reassignClientToInvoice: replace_client === true } : {}),
             // A replaced client is bound: register only while the approved client is still on the row.
