@@ -427,11 +427,11 @@ const WORKFLOWS: WorkflowGuide[] = [
     next_actions: [{
       tool: "month_end_close_checklist",
       args: { month: "<YYYY-MM>" },
-      why: "Check drafts for each calendar month of the period before reading the reports.",
+      why: "Check the reporting month once before reading the reports. It also counts drafts from earlier months.",
     }, {
       tool: "run_accounting_report",
       args: { report: "month_end", month: "<YYYY-MM>" },
-      why: "Check drafts for each calendar month of the period before reading the reports.",
+      why: "Check the reporting month once before reading the reports. It also counts drafts from earlier months.",
       unless_tool: "month_end_close_checklist",
     }],
     keywords: ["overview", "dashboard", "report", "balance", "profit", "loss", "aging", "financial", "saldo", "saldot", "bilanss", "kasumiaruanne", "ülevaade"],

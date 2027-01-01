@@ -53,7 +53,7 @@ describe.each(["standard", "guided", "guided-sales", "full"] as const)("inbox an
     const body = render("month-end", "2026-01");
     const checklist = body.split("## Step 1:")[1]!.split("## Step 2:")[0]!;
     expect(checklist).toMatch(/each earlier month back to the last close.*previous calendar year.*drafts_before_last_close.*block the close too/);
-    expect(body).toMatch(/earlier_draft_records.*drafts before `open_from`.*HAS BLOCKERS.*ready_to_close: true/);
+    expect(body).toMatch(/earlier_draft_records.*drafts_before_last_close.*open_from.*HAS BLOCKERS.*ready_to_close: true/);
     expect(body).toContain("the verified fiscal-year start");
     expect(body).not.toContain("`date_from`: YYYY-01-01");
     if (toolProfile.startsWith("guided")) {
