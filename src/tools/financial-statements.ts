@@ -13,6 +13,7 @@ import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalanceProgress, type Cutoff } from "../reporting/invoice-cutoff.js";
+import { forgetVerifiedDetails } from "../reporting/verified-details.js";
 import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
 import { reviewDocuments, type DocumentReview } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
@@ -926,10 +927,11 @@ export function registerFinancialStatementTools(
     {
       month: z.string().regex(monthRegex, "Expected YYYY-MM").refine(v => parseStrictMonth(v) !== undefined, "Expected a real calendar month (YYYY-MM)").describe("Month to check (YYYY-MM, e.g. 2026-02)"),
       ...documentPageSchema,
-      fresh: z.boolean().optional().describe("The checklist always refreshes active-connection records, including attachment links."),
+      fresh: z.boolean().optional().describe("The checklist always refreshes active-connection records, including attachment links. Pass true to also verify every payment again."),
     },
     { ...readOnly, title: "Month-End Close Checklist" },
-    async ({ month, document_offset, document_source }) => {
+    async ({ month, document_offset, document_source, fresh }) => {
+      if (fresh) forgetVerifiedDetails();
       const cacheClear = clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() });
       const { scan, extras, warnings, dividendShaped, payrollRoutes } = await loadMonthEndScan(api, month, enableSales,
         enableAnnualReport ? "standard" : "off", undefined, { offset: document_offset, source: document_source });

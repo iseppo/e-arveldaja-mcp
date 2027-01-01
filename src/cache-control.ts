@@ -72,7 +72,7 @@ export function registerCacheControlTool(
     async ({ scope }) => {
       const requestedScope = scope ?? "active_connection";
       const activeConnectionIndex = options.getActiveConnectionIndex();
-      forgetVerifiedDetails(requestedScope === "all");
+      const storeDeleted = forgetVerifiedDetails(requestedScope === "all");
       const result = requestedScope === "all" || activeConnectionIndex === undefined
         ? clearRuntimeCaches()
         : clearRuntimeCaches({ connectionIndex: activeConnectionIndex });
@@ -84,6 +84,7 @@ export function registerCacheControlTool(
             message: result.message,
             requested_scope: requestedScope,
             scope: result.scope,
+            ...(!storeDeleted && { warning: "The file of verified payments could not be deleted. This server ignores it. Delete the verified-payments folder in the config directory before the next start." }),
             ...(result.connection_index !== undefined && { connection_index: result.connection_index }),
             ...(requestedScope === "active_connection" && activeConnectionIndex === undefined && {
               active_connection_available: false,

@@ -2,9 +2,9 @@
   "profile": "custom",
   "measurement": {
     "toolCount": 87,
-    "toolsListBytes": 120565,
+    "toolsListBytes": 120611,
     "descriptionsBytes": 17678,
-    "inputSchemasBytes": 81996,
+    "inputSchemasBytes": 82042,
     "largestTool": {
       "name": "import_wise_transactions",
       "bytes": 9675
@@ -3219,7 +3219,7 @@
             "type": "string"
           },
           "fresh": {
-            "description": "The checklist always refreshes active-connection records, including attachment links.",
+            "description": "The checklist always refreshes active-connection records, including attachment links. Pass true to also verify every payment again.",
             "type": "boolean"
           },
           "month": {

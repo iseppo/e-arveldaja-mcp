@@ -172,7 +172,7 @@ describe("run_accounting_report façade", () => {
     }
     const day = "2022-05-04";
     /** `restarted`: a new server over the same books and config folder. */
-    async function connect(postingIds = true, restarted = false) {
+    async function connect(postingIds = true, restarted = false, toolProfile: "guided" | "standard" = "guided") {
       resetApiCaches();
       if (!restarted) forgetVerifiedDetails();
       const headers = Array.from({ length: 250 }, (_, i) => ({
@@ -207,7 +207,7 @@ describe("run_accounting_report façade", () => {
       const { server } = await createMcpServer({
         configs: [{ name: "fixture", config: { apiKeyId: "fixture", apiPublicValue: "public-fixture",
           apiPassword: "synthetic-only", baseUrl: "https://demo-rmp-api.rik.ee/v1" } }],
-        setupInfo: TOOL_SURFACE_SETUP_INFO, toolProfile: "guided", connect: false,
+        setupInfo: TOOL_SURFACE_SETUP_INFO, toolProfile, connect: false,
       });
       const client = new Client({ name: "request-count", version: "1" });
       const pace = vi.spyOn(RequestPace.prototype, "reserve").mockReturnValue(0);
@@ -259,11 +259,11 @@ describe("run_accounting_report façade", () => {
       return existsSync(dir) ? readdirSync(dir).map(name => join(dir, name)) : [];
     };
     /** Verify May, then start a new server over the same books. */
-    async function restartAfterMay() {
+    async function restartAfterMay(toolProfile?: "standard") {
       const before = await connect();
       await before.finish(may);
       await before.close();
-      return connect(true, true);
+      return connect(true, true, toolProfile);
     }
     it("keeps verified payments over a restart, in one private file without names", async () => {
       const s = await restartAfterMay();
@@ -311,6 +311,29 @@ describe("run_accounting_report façade", () => {
         chmodSync(dir, 0o500);
         expect((await s.call({ ...june, fresh: true })).details).toHaveLength(100);
       } finally { chmodSync(dir, 0o700); await s.close(); warn.mockRestore(); }
+    });
+    it("fresh on the month-end checklist forgets the saved payments too", async () => {
+      const s = await restartAfterMay("standard");
+      try {
+        const [file] = storeFiles();
+        s.headers.splice(60);
+        s.lists["/journals"]!.splice(61);
+        const args = { month: "2022-06" };
+        expect((await s.call(args, "month_end_close_checklist")).details).toEqual([]);
+        expect((await s.call({ ...args, fresh: true }, "month_end_close_checklist")).details).toHaveLength(60);
+        expect(storeFiles()).toEqual([file]);
+      } finally { await s.close(); }
+    });
+    it("ignores rows another server saved after fresh, and deletes its interrupted writes", async () => {
+      const s = await restartAfterMay();
+      try {
+        const [file] = storeFiles(), saved = readFileSync(file!, "utf8");
+        writeFileSync(file + ".tmp-1-ab", saved, { mode: 0o600 });
+        forgetVerifiedDetails();
+        expect(storeFiles()).toEqual([]);
+        writeFileSync(file!, saved, { mode: 0o600 });
+        expect((await s.call(june)).details).toHaveLength(100);
+      } finally { await s.close(); }
     });
     it("reads every payment again after 90 days", async () => {
       const s = await restartAfterMay();

@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 312122,
+    "toolsListBytes": 312168,
     "descriptionsBytes": 37843,
-    "inputSchemasBytes": 237297,
+    "inputSchemasBytes": 237343,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21312
@@ -4612,7 +4612,7 @@
             "type": "string"
           },
           "fresh": {
-            "description": "The checklist always refreshes active-connection records, including attachment links.",
+            "description": "The checklist always refreshes active-connection records, including attachment links. Pass true to also verify every payment again.",
             "type": "boolean"
           },
           "month": {

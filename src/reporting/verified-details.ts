@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { getBundleRecordIdentity } from "../accounting-rules.js";
 import { getGlobalConfigDir, isSecurePrivateFile, writePrivateFile } from "../config.js";
@@ -31,8 +31,11 @@ const maxAgeDays = 90;
 interface Row { evidence: string; json: string; bytes: number; day: string }
 interface Memory { identity: string; bytes: number; rows: Map<string, Row>; unsaved: boolean }
 let memories = new WeakMap<ApiContext["transactions"], Memory>();
-/** Files that should have been deleted but could not be: never read, only replaced. */
+/** Forgotten files. Another server may write one again, or it could not be deleted: this process only replaces them. */
 const discarded = new Set<string>();
+/** What a balance check uses. Names, titles and document numbers are not kept. */
+const keptFields = ["id", "accounts_id", "accounts_dimensions_id", "relation_table", "relation_id", "amount", "base_amount",
+  "currency_rate", "cl_currencies_id", "clients_id", "is_deleted"];
 
 /** Verified on a day that is neither in the future nor too long ago. */
 const isCurrent = (day: unknown) => typeof day === "string" && isStrictDate(day) &&
@@ -41,25 +44,39 @@ const onDisk = () => process.env.EARVELDAJA_DISABLE_VERIFIED_STORE !== "1";
 const storeDir = () => resolve(getGlobalConfigDir(), "verified-payments");
 const storeFile = (identity: string) => resolve(storeDir(), createHash("sha256").update(identity).digest("hex") + ".json");
 
-/** For clear_cache and an explicit `fresh`: read every detail again, of the active company or of all. */
-export function forgetVerifiedDetails(all = false): void {
+/**
+ * For clear_cache and an explicit `fresh`: read every detail again, of the active company or of all.
+ * Returns false when a file could not be deleted. This server then ignores it, a later one may not.
+ */
+export function forgetVerifiedDetails(all = false): boolean {
   memories = new WeakMap();
-  let files = [storeFile(getBundleRecordIdentity().stableIdentity)];
-  if (all) {
-    try {
-      files = readdirSync(storeDir()).filter(name => /^[0-9a-f]{64}\.json$/.test(name)).map(name => resolve(storeDir(), name));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") reportStore("list", error);
-    }
+  // A file written before the company was known carries the connection's own identity.
+  const own = getBundleRecordIdentity().acceptedIdentities.map(storeFile);
+  for (const file of own) discarded.add(file);
+  let names: string[];
+  try {
+    names = readdirSync(storeDir());
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    reportStore("list", error);
+    return false;
   }
-  for (const file of files) {
+  let deleted = true;
+  for (const name of names) {
+    // An interrupted write can leave a temporary file beside the store.
+    const store = /^([0-9a-f]{64}\.json)(\.tmp-.*)?$/.exec(name)?.[1];
+    if (!store) continue;
+    const file = resolve(storeDir(), store);
+    if (!all && !own.includes(file)) continue;
+    discarded.add(file);
     try {
-      rmSync(file, { force: true });
+      rmSync(resolve(storeDir(), name), { force: true });
     } catch (error) {
-      discarded.add(file);
+      deleted = false;
       reportStore("delete", error);
     }
   }
+  return deleted;
 }
 
 function reportStore(action: string, error: unknown): void {
@@ -75,10 +92,13 @@ function validValue(key: string, value: unknown): boolean {
     : value.every(isId);
 }
 
+/** Windows has no group or other permission bits: there the user's own profile folder protects the file. */
+const isPrivate = (file: string) => process.platform === "win32" ? lstatSync(file).isFile() : isSecurePrivateFile(file, "verified payment store");
+
 function readStore(identity: string): Map<string, Row> {
   const rows = new Map<string, Row>();
   const file = storeFile(identity);
-  if (!onDisk() || discarded.has(file) || !existsSync(file) || !isSecurePrivateFile(file, "verified payment store")) return rows;
+  if (!onDisk() || discarded.has(file) || !existsSync(file) || !isPrivate(file)) return rows;
   try {
     if (statSync(file).size > 2 * maxBytes) throw new Error("too large");
     const stored: unknown = JSON.parse(readFileSync(file, "utf8"));
@@ -158,14 +178,15 @@ export function recallDetail<T>(connection: ApiContext["transactions"], key: str
 export function rememberDetail(connection: ApiContext["transactions"], key: string, evidence: string | undefined, value: unknown[]): void {
   if (!evidence) return;
   const memory = open(connection);
-  // Names and titles are not needed to verify a balance, so they are not kept.
-  const json = JSON.stringify(value, (name, field: unknown) => name === "client_name" || name === "journals_title" ? undefined : field);
+  const json = JSON.stringify(value, keptFields);
   const bytes = Buffer.byteLength(json) + key.length + 128;
-  if (memory.bytes + bytes > maxBytes) {
-    memory.bytes = 0;
-    memory.rows.clear();
-  }
   memory.bytes += bytes - (memory.rows.get(key)?.bytes ?? 0);
+  memory.rows.delete(key);
+  for (const [oldest, row] of memory.rows) {
+    if (memory.bytes <= maxBytes) break;
+    memory.rows.delete(oldest);
+    memory.bytes -= row.bytes;
+  }
   memory.rows.set(key, { evidence, json, bytes, day: todayInTallinn() });
   memory.unsaved = true;
 }
