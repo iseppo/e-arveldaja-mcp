@@ -152,7 +152,7 @@ Use decimal points and optional US thousands separators. Request a corrected exp
 
 Call `parse_lightyear_capital_gains { "file_path": "<capital_gains_path>" }` or use `file_ref`. If filename-based `method` is null, ask which export method the owner chose. Pass `capital_gains_method` when booking. Never guess.
 - Use gains-file costs only if they match the books and purchase fees are expensed. Otherwise reconcile the affected holdings.
-- Name-resolved defaults are **gain → 8330** "Income from stocks and shares" (Estonian: "Tulu aktsiatelt ja osadelt") and **loss and expensed Buy/Sell fees → 8335** "Kulu aktsiatelt ja osadelt". Override via `gain_loss_account`, `loss_account` or `fee_account`. Verify `fee_policy`. Monthly cost-method purchases capitalise direct fees.
+- Name-resolved defaults are **gain → 8330** "Income from stocks and shares" (Estonian: "Tulu aktsiatelt ja osadelt") and **loss and expensed Buy/Sell fees → 8335** "Expense from stocks and shares" (Estonian: "Kulu aktsiatelt ja osadelt"). Override via `gain_loss_account`, `loss_account` or `fee_account`. Verify `fee_policy`. Monthly cost-method purchases capitalise direct fees.
 
 ### Step 3: Preview analytical weighted-average-cost (WAC) estimate
 

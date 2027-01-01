@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 271561,
+    "toolsListBytes": 271606,
     "descriptionsBytes": 32904,
-    "inputSchemasBytes": 205605,
+    "inputSchemasBytes": 205650,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -4715,7 +4715,7 @@
             "type": "string"
           },
           "restricted_reserve_accounts": {
-            "description": "Accounts whose balances ÄS § 157 lg 3 makes non-distributable (net assets must stay at least equal to share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed, PLUS share-premium accounts ('Ülekurss' / 'Share premium', equity) and the standard 2920 when it is an equity account (share premium may only cover losses or fund a bonus issue, ÄS § 155 lg 2 / § 225 lg 2); only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK).",
+            "description": "Accounts whose balances ÄS § 157 lg 3 makes non-distributable (net assets must stay at least equal to share capital + these reserves). Default: auto-detect every 'Kohustuslik reservkapital' (statutory reserve capital) account (active or inactive) AND always the standard reserve number 2940, so a funded-but-renamed 2940 is never missed, PLUS share-premium accounts ('Ülekurss' / 'Share premium', equity) and the standard 2920 when it is an equity account (share premium may only cover losses or fund a bonus issue, ÄS § 155 lg 2 / § 225 lg 2); only booked balances raise the floor, so unfunded accounts add nothing. If your chart has REPURPOSED 2940 to a distributable reserve, pass this list explicitly (e.g. [] for no floor, or your real reserve account) to override the 2940 default. Explicit accounts need only exist (inactive OK).",
             "items": {
               "maximum": 9007199254740991,
               "minimum": -9007199254740991,
@@ -4737,7 +4737,7 @@
             "type": "array"
           },
           "share_capital_account": {
-            "description": "Share capital account for ÄS §157 lg 3 net-assets check (default: auto-detect 'Osakapital', standard 2900). Must carry the share-capital name or be 2900",
+            "description": "Share capital account for ÄS §157 lg 3 net-assets check (default: auto-detect 'Osakapital' / Issued capital, standard 2900). Must carry the share-capital name or be 2900",
             "type": "number"
           },
           "shareholder_client_id": {
