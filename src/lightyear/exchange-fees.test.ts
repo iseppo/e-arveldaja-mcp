@@ -50,7 +50,13 @@ describe("the USD cash before a purchase", () => {
     expect(short({ usd_cents: 9800, usd_cash_cents: 9800 }, buy("10:00:00"), interest("20"))).toEqual([300]);
   });
 
-  it("is the same for other currencies left out", () => {
+  it("is not known when a movement has no valid day", () => {
+    const rows = parseAccountStatement(lightyearStatementCsv(twinRows([buy("10:00:00"), buy("11:00:00")])));
+    const undated = [rows[0]!, { ...rows[1]!, date: "10/13/2026 11:00:00" }];
+    for (const start of [empty, cash]) expect(usdShortfalls(undated, start)).toEqual(new Map());
+  });
+
+  it("ignores movements in other currencies", () => {
     expect(short(empty, twinDeposit(at("09:00:00"), 500), buy("10:00:00"))).toEqual([10100]);
     expect(short(empty, twinDeposit(at("09:00:00"), 101, "USD"), buy("10:00:00"))).toEqual([]);
   });

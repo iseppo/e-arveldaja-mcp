@@ -66,6 +66,8 @@ export function usdShortfalls(rows: readonly AccountStatementRow[], start: { usd
     const day = parseLightyearDate(row.date), ts = lightyearTimestampSeconds(row.date) ?? Date.parse(`${day}T${cash > 0 ? "00:00:00" : "23:59:59"}Z`) / 1000;
     return { row, day, ts, cash, total: isFund ? 0 : cash, isShare: row.type === "Buy" && !isFund };
   }).sort((a, b) => a.ts - b.ts);
+  // Without a valid day a movement has no place in the order, so the cash before a purchase is not known.
+  if (usd.some(row => Number.isNaN(row.ts))) return short;
   let total = start.usd_cents, cash = total === 0 ? 0 : start.usd_cash_cents;
   for (let index = 0; index < usd.length;) {
     const { ts, day } = usd[index]!, first = index;
