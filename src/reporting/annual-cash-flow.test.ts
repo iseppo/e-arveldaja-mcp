@@ -216,4 +216,23 @@ describe("auditable indirect cash flow", () => {
     expect(r.operating_bridge.direct_operating_cash).toBe(operating);expect(r.financing.net).toBe(financing);
     expect(r.operating_bridge.difference).toBe(0);expect(r.operating_bridge.adjusted_total).toBe(operating);
   });
+  describe("payment booked straight to a settlement account", () => {
+    const invoice=(debit:number,clients_id?:number)=>j(1,[p(debit,"D",100),p(2310,"C",100)],{operation_type:"PURCHASE_INVOICE",operations_id:10,clients_id});
+    const payment=j(2,[p(2310,"D",100),p(1020,"C",100)],{operation_type:"TRANSACTION",operations_id:20,clients_id:5});
+    const detail={id:20,status:"CONFIRMED",date:"2026-06-01",type:"C",amount:100,cl_currencies_id:"EUR",accounts_id:1020,accounts_dimensions_id:null,clients_id:5,
+      items:[{id:1,relation_table:"accounts",relation_id:2310,accounts_id:2310,accounts_dimensions_id:null,amount:100}]};
+    const run=(journals:Journal[],extra={})=>calculate([...journals,payment],{evidence:{transactions:new Map([[20,detail as never]]),failures:new Map(),requested:1,limit:500},...extra});
+    it("is unclassified when equipment was booked on the account for that client",()=>{
+      for(const source of [invoice(1820,5),invoice(1820)]) {
+        const r=run([source]);
+        expect(r.status).toBe("requires_review");expect(r.unresolved_cash.net).toBe(-100);expect(r.operating_bridge.direct_operating_cash).toBe(0);
+      }
+    });
+    it("stays operating for costs, for another client's equipment and under an explicit rule",()=>{
+      const rule={categoryRule:(id:number)=>id===2310?"operating" as const:undefined};
+      for(const r of [run([invoice(5990,5)]),run([invoice(1820,6)]),run([invoice(1820,5)],rule)]) {
+        expect(r.unresolved_cash.net).toBe(0);expect(r.operating_bridge.direct_operating_cash).toBe(-100);
+      }
+    });
+  });
 });

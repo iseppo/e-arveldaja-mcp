@@ -81,6 +81,16 @@ export function calculateAnnualCashFlow(input: Input) {
       (a.account_type_est === "Varad" && range(id,1200,1699)) || (a.account_type_est === "Kohustused" && range(id,2200,2799))) return "operating";
     return "unclassified";
   };
+  // A payment booked straight to a settlement account names no invoice. It is
+  // operating by default, but not when an item that is not operating (equipment,
+  // a loan) was booked on that account for the same or an unnamed client.
+  const otherPurposeOn = (j:Journal,payment:Posting,clientId:number|null|undefined): boolean => input.journals.some(source =>
+    source!==j&&source.registered&&!source.is_deleted&&source.operation_type!=="INITIAL"&&source.effective_date<=j.effective_date&&
+    (clientId==null||source.clients_id==null||source.clients_id===clientId)&&
+    source.postings?.some(p=>!p.is_deleted&&p.accounts_id===payment.accounts_id&&
+      (p.accounts_dimensions_id??null)===(payment.accounts_dimensions_id??null)&&p.type!==payment.type)&&
+    source.postings.some(p=>!p.is_deleted&&p.type===payment.type&&rawAmount(p)!==0&&!cash.has(p.accounts_id)&&
+      !settling(p.accounts_id)&&!chart.get(p.accounts_id)?.is_vat_account&&role(p.accounts_id)!=="operating"));
   const components = (j:Journal,p:Posting): ComponentSlice => {
     const a=chart.get(p.accounts_id), n=signed(p), id=p.accounts_id;
     const pl = a && (a.account_type_est==="Tulud" || a.account_type_est==="Kulud") && id !== (input.calculatedResultAccount??9000) && !isYearEndClosingJournal(j,year,currentYearProfit,profitAndLossAccounts);
@@ -173,6 +183,8 @@ export function calculateAnnualCashFlow(input: Input) {
           const category=cash.has(item.accounts_id)?"operating":role(item.accounts_id);
           if(category==="unclassified"||(!opposedCash&&category!=="operating")){eligible=false;break;}
           if(base!<0){proofError="distribution_base_or_sign_unproved";break;}
+          if(settling(item.accounts_id)&&input.categoryRule?.(item.accounts_id)===undefined&&
+            counterpart.some(p=>p.accounts_id===item.accounts_id&&otherPurposeOn(j,p,detail.clients_id??j.clients_id))){eligible=false;break;}
           prepared.push({item,category,amount:Math.abs(base!),base:base!});
         } else if(item.relation_table==="purchase_invoices"||item.relation_table==="sale_invoices") {
           const op=item.relation_table==="purchase_invoices"?"PURCHASE_INVOICE":"SALE_INVOICE";
