@@ -321,6 +321,17 @@ describe("month_overview with partial data", () => {
     expect(o.unusual_costs).toMatchObject({ compared_months: { count: 11 }, items: [{ highest_before: 311.55 }] });
   });
 
+  it("does not show the year-end closing entry as the reason for a cost", async () => {
+    const b = monthBooks();
+    for (const month of ["2022-09", "2022-10", LAST]) b.entry(month + "-05", [b.d(5200, 10), b.c(1020, 10)]);
+    b.entry("2022-09-06", [b.d(1020, 1000), b.c(5230, 1000)]);
+    const cost = b.entry("2022-12-06", [b.d(5230, 400), b.c(1020, 400)]);
+    b.entry("2022-12-31", [b.d(5230, 600), b.c(2970, 600)], { document_number: "YECL-2022" });
+    const o = await (await serve(b)).overview("2022-12");
+    expect(o.unusual_costs.items).toMatchObject([{ account_id: 5230, amount: 400, entries: [{ journal_id: cost.id }] }]);
+    expect(o.unusual_costs.items![0]!.entries).toHaveLength(1);
+  });
+
   it("fails as a whole when the ledger cannot be read", async () => {
     vi.spyOn(process.stderr, "write").mockReturnValue(true);
     const s = await serve(serviceCompany(), { fail: path => path === "/journals" ? 400 : undefined });
