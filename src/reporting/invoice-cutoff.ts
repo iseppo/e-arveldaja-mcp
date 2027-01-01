@@ -15,7 +15,7 @@ import { todayInTallinn } from "../local-date.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { YearLedger } from "./year-check/types.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
-import { detailEvidence, paymentEvidence, paymentKey, recallDetail, rememberDetail } from "./verified-details.js";
+import { detailEvidence, paymentEvidence, paymentKey, recallDetail, rememberDetail, saveVerifiedDetails } from "./verified-details.js";
 import { getBundleRecordIdentity } from "../accounting-rules.js";
 import { balanceBatch, balanceSession, offerDocumentSnapshot, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
 export type { BalanceRead, BalanceProgress } from "./cutoff-session.js";
@@ -218,6 +218,7 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
     await Promise.all(pending.slice(i, i + 5).map(fetchDetail));
     if (sizeLimit) break;
   }
+  saveVerifiedDetails(api.transactions);
   const unverifiedDetails = total - items.size - links.size;
   if (session && read && (read.interim || unverifiedDetails > failures.size)) {
     pauseBalance(session, read, priorVerified, warnings, limited, sizeLimit);

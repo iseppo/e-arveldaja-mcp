@@ -72,7 +72,7 @@ export function registerCacheControlTool(
     async ({ scope }) => {
       const requestedScope = scope ?? "active_connection";
       const activeConnectionIndex = options.getActiveConnectionIndex();
-      forgetVerifiedDetails();
+      forgetVerifiedDetails(requestedScope === "all");
       const result = requestedScope === "all" || activeConnectionIndex === undefined
         ? clearRuntimeCaches()
         : clearRuntimeCaches({ connectionIndex: activeConnectionIndex });

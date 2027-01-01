@@ -14,7 +14,7 @@ import type { Account, Journal, Transaction } from "../../types/api.js";
 import { resolveCloseAccounts } from "../../year-end-closing-journal.js";
 import { detailGetLimit, fingerprint, purchaseDetailLimit, runYearCheck, unavailable, type YearCheckResult } from "./report.js";
 import { attachAnnualReview, type AnnualReviewInput } from "../annual-review.js";
-import { paymentEvidence, paymentKey, recallDetail, rememberDetail } from "../verified-details.js";
+import { paymentEvidence, paymentKey, recallDetail, rememberDetail, saveVerifiedDetails } from "../verified-details.js";
 import { annualInvoiceBalances, matchingControlTransactions, mergeControlTransaction, offsetCandidates, verifiedOffsets } from "../invoice-cutoff.js";
 import { detailCounts, mergeJournal, mergePurchase, purchaseWindows, updateStatus,
   type DetailCoverage, type DetailFailure, type DetailRows, type ReadSession } from "./detail-coverage.js";
@@ -161,9 +161,10 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
       !complete || page || limited ? 0 : reads?.per_source_limit ?? detailGetLimit,
       id => api.transactions.get(id), (header, detail) => {
         const match = mergeControlTransaction(header, detail);
-        if (match) rememberDetail(api.transactions, paymentKey(header), proofs.get(header.id!), match.items);
+        if (match?.items) rememberDetail(api.transactions, paymentKey(header), proofs.get(header.id!), match.items);
         return match ?? "mismatch";
       });
+    saveVerifiedDetails(api.transactions);
     coverage.sources.transactions = detailCounts(tx, session.transactions, t => !!t.items?.length);
     data.transactions = data.transactions.map(t => session.transactions.loaded.get(t.id!) ?? t);
   }

@@ -1,3 +1,5 @@
+import { chmodSync, existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { forgetVerifiedDetails } from "../reporting/verified-details.js";
 import { describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -169,9 +171,10 @@ describe("run_accounting_report façade", () => {
       coverage: { status: string; coverage_handle: string; sources: { transactions: { pending: number } } };
     }
     const day = "2022-05-04";
-    async function connect(postingIds = true) {
+    /** `restarted`: a new server over the same books and config folder. */
+    async function connect(postingIds = true, restarted = false) {
       resetApiCaches();
-      forgetVerifiedDetails();
+      if (!restarted) forgetVerifiedDetails();
       const headers = Array.from({ length: 250 }, (_, i) => ({
         id: 88001 + i, status: "CONFIRMED", date: day, type: "C", clients_id: 12, amount: 4,
         accounts_dimensions_id: 1, cl_currencies_id: "EUR",
@@ -233,7 +236,6 @@ describe("run_accounting_report façade", () => {
         pace.mockRestore();
         vi.unstubAllGlobals();
         resetApiCaches();
-        forgetVerifiedDetails();
       };
       return { call, finish, close, headers, lists, payment, paidInvoice };
     }
@@ -251,6 +253,82 @@ describe("run_accounting_report façade", () => {
         const aging = await s.finish({ report: "aging", as_of_date: "2022-05-31" });
         expect(aging).toMatchObject({ total: 0, steps: 1, value: { payables: { cutoff: { total_open: 0 } } } });
       } finally { await s.close(); }
+    });
+    const storeFiles = () => {
+      const dir = join(process.env.EARVELDAJA_CONFIG_DIR!, "verified-payments");
+      return existsSync(dir) ? readdirSync(dir).map(name => join(dir, name)) : [];
+    };
+    /** Verify May, then start a new server over the same books. */
+    async function restartAfterMay() {
+      const before = await connect();
+      await before.finish(may);
+      await before.close();
+      return connect(true, true);
+    }
+    it("keeps verified payments over a restart, in one private file without names", async () => {
+      const s = await restartAfterMay();
+      try {
+        const [file, ...others] = storeFiles();
+        expect(others).toEqual([]);
+        expect(statSync(file!).mode & 0o777).toBe(0o600);
+        expect(readFileSync(file!, "utf8")).not.toMatch(/client_name|journals_title|Näidis/);
+        const next = await s.finish(june);
+        expect(next).toMatchObject({ total: 0, steps: 1 });
+        expect(open(next)).toBe(0);
+        expect(next.lists).toBeGreaterThanOrEqual(3);
+      } finally { await s.close(); }
+    });
+    it("reads only the payment confirmed anew while the server was off", async () => {
+      const s = await restartAfterMay();
+      try {
+        const id = s.headers[7]!.id;
+        const at = s.lists["/journals"]!.findIndex(j => j.id === id + 1000);
+        s.lists["/journals"]![at] = s.payment(s.headers[7]!);
+        expect(await s.finish(june)).toMatchObject({ details: ["/transactions/" + id], total: 1 });
+      } finally { await s.close(); }
+    });
+    it.each([
+      ["a damaged file", (file: string) => writeFileSync(file, readFileSync(file, "utf8").slice(0, -40))],
+      ["another company's file", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replace(/"identity":"[^"]*"/, '"identity":"other"'))],
+      ["an older format", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replace('"version":1', '"version":0'))],
+      ["a file others can read", (file: string) => chmodSync(file, 0o644)],
+      ["payments without an account", (file: string) => writeFileSync(file, readFileSync(file, "utf8").replaceAll("accounts_id", "account"))],
+    ])("ignores %s and reads the payments again", async (_, damage) => {
+      const warn = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+      const s = await restartAfterMay();
+      try {
+        damage(storeFiles()[0]!);
+        const next = await s.finish(june);
+        expect(next.total).toBe(250);
+        expect(open(next)).toBe(0);
+      } finally { await s.close(); warn.mockRestore(); }
+    });
+    it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("does not use a file that fresh could not delete", async () => {
+      const warn = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+      const s = await restartAfterMay();
+      const dir = join(storeFiles()[0]!, "..");
+      try {
+        chmodSync(dir, 0o500);
+        expect((await s.call({ ...june, fresh: true })).details).toHaveLength(100);
+      } finally { chmodSync(dir, 0o700); await s.close(); warn.mockRestore(); }
+    });
+    it("reads every payment again after 90 days", async () => {
+      const s = await restartAfterMay();
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 91 * 86_400_000 });
+      try { expect((await s.finish(june)).total).toBe(250); } finally { vi.useRealTimers(); await s.close(); }
+    });
+    it("deletes the file on clear_cache and writes none when switched off", async () => {
+      const s = await connect();
+      try {
+        await s.finish(may);
+        expect(storeFiles()).toHaveLength(1);
+        forgetVerifiedDetails();
+        expect(storeFiles()).toEqual([]);
+        vi.stubEnv("EARVELDAJA_DISABLE_VERIFIED_STORE", "1");
+        expect((await s.finish(june)).total).toBe(250);
+        expect((await s.finish(may)).total).toBe(0);
+        expect(storeFiles()).toEqual([]);
+      } finally { vi.unstubAllEnvs(); await s.close(); }
     });
     it("reads a payment again when it was confirmed anew under the same journal ID", async () => {
       const s = await connect();
