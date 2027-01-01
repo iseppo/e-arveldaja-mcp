@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from "node:util";
 import { answerTime, HttpError, type HttpClient } from "../http-client.js";
 import { appendPage, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
+import { unwrapUntrustedOcr } from "../mcp-json.js";
+import { isMutationIndeterminate } from "../mutation-outcome.js";
 import { cache } from "./resource-cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
@@ -40,6 +42,22 @@ function sortedListParams(params?: ListParams): string {
 interface StitchedList<T> { items: T[]; pages: number }
 
 const rowIds = (rows: readonly unknown[]) => rows.map(row => (row as { id?: unknown }).id);
+
+/**
+ * The document `read` returns, or undefined when the record has none: a 404, the live
+ * API's 409 "No file found." (only that exact message) or an empty file body.
+ * Any other failure propagates, so an unknown state never reads as an empty slot.
+ */
+export async function documentOrNone(read: () => Promise<ApiFile | undefined>): Promise<ApiFile | undefined> {
+  try {
+    const file = await read();
+    return file && (file.name || file.contents) ? file : undefined;
+  } catch (error) {
+    if (error instanceof HttpError && (error.status === 404 ||
+      (error.status === 409 && /^No file found\.?$/i.test(unwrapUntrustedOcr(error.upstream_detail ?? "").trim())))) return undefined;
+    throw error;
+  }
+}
 
 const isPast = (deadline: number) => Date.now() > deadline;
 
@@ -427,8 +445,25 @@ export class BaseResource<T> {
     return this.client.get<ApiFile>(`${this.basePath}/${id}/document_user`);
   }
 
+  /**
+   * Uploads or replaces the document. When the answer is lost, the record is read
+   * back: the same file is a success, and any other file (it may be someone else's)
+   * or a failed read leaves the outcome unknown. After a dropped connection an empty
+   * slot is filled once more.
+   */
   async uploadDocument(id: number, name: string, contents: string): Promise<ApiResponse> {
-    return this.writer.write({ action: "upload", id, body: { name, contents } });
+    const upload = () => this.writer.write({ action: "upload", id, body: { name, contents } });
+    try {
+      return await upload();
+    } catch (error) {
+      if (!isMutationIndeterminate(error)) throw error;
+      try {
+        const stored = await documentOrNone(() => this.getDocument(id));
+        if (!stored && error.cause.status === "network") return await upload();
+        if (stored && Buffer.from(stored.contents ?? "", "base64").equals(Buffer.from(contents, "base64"))) return { code: 200, messages: [] };
+      } catch { /* The first upload can still arrive: its unknown outcome stands. */ }
+      throw error;
+    }
   }
 
   async deleteDocument(id: number): Promise<ApiResponse> {

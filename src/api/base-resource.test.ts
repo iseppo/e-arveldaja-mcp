@@ -1048,6 +1048,8 @@ describe("BaseResource", () => {
       cache.set("connection:0:/clients:list:", "clients");
       cache.set("connection:0:/products:list:", "products");
       const networkError = new HttpError("ambiguous transport", "network", row.method, row.path);
+      // An upload reads its document back; here that says nothing either.
+      vi.mocked(client.get).mockRejectedValue(networkError);
       vi.mocked(row.requestMock(client)).mockRejectedValueOnce(networkError);
 
       const thrown = await row.invoke(resource).catch(error => error);

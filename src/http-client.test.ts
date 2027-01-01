@@ -2,8 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { HttpClient, HttpError, isNotFoundHttpError } from "./http-client.js";
 import { AUTH_BRAKE, authBrakeFor, resetAuthBrakes } from "./api-health.js";
-import { resourceWriter } from "./api/rik-write.js";
-import { classifyMutationFailure, MutationIndeterminateError } from "./mutation-outcome.js";
+import { classifyMutationFailure } from "./mutation-outcome.js";
 
 const config = {
   apiKeyId: "test-key-id",
@@ -151,21 +150,6 @@ describe("HttpClient", () => {
     expect(apiCalls(fetchMock)).toHaveLength(1);
   });
 
-  it.each([401, 409, 429])("keeps a lost PUT ambiguous after a later %i refusal", async status => {
-    vi.useFakeTimers();
-    const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError("fetch failed"))
-      .mockImplementation(() => Promise.resolve(new Response("{}", { status })));
-    vi.stubGlobal("fetch", fetchMock);
-    const invalidate = vi.fn();
-    const writer = resourceWriter(new HttpClient(config), "/purchase_invoices", invalidate);
-    const result = writer.write({ action: "upload", id: 1, body: { name: "test.pdf", contents: "YQ==" } })
-      .catch((error: unknown) => error);
-    await vi.runAllTimersAsync();
-    expect(await result).toBeInstanceOf(MutationIndeterminateError);
-    expect(invalidate.mock.calls.map(([prefix]) => prefix)).toEqual(["/purchase_invoices"]);
-    expect(fetchMock.mock.calls.length).toBeGreaterThan(1);
-  });
-
   it("does not mistake a local cooldown for proof that an earlier upload failed", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn(async () => {
@@ -183,23 +167,12 @@ describe("HttpClient", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("still retries idempotent PUT requests after network errors", async () => {
-    vi.useFakeTimers();
-    const fetchMock = vi.fn()
-      .mockRejectedValueOnce(new TypeError("fetch failed"))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), {
-        status: 200,
-        headers: { "content-type": "application/json" },
-      }));
+  it("does not repeat a document upload by itself after a network error: another file may be there by then", async () => {
+    const fetchMock = vi.fn().mockRejectedValue(new TypeError("fetch failed"));
     vi.stubGlobal("fetch", fetchMock);
-
     const client = new HttpClient(config);
-    const promise = client.request<{ ok: boolean }>("/purchase_invoices/1/document_user", { method: "PUT", body: {} });
-
-    await vi.runAllTimersAsync();
-
-    await expect(promise).resolves.toEqual({ ok: true });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await expect(client.request("/purchase_invoices/1/document_user", { method: "PUT", body: {} })).rejects.toMatchObject({ status: "network" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry POST requests after 5xx responses", async () => {

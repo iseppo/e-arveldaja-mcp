@@ -497,15 +497,16 @@ export class HttpClient {
   }
 
   /**
-   * Only idempotent methods may be retried after a network error / timeout.
-   * A timed-out or connection-dropped POST/PATCH/DELETE is ambiguous: the
-   * server may have already committed the mutation, so a blind retry risks a
-   * duplicate booking (invoice, journal, transaction). GET and PUT (full
-   * replace) are safe to repeat. Mirrors the GET-only gate in
-   * shouldRetryStatus for 5xx responses.
+   * Only a GET may be retried after a network error / timeout. A timed-out or
+   * connection-dropped write is ambiguous: the server may have already
+   * committed it, so a blind retry risks a duplicate booking (invoice, journal,
+   * transaction). A repeated PUT (document upload) could overwrite a file that
+   * someone else attached meanwhile; `BaseResource.uploadDocument` reads the
+   * document back first. Mirrors the GET-only gate in shouldRetryStatus for 5xx
+   * responses.
    */
-  private static isIdempotentMethod(method: HttpMethod): boolean {
-    return method === "GET" || method === "PUT";
+  private static isRetriedAfterNetworkError(method: HttpMethod): boolean {
+    return method === "GET";
   }
 
   private static formatNetworkError(method: HttpMethod, path: string, error: unknown): HttpError {
@@ -534,18 +535,14 @@ export class HttpClient {
   async request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
     this.assertAuthBrakeOpen(options.method ?? "GET", path);
     this.assertRateLimitCooldownOver(options.method ?? "GET", path);
-    // A replacement may have succeeded before its response was lost. A
-    // later refusal only describes the retry, even for a local cooldown.
-    const retry: { uncertainPut?: HttpError } = {};
     let result: T;
     try {
-      result = await this.sendRequest<T>(path, options, retry);
+      result = await this.sendRequest<T>(path, options);
     } catch (error) {
       if (error instanceof HttpError && error.status === 401 && error.code !== "auth_cooldown" &&
           options.excludeFromAuthBrake !== true) {
         this.authBrake.recordUnauthorized(this.cacheNamespace);
       }
-      if (retry.uncertainPut) throw retry.uncertainPut;
       if (!(error instanceof HttpError) || error.code === "auth_cooldown") throw error;
       throw HttpClient.enrichFailure(error);
     }
@@ -640,7 +637,7 @@ export class HttpClient {
     });
   }
 
-  private async sendRequest<T>(path: string, options: RequestOptions, retry: { uncertainPut?: HttpError }): Promise<T> {
+  private async sendRequest<T>(path: string, options: RequestOptions): Promise<T> {
     const { method = "GET", body, params } = options;
 
     // Build full URL: baseUrl already includes /v1
@@ -703,11 +700,10 @@ export class HttpClient {
           if (
             !options.signal?.aborted &&
             HttpClient.isRetryableError(error) &&
-            HttpClient.isIdempotentMethod(method) &&
+            HttpClient.isRetriedAfterNetworkError(method) &&
             attempt < MAX_RETRIES
           ) {
             write.settled();
-            if (method === "PUT") retry.uncertainPut ??= HttpClient.formatNetworkError(method, path, error);
             this.assertRequestAllowed(method);
             const delayMs = retryDelayMs(attempt);
             waitedMs += delayMs;
