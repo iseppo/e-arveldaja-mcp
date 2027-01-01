@@ -238,3 +238,29 @@ describe("annual evidence", () => {
     expect(()=>one({kind:"bank",amount:1.123})).toThrow();
   });
 });
+
+describe("shares against the annual report", () => {
+  const books = { ...data, accounts: [...data.accounts, account(1550, "Finantsinvesteeringud", "Varad"), account(8335, "Finantskulu", "Kulud")], journals: [...data.journals,
+    makeJournal("2026-06-10", [makePosting(1550, "D", 100), makePosting(8335, "D", 1), makePosting(1000, "C", 101)], { id: 9, document_number: "LY:OR-TEST", title: "Lightyear Buy: 1.000000 SAP" })] };
+  const shares = (input: AnnualReviewInput, source = books) => review(input, "Test OÜ", source);
+  const row = { from, to, transferred_on: "2026-12-05", status: "OK" as const };
+
+  it("asks for the report, uses the answer or the transferred one, and holds the review on a conflict", () => {
+    const later = { ...books, asOf: "2026-12-10" }, sameScope = shares({}, later).scope!;
+    expect(shares({}).holds).toContain("share_method_question");
+    expect(shares({ report_type: "micro" })).toMatchObject({ status: "review_required", holds: expect.arrayContaining(["share_method_conflict"]), share_method: { status: "conflict", purchases: { order_fees_eur: 1, journal_ids: [9] } } });
+    const agrees = shares({ report_type: "small" });
+    expect(agrees.share_method?.status).toBe("compatible");
+    expect(agrees.holds.filter(hold => hold.startsWith("share_method"))).toEqual([]);
+    expect(shares({ scope: sameScope, andmesild: { ...row, type: "ANNUAL-ACCOUNTS-MICRO" } }, later).share_method).toMatchObject({ status: "conflict", report_type: "micro" });
+    expect(shares({ scope: sameScope, andmesild: { ...row, type: "ANNUAL-ACCOUNTS-STANDARD" } }, later).share_method).toMatchObject({ status: "compatible", report_type: "standard" });
+    // The answer and the transferred report differ: no conclusion.
+    expect(shares({ scope: sameScope, report_type: "small", andmesild: { ...row, type: "ANNUAL-ACCOUNTS-MICRO" } }, later)).toMatchObject({ transfer_status: "check_report_type", share_method: { status: "needs_answer" } });
+  });
+
+  it("says nothing without shares", () => {
+    const result = review({});
+    expect(result).not.toHaveProperty("share_method");
+    expect(result.holds.join()).not.toContain("share_method");
+  });
+});

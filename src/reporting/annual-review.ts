@@ -9,6 +9,7 @@ import { isStrictDate } from "../strict-date.js";
 import { isValidIsin } from "../isin.js";
 import { groupFindings } from "./year-check/grouping.js";
 import { annualCheckpoint, checkpointSchema, compareCheckpoints } from "./annual-checkpoint.js";
+import { ANNUAL_REPORT_TYPES, savedShareMethods, shareMethodCheck } from "./share-method.js";
 import { loanSection } from "./balance-sheet-sections.js";
 import type { YearLedger } from "./year-check/types.js";
 import type { YearCheckResult } from "./year-check/report.js";
@@ -61,6 +62,7 @@ export const annualReviewSchema = z.object({
     from: date, to: date, type: z.enum(["ANNUAL-ACCOUNTS-MICRO", "ANNUAL-ACCOUNTS-STANDARD"]),
     transferred_on: date, status: z.enum(["OK", "other"]),
   }).strict().optional().describe("Owner-observed e-arveldaja transmission row. Never proves registry filing."),
+  report_type: z.enum(ANNUAL_REPORT_TYPES).optional().describe("Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size."),
   scope: key.optional().describe("Copy scope from the first review before supplying evidence."),
   evidence: z.array(evidence).max(200).optional(),
   offset: z.number().int().min(0).optional(),
@@ -253,8 +255,13 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
     !comparable ? "check_company_scope" :
     transfer.from !== data.period.from || transfer.to !== data.period.to ? "period_mismatch" :
     transfer.transferred_on < transfer.to || transfer.transferred_on > data.asOf ? "check_transfer_date" :
-    transfer.status !== "OK" ? "check_transfer_status" : "transferred_per_user";
+    transfer.status !== "OK" ? "check_transfer_status" :
+    input.report_type && (input.report_type === "micro") !== (transfer.type === "ANNUAL-ACCOUNTS-MICRO") ? "check_report_type" : "transferred_per_user";
   if (transfer && transferStatus !== "transferred_per_user") holds.push("check_andmesild");
+  const shareMethod = shareMethodCheck({ period: data.period, accounts: data.accounts, journals: data.journals, facts: savedShareMethods(),
+    reportType: transferStatus === "check_report_type" ? undefined : input.report_type ?? (transferStatus !== "transferred_per_user" ? undefined :
+      transfer!.type === "ANNUAL-ACCOUNTS-MICRO" ? "micro" : "standard") });
+  if (shareMethod && shareMethod.status !== "compatible") holds.push(shareMethod.status === "conflict" ? "share_method_conflict" : "share_method_question");
   if (data.asOf <= data.period.to || result.preliminary) holds.push("period_open");
   if (!scope) holds.push("company_unknown");
   if (!complete) holds.push("incomplete_read");
@@ -295,6 +302,7 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
       transfer_type: transfer!.type,
       portal_action: "Check the existing report in the reporting portal. Compare it with fresh figures before signing. Do not send it again or duplicate closing entries.",
     } : {}),
+    ...(shareMethod ? { share_method: shareMethod } : {}),
     holds, gap_checks: gaps, pending_checks: pending, open_groups: groupFindings(findings).length,
     checkpoint,
     ...(changes ? { changed_checks: changes.status === "unavailable" && changes.reason === "invalid_checkpoint" ? null : changed,

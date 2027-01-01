@@ -18,6 +18,10 @@
 
   Details: `reporting_method_change` with `from`, `first_day`, `reason` and `owner_confirmed`. An entry that contradicts the recorded days is still refused. After a change, sales need reconciled lots in `cost_basis` instead of the Capital Gains report. One monthly entry cannot span a change.
 
+- **The yearly check tells you if your shares are booked in a way your annual report does not allow.** The micro-enterprise abridged report needs shares at cost with purchase fees in the price. A fuller report needs listed shares at fair value with the fees in expenses. If the two do not match, you see which entries are affected, how much in broker's fees and how much in exchange fees, and the rules that applied to that financial year with a link. If you have shares and the report type is not known, you are asked. Say for example "Check whether our shares are booked the right way for the micro-enterprise abridged report for 2026". Nothing is changed or booked. You and your accountant decide whether the amount matters, and preparing the year-end close is not blocked.
+
+  Details: new `share_method` in the worksheet of `generate_annual_report_data`, in `annual_review` of the yearly check and in `prepare_year_end_close`. Its status is `compatible`, `conflict` or `needs_answer`, and it is left out (`null` in the worksheet) without shares. The report type comes from `worksheet.profile.selected`, the new `annual_review.report_type` or the transferred report, and the new `annual_report_type`. It uses the saved `fee_method` and the registered purchase entries of the period, and makes no extra requests. A fee that an entry does not show is counted as unknown, not guessed. Financial years that began before 2024 get no conclusion.
+
 ## [0.82.1] - 2027-01-01
 
 - **Instructions in English now use e-arveldaja's own English names.** Before, English answers sent you to Estonian menus such as "Personal → Väljamaksete arvestus", even if you use e-arveldaja in English. Now you see "Personnel → Salary calculation" first, with the Estonian name in brackets. The README, this changelog and the English web pages use the English names too.

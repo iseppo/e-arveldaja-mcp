@@ -1,0 +1,119 @@
+import { describe, expect, it } from "vitest";
+import { makeJournal, makePosting } from "../__fixtures__/accounting.js";
+import { account } from "../__fixtures__/year-check.js";
+import type { AccountFact, FeeMethodPeriod } from "../lightyear/account-facts.js";
+import type { Journal } from "../types/api.js";
+import { shareMethodCheck, type AnnualReportType } from "./share-method.js";
+
+const micro = "efs_micro_abridged_cost", fair = "efs_fair_value";
+const scope = { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null };
+const chart = [account(1120, "Maaklerikonto", "Varad"), account(1550, "Pikaajalised finantsinvesteeringud", "Varad"), account(1560, "Muud väärtpaberid", "Varad"),
+  account(1800, "Kinnisvarainvesteeringud", "Varad"), account(1510, "Tütarettevõtja aktsiad", "Varad"), account(2900, "Osakapital või aktsiakapital", "Omakapital"),
+  account(8330, "Kasum finantsinvesteeringutelt", "Tulud"), account(8335, "Kahjum finantsinvesteeringutelt", "Kulud"), account(8500, "Kahjum valuutakursi muutustest", "Kulud")];
+const saved = (...periods: FeeMethodPeriod[]): AccountFact[] => [{ ...scope, kind: "fee_method", periods }];
+type Line = [number, "D" | "C", number];
+const entry = (id: number, number: string, title: string, lines: Line[], year = 2026, extra: Partial<Journal> = {}) =>
+  makeJournal(`${year}-06-10`, lines.map(([id, type, amount]) => makePosting(id, type, amount)), { id, document_number: number, title, ...extra });
+/** An order for euros: 100 of shares and a fee of 1. */
+const atCost = (id: number, year?: number) => entry(id, `LY:OR-TEST${id}`, `Lightyear Buy: 1.000000 SAP [${micro}]`, [[1550, "D", 101], [1120, "C", 101]], year);
+const expensed = (id: number, year?: number, title = "Lightyear Buy: 1.000000 SAP") => entry(id, `LY:OR-TEST${id}`, title, [[1550, "D", 100], [8335, "D", 1], [1120, "C", 101]], year);
+const byHand = (id: number, number = 1550) => entry(id, "KD-1", "Aktsiate ost", [[number, "D", 500], [1120, "C", 500]]);
+const check = (reportType: AnnualReportType | undefined, facts: AccountFact[] | null, journals: Journal[], year = 2026) =>
+  shareMethodCheck({ reportType, period: { from: `${year}-01-01`, to: `${year}-12-31` }, accounts: chart, journals, facts });
+
+describe("the share method against the annual report", () => {
+  it("is silent without shares", () => {
+    expect(check("micro", saved({ method: fair, from: "2026-01-01" }), [byHand(1, 1800), byHand(2, 1510)])).toBeUndefined();
+    expect(check(undefined, [], [{ ...byHand(1), registered: false }, { ...byHand(2), is_deleted: true }])).toBeUndefined();
+    // Sold before the period.
+    expect(check("micro", [], [{ ...byHand(1), effective_date: "2025-02-01" },
+      makeJournal("2025-03-01", [makePosting(1120, "D", 500), makePosting(1550, "C", 500)], { id: 2 })])).toBeUndefined();
+  });
+
+  it("agrees when the micro report has shares at cost, and a fuller one at fair value", () => {
+    expect(check("micro", saved({ method: micro, from: "2026-01-01" }), [atCost(1)])).toMatchObject({ status: "compatible", attention: [], purchases: { count: 1, at_cost: 1, with_expensed_fee: 0 } });
+    for (const type of ["small", "medium", "large"] as const)
+      expect(check(type, saved({ method: fair, from: "2026-01-01" }), [expensed(1)])).toMatchObject({ status: "compatible", attention: [], next_et: expect.stringContaining("turuväärtus") });
+  });
+
+  it("finds fair value under the micro report", () => {
+    const result = check("micro", saved({ method: fair, from: "2026-01-01" }), [entry(1, "LY:OR-T", "Lightyear Buy: 1.000000 SAP", [[1550, "D", 100], [1120, "C", 100]])])!;
+    expect(result).toMatchObject({ status: "conflict", saved_methods: [{ lightyear_account: "TESTACCT1", reporting_method: fair, from: "2026-01-01", to: "2026-12-31" }] });
+    expect(result.attention.join(" ")).toMatch(/RTJ 1 p 7.*TESTACCT1.*õiglane väärtus.*raamatupidaja.*RTJ 1 p 80–85/);
+  });
+
+  it("adds up the fees that earlier entries of the year expensed, each kind by itself", () => {
+    const result = check("micro", saved({ method: micro, from: "2026-07-01", changed_from: fair, reason: "The abridged report requires cost" }), [
+      expensed(1), expensed(2, undefined, `Lightyear Buy: 1.000000 SAP [${fair}]`), atCost(3),
+      // The order fee is in the price, the fee of the exchange is not (through 0.82).
+      entry(4, "LY:OR-P", `Lightyear Buy: 1.000000 SHEL (GBP FX 1.25) [${micro}]`, [[1550, "D", 80.8], [8335, "D", 0.3], [1120, "C", 81.1]]),
+      // Two fees of one entry on one account: nothing tells them apart.
+      entry(5, "LY:OR-Q", "Lightyear Buy: 1.000000 SHEL (GBP FX 1.25)", [[1550, "D", 80], [8335, "D", 0.3], [8335, "D", 0.8], [1120, "C", 81.1]]),
+      // A sale and another year do not count.
+      entry(6, "LY:OR-S", "Lightyear Sell: 1.000000 SAP", [[1120, "D", 119], [8335, "D", 7], [1550, "C", 100], [8330, "C", 26]]), expensed(7, 2025),
+      { ...expensed(8), registered: false }])!;
+    expect(result).toMatchObject({ status: "conflict", purchases: { count: 5, at_cost: 2, with_expensed_fee: 4, order_fees_eur: 2, exchange_fees_eur: 0.3, order_and_exchange_fees_eur: 1.1, entries_with_unknown_fee: 0, journal_ids: [1, 2, 4, 5] } });
+    expect(result.attention.join(" ")).toMatch(/kaht meetodit.*tellimuse tasud 2,00 eurot.*valuutavahetuse tasud 0,30 eurot.*eristamata 1,10 eurot.*1, 2, 4, 5/);
+  });
+
+  it("does not take an exchange difference of a dollar purchase for a fee", () => {
+    // 120 USD at 1.2 are 100 EUR, of which 1 is the fee. The balance was worth 1 more or 3 less.
+    const title = "Lightyear Buy: 1.000000 NVDA (120.00 USD USD-st, ECB 1.2)";
+    const result = check("micro", [], [
+      entry(1, "LY:OR-A", title, [[1550, "D", 99], [8335, "D", 1], [8500, "D", 2], [1120, "C", 102]]),
+      entry(2, "LY:OR-B", title, [[1550, "D", 99], [8335, "D", 1], [8500, "C", 3], [1120, "C", 97]]),
+      entry(3, "LY:OR-C", `${title} [${micro}]`, [[1550, "D", 100], [8335, "D", 2], [1120, "C", 102]]),
+      entry(4, "LY:OR-D", title, [[1550, "D", 90], [8335, "D", 5], [1120, "C", 95]])])!;
+    expect(result.purchases).toMatchObject({ with_expensed_fee: 3, order_fees_eur: 2, exchange_fees_eur: 0, entries_with_unknown_fee: 1, journal_ids: [1, 2, 4] });
+    expect(result.attention.join(" ")).toContain("1 kande tasu ei ole teada");
+  });
+
+  it("does not guess the purchase fees of a month that also has sales or exchanges", () => {
+    const month = (id: number, method: string, lines: Line[]) => entry(id, `LY:MONTH:TESTACCT1:2026-0${id} 1 ${"a".repeat(12)}`, `Lightyear 2026-0${id} trades (2) ${method} ${"b".repeat(24)}`, lines);
+    const buys: Line[] = [[1550, "D", 100], [8335, "D", 1.5], [1120, "C", 101.5]], mixed: Line[] = [[1120, "D", 50], [1550, "D", 100], [8335, "D", 3], [1550, "C", 50], [1120, "C", 103]];
+    expect(check("micro", [], [month(1, fair, buys), month(2, fair, mixed)])!).toMatchObject({ status: "conflict", purchases: { order_and_exchange_fees_eur: 1.5, entries_with_unknown_fee: 1, journal_ids: [1, 2] } });
+    // At cost the expense of such a month can be that of a sale.
+    expect(check("micro", [], [month(2, micro, mixed)])).toMatchObject({ status: "compatible" });
+    expect(check("micro", [], [month(1, micro, buys)])).toMatchObject({ status: "conflict", purchases: { exchange_fees_eur: 1.5 } });
+  });
+
+  it("finds cost under a fuller report", () => {
+    const result = check("small", saved({ method: micro, from: "2026-01-01" }), [atCost(1), expensed(2)])!;
+    expect(result).toMatchObject({ status: "conflict", purchases: { journal_ids: [1] } });
+    expect(result.attention.join(" ")).toMatch(/RTJ 3 p 11, 14, 33.*soetusmaksumus.*Noteerimata/);
+  });
+
+  it("asks for the report type, for shares without a Lightyear record and for a method that cannot be read", () => {
+    expect(check(undefined, saved({ method: micro, from: "2026-01-01" }), [atCost(1)])).toMatchObject({ status: "needs_answer", report_type: null, attention: [expect.stringMatching(/Millise aastaaruande/)] });
+    expect(check("micro", [], [byHand(1)])).toMatchObject({ status: "needs_answer", attention: [expect.stringMatching(/1550.*soetusmaksumuses või õiglases väärtuses/)] });
+    // Beside a Lightyear account whose method agrees.
+    expect(check("micro", saved({ method: micro, from: "2026-01-01" }), [atCost(1), byHand(2, 1560)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("1560")] });
+    expect(check("micro", saved({ method: fair, from: "2026-01-01" }), [expensed(1), byHand(2, 1560)])).toMatchObject({ status: "conflict", attention: [expect.anything(), expect.stringContaining("1560")] });
+    expect(check("micro", null, [atCost(1)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("ei saanud lugeda")] });
+  });
+
+  it("uses only what applied in the period", () => {
+    // The choice was made for the next year. This one has only an entry made by hand.
+    expect(check("micro", saved({ method: fair, from: "2027-01-01" }), [byHand(1)])).toMatchObject({ status: "needs_answer", saved_methods: [] });
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }, { method: micro, from: "2026-01-01", changed_from: fair, reason: "The abridged report requires cost" }), [atCost(1), expensed(2, 2025)])).toMatchObject({ status: "compatible" });
+    const start = { ...scope, kind: "start", as_of: "2026-02-28", historical_review: { as_of: "2026-02-28", investment_account: 1550, reporting_method: fair } } as unknown as AccountFact;
+    expect(check("micro", [start], [byHand(1)])).toMatchObject({ status: "conflict", saved_methods: [{ reporting_method: fair, from: "2026-03-01" }] });
+  });
+
+  it.each([[2025, "2020-10/RTJ%201"], [2026, "2020-10/RTJ%201"], [2027, "2026-09/RTJ%201"]])("judges %i by the rules of that year", (year, link) => {
+    const result = check("micro", saved({ method: fair, from: "2024-01-01" }), [expensed(1, year)], year)!;
+    expect(result.status).toBe("conflict");
+    expect(result.rules!.links[0]).toContain(link);
+    expect(result.rules!.applies_to).toBe(year === 2027 ? "2027-01-01–" : "2024-01-01–2026-12-31");
+  });
+
+  it.each([["2026-12-01", "2027-11-30", "2024-01-01–2026-12-31"], ["2023-12-01", "2024-11-30", undefined]])("goes by the first day of the financial year (%s)", (from, to, applies_to) => {
+    const journals = [{ ...expensed(1), effective_date: to }];
+    expect(shareMethodCheck({ reportType: "micro", period: { from, to }, accounts: chart, journals, facts: [] })!.rules?.applies_to).toBe(applies_to);
+  });
+
+  it("draws no conclusion for a period that began before 2024", () => {
+    expect(check("micro", saved({ method: fair, from: "2023-01-01" }), [expensed(1, 2023)], 2023)).toMatchObject({ status: "needs_answer", rules: null, attention: [expect.stringMatching(/enne 01\.01\.2024.*järeldust ei tehta/)] });
+    expect(check(undefined, [], [expensed(1, 2023)], 2023)).toMatchObject({ status: "needs_answer", rules: null, attention: [expect.stringContaining("enne 01.01.2024")] });
+  });
+});

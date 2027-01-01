@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 270814,
+    "toolsListBytes": 271316,
     "descriptionsBytes": 32540,
-    "inputSchemasBytes": 205965,
+    "inputSchemasBytes": 206467,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -5258,6 +5258,16 @@
             "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
             "type": "boolean"
           },
+          "annual_report_type": {
+            "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Needed only when the company has shares. Ask, never infer from size.",
+            "enum": [
+              "micro",
+              "small",
+              "medium",
+              "large"
+            ],
+            "type": "string"
+          },
           "fresh": {
             "description": "Clear cached API and reference data first.",
             "type": "boolean"
@@ -10325,6 +10335,16 @@
                   "checks"
                 ],
                 "type": "object"
+              },
+              "report_type": {
+                "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size.",
+                "enum": [
+                  "micro",
+                  "small",
+                  "medium",
+                  "large"
+                ],
+                "type": "string"
               },
               "scope": {
                 "description": "Copy scope from the first review before supplying evidence.",

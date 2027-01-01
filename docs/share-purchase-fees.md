@@ -42,6 +42,8 @@ If you sell part of a holding at cost, the same share of the fee leaves with it.
 - Material errors from earlier years are corrected retrospectively. Small amounts may be immaterial, but that is for you and your accountant to decide.
 - Moving to another type of report can change the method. A change of method is normally applied retrospectively too, not just from a convenient date.
 
+The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit.
+
 ## Currency exchange fee when buying foreign shares
 
 The guideline defines a transaction cost as an unavoidable cost that **would not have arisen without the purchase**. It does not name currency exchange, but the definition covers the fee for an exchange made only for that purchase. The definition excludes the cost of financing, such as loan interest. Exchanging your own money is not financing.

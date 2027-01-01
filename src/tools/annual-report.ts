@@ -2,6 +2,7 @@ import { stopBeforeNextItem } from "../invocation-stop.js";
 import { todayInTallinn } from "../local-date.js";
 import { annualWorksheet, type WorksheetLine, type AnnualWorksheet } from "../reporting/annual-worksheet.js";
 import { WorksheetError, worksheetSchema, type WorksheetInput } from "../reporting/annual-worksheet-input.js";
+import { ANNUAL_REPORT_TYPES, savedShareMethods, shareMethodCheck, type AnnualReportType, type ShareMethodCheck } from "../reporting/share-method.js";
 import { revenueReview } from "../reporting/annual-worksheet-emtak.js";
 import { annualPreparation } from "../reporting/annual-preparation.js";
 import { previousPreview } from "../reporting/annual-previous-preview.js";
@@ -209,6 +210,8 @@ export interface YearEndCloseAnalysis {
     /** The proposed entries are only for an annual report prepared outside e-arveldaja. */
     proposed_entries_are_fallback: true;
   };
+  /** Whether the annual report allows how shares are booked. Advice only: it blocks nothing. Only in a preview with shares. */
+  share_method?: ShareMethodCheck;
   warnings: string[];
 }
 
@@ -221,6 +224,10 @@ function emtaCloseHold(findings: readonly EmtaCitDoubleExpenseFinding[] = []) {
   if (outside) return emtaCitDoubleExpenseWarning(outside);
   return "Review the matched EMTA double expense with the accountant. Check any existing correction draft before booking another. Resolve and register the correction if appropriate, then prepare the close again.";
 }
+
+const shareMethodNote = ({ status, report_type }: ShareMethodCheck) => status === "conflict"
+  ? "Shares are not booked the way the chosen annual report requires: show share_method.attention to the owner. The owner and the accountant decide whether it is material. It does not stop the close."
+  : "The way shares are booked is still an open question: show share_method.attention to the owner." + (report_type ? "" : " With the answer, preview again with annual_report_type.");
 
 export interface YearEndClosePreview extends YearEndCloseAnalysis {
   plan_handle?: string;
@@ -707,6 +714,8 @@ interface YearEndCloseOptions {
   allowAdditionalTransfer?: boolean;
   periodStart?: string;
   periodEnd?: string;
+  /** A preview compares the share method with the report that the owner files. */
+  shareCheck?: { reportType: AnnualReportType | undefined };
 }
 
 async function analyzeYearEndClose(
@@ -1061,6 +1070,8 @@ async function analyzeYearEndClose(
   const preliminary = to >= asOf;
   const dateHold = "Financial period has not ended. Preview only until " + transferDate + " (Europe/Tallinn).";
   if (preliminary) warnings.push(dateHold);
+  const shareMethod = options.shareCheck && shareMethodCheck({ ...options.shareCheck, period, accounts, journals: allJournals, facts: savedShareMethods() });
+  if (shareMethod && shareMethod.status !== "compatible") warnings.push(shareMethodNote(shareMethod));
   const executeRefusal = preliminary ? dateHold : !hasExecutableProposal ? null
     : blockingEmtaFindings(emtaCitFindings).length ? emtaCloseHold(emtaCitFindings)
     : nativeBooked
@@ -1163,7 +1174,7 @@ async function analyzeYearEndClose(
           ? "Some closing entries are blocked (see blocked_entries); execute_year_end_close books only the others."
           : !recommendedToExecute
           ? "Execution is technically possible, but unresolved documents or balance-sheet issues should be fixed first."
-          : "Ready to execute.",
+          : "Ready to execute." + (shareMethod?.status === "conflict" ? " " + shareMethodNote(shareMethod) : ""),
     },
     // Statutory duties the ledger cannot verify — surface them so the operator
     // confirms each before treating the year as closed.
@@ -1185,6 +1196,7 @@ async function analyzeYearEndClose(
       possible_duplicate_journal_ids: possibleDuplicates,
       proposed_entries_are_fallback: true,
     },
+    ...(shareMethod ? { share_method: shareMethod } : {}),
     warnings,
   };
 }
@@ -1286,7 +1298,7 @@ function annualDifferences(sheet: AnnualReportWorksheet) {
   return {
     view: "differences_only" as const, period: sheet.period, status: sheet.status, scope: sheet.scope,
     source: comparison.source, previous: sheet.previous, stage: comparison.stage, taxonomy: sheet.taxonomy,
-    ledger_issues: sheet.ledger_issues, category_questions: sheet.category.attention,
+    ledger_issues: sheet.ledger_issues, category_questions: sheet.category.attention, share_method: sheet.share_method,
     unmapped_rows: sheet.unmapped_rows, detail_gaps: sheet.detail_gaps, missing: preparation.missing,
     priority_notes: preparation.priority_notes.filter(n => n.status === "open"),
     balances: preparation.inventory.flatMap(group => group.accounts.filter(a => a.status === "difference")),
@@ -1894,6 +1906,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       // The applied INITIAL status is informational. Keep it on the report
       // without blocking an allocation on otherwise clean books.
       journals: journalRows, rows, ledgerIssues: openingBalanceApiIncomplete ? finalWarnings : warnings,
+      shareMethod: shareMethodCheck({ reportType: worksheet.profile?.selected, period: { from, to }, accounts, journals: allJournals, facts: savedShareMethods() }),
     });
     const revenueAccounts = new Set(accounts.filter(a => a.account_type_est === "Tulud" && inRange(a.id, 3100, 3799)).map(a => a.id));
     const preparation = annualPreparation(basis, worksheet.preparation, invoiceInfo.invoice_company_name,
@@ -2264,9 +2277,11 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "the two drafts — result entry on the year's last day (profit D 9000 / K 2970) and transfer on the next day (D 2970 / K 2960). Revenue/expense accounts are not zeroed. " +
     "Primarily a readiness check: e-arveldaja's annual report books these entries itself (native_year_end_close reports them and any duplicates); the proposals are a fallback for an annual report made outside e-arveldaja. " +
     "An unfinished period (through the last day in Tallinn) or matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
-    { ...yearShape, ...closeOptionsShape, fresh: z.boolean().optional().describe("Clear cached API and reference data first.") },
+    { ...yearShape, ...closeOptionsShape,
+      annual_report_type: z.enum(ANNUAL_REPORT_TYPES).optional().describe("Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Needed only when the company has shares. Ask, never infer from size."),
+      fresh: z.boolean().optional().describe("Clear cached API and reference data first.") },
     { ...readOnly, title: "Prepare Year-End Close" },
-    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja, fresh }) => {
+    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja, annual_report_type, fresh }) => {
       const cache = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const options: YearEndCloseOptions = {
         annualReportOutsideEArveldaja: annual_report_outside_e_arveldaja === true,
@@ -2275,6 +2290,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         allowAdditionalTransfer: allow_additional_transfer === true,
         periodStart: period_start,
         periodEnd: period_end,
+        shareCheck: { reportType: annual_report_type },
       };
       let analysis: Awaited<ReturnType<typeof analyzeYearEndClose>>;
       try {
@@ -2305,11 +2321,12 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         ...analysis,
         ...cacheClearMetadata(cache),
         ...(planHandle ? { plan_handle: planHandle } : {}),
-        next_step_summary: analysis.preliminary ? analysis.execution_status.reason : emtaHeld ? emtaCloseHold(analysis.emta_cit_double_expense) : analysis.native_year_end_close.status === "booked"
+        next_step_summary: (analysis.preliminary ? analysis.execution_status.reason : emtaHeld ? emtaCloseHold(analysis.emta_cit_double_expense) : analysis.native_year_end_close.status === "booked"
           ? "e-arveldaja's own year-end close is booked for this financial year: do not book closing entries here. Show the readiness check (unresolved items, accrual review, the native close and any possible duplicates) to the owner."
           : options.annualReportOutsideEArveldaja
             ? "Fallback for an annual report prepared outside e-arveldaja: show the proposed closing entries and review items to the owner. After approval call execute_year_end_close with confirm=true, annual_report_outside_e_arveldaja=true, this single-use plan_handle and the same year and options. Changes require a fresh preview; journals remain drafts for separate registration."
-            : "Readiness check: show the unresolved items and the accrual review to the owner. e-arveldaja's annual report (\"Majandusaasta aruanne\" in e-arveldaja) books the year-end entries itself; do not book them by hand. The proposed entries are a fallback only: if the owner confirms the annual report is prepared outside e-arveldaja, run this preview again with annual_report_outside_e_arveldaja=true and, after approval, call execute_year_end_close with confirm=true, the same flag and its plan_handle.",
+            : "Readiness check: show the unresolved items and the accrual review to the owner. e-arveldaja's annual report (\"Majandusaasta aruanne\" in e-arveldaja) books the year-end entries itself; do not book them by hand. The proposed entries are a fallback only: if the owner confirms the annual report is prepared outside e-arveldaja, run this preview again with annual_report_outside_e_arveldaja=true and, after approval, call execute_year_end_close with confirm=true, the same flag and its plan_handle.") +
+          (analysis.share_method && analysis.share_method.status !== "compatible" ? " " + shareMethodNote(analysis.share_method) : ""),
       };
       return {
         content: [{

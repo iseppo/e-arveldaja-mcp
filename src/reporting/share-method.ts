@@ -1,0 +1,165 @@
+import { verifiedPostingEurAmount } from "../account-postings.js";
+import { addUtcDays } from "../date-utils.js";
+import { accountFacts, type AccountFact } from "../lightyear/account-facts.js";
+import { investmentAccounts } from "../lightyear/closed-accounts.js";
+import type { ReportingMethod } from "../lightyear/cost-basis.js";
+import { canonicalPoolPostings } from "../lightyear/journal-evidence.js";
+import { MONTH_NUMBER } from "../lightyear/movement-key.js";
+import { baseNumber } from "../lightyear/numbers.js";
+import type { Account, Journal } from "../types/api.js";
+
+/** Whether the annual report allows the way shares and their purchase fees are booked. Reads only. See docs/share-purchase-fees.md. */
+export const ANNUAL_REPORT_TYPES = ["micro", "small", "medium", "large"] as const;
+export type AnnualReportType = typeof ANNUAL_REPORT_TYPES[number];
+
+const LINKS = "https://www.fin.ee/sites/default/files/documents/";
+const BOARD_ANSWER = LINKS + "2026-07/Toimkonnale%20esitatud%20k%C3%BCsimused%20ja%20vastused%2020260625_0.pdf";
+const POINTS = "RTJ 1 p 7; RTJ 3 p 9, 11, 12, 14, 33";
+/** The guidelines by the day on which the financial year begins, newest first. The points above mean the same in both. */
+const EDITIONS = [
+  { since: "2027-01-01", applies_to: "2027-01-01–", links: [LINKS + "2026-09/RTJ%201%20%C3%9CLDP%C3%95HIM%C3%95TTED_0.pdf", LINKS + "2026-09/RTJ%203%20FINANTSINSTRUMENDID.pdf"] },
+  { since: "2024-01-01", applies_to: "2024-01-01–2026-12-31", links: [
+    LINKS + "2020-10/RTJ%201%20RAAMATUPIDAMISE%20AASTAARUANDE%20KOOSTAMISE%20%C3%9CLDP%C3%95HIM%C3%95TTED.pdf",
+    LINKS + "2025-02/20250211%20Lisa%203%20-%20RTJ%203%20-%20Finantsinstrumendid_0.pdf"] },
+];
+
+const AT_COST: ReportingMethod = "efs_micro_abridged_cost";
+const METHOD_ET: Record<ReportingMethod, string> = { efs_micro_abridged_cost: "soetusmaksumus", efs_fair_value: "õiglane väärtus" };
+const day = (date: string) => date.split("-").reverse().join(".");
+const euros = (cents: number) => `${(cents / 100).toFixed(2).replace(".", ",")} eurot`;
+const LISTED = 20;
+
+/** The saved facts, or null when they cannot be read. Nothing is saved without bundle storage. */
+export function savedShareMethods(): AccountFact[] | null {
+  try { return accountFacts.readOnly() ?? []; } catch { return null; }
+}
+
+/** The saved choices of each Lightyear account, cut to the period. */
+function methodsIn(facts: readonly AccountFact[], from: string, to: string) {
+  const choices = new Map<string, { lightyear_account: string; periods: { method: ReportingMethod; from: string }[] }>();
+  const scope = (fact: AccountFact) => [fact.lightyear_account, fact.broker_account, fact.broker_dimension_id].join("|");
+  for (const fact of facts) if (fact.kind === "start" && fact.historical_review)
+    choices.set(scope(fact), { lightyear_account: fact.lightyear_account, periods: [{ method: fact.historical_review.reporting_method, from: addUtcDays(fact.as_of, 1) }] });
+  for (const fact of facts) if (fact.kind === "fee_method") {
+    const earlier = fact.periods[0]!.changed_from;
+    choices.set(scope(fact), { lightyear_account: fact.lightyear_account, periods: [...(earlier ? [{ method: earlier, from: "0000-01-01" }] : []), ...fact.periods] });
+  }
+  return [...choices.values()].flatMap(({ lightyear_account, periods }) => periods.flatMap((period, i) => {
+    const next = periods[i + 1]?.from, last = next ? addUtcDays(next, -1) : to;
+    return period.from > to || last < from ? [] : [{ lightyear_account, reporting_method: period.method, from: period.from > from ? period.from : from, to: last < to ? last : to }];
+  }));
+}
+
+interface PurchaseEntry { id: number | null; at_cost: boolean; accounts: number[]; kind: "order" | "exchange" | "both"; /** Expensed. Undefined: the entry does not show it. */ fee?: number }
+/** An entry of the Lightyear tools that books a purchase, and the fee that it left in expenses. */
+function purchaseEntry(journal: Journal, chart: ReadonlyMap<number, Account>, investments: ReadonlySet<number>): PurchaseEntry | undefined {
+  const number = baseNumber(journal.document_number ?? ""), title = journal.title ?? "", monthly = MONTH_NUMBER.test(number), single = title.startsWith("Lightyear Buy: ");
+  if (!monthly && !/^(?:LY:)?OR-/i.test(number)) return undefined;
+  const at_cost = title.includes(AT_COST), foreign = / FX \d/.test(title);
+  const kind = !monthly && single && !foreign ? "order" : at_cost ? "exchange" : "both";
+  const isShare = (id: number) => investments.has(id), isAsset = (id: number) => chart.get(id)?.account_type_est === "Varad";
+  let postings: ReturnType<typeof canonicalPoolPostings>;
+  try { postings = canonicalPoolPostings(journal.postings ?? [], journal); }
+  catch { return single ? { id: journal.id ?? null, at_cost, accounts: [], kind } : undefined; }
+  const debits = postings.filter(p => p.type === "D"), assets = debits.filter(p => isAsset(p.accounts_id));
+  // A purchase names its own share account, also one that the chart calls something else.
+  const shares = single && assets.length === 1 ? assets : debits.filter(p => isShare(p.accounts_id));
+  const sells = postings.some(p => p.type === "C" && isShare(p.accounts_id));
+  if (!shares.length || (!monthly && !single && sells)) return undefined;
+  const expenses = debits.filter(p => !isAsset(p.accounts_id)), sum = (rows: typeof debits) => rows.reduce((total, p) => total + p.amount_cents, 0);
+  const entry = { id: journal.id ?? null, at_cost, accounts: [...new Set(shares.map(p => p.accounts_id))], kind } satisfies PurchaseEntry;
+  if (!expenses.length) return { ...entry, fee: 0 };
+  const pool = /\((\d+\.\d{2}) [A-Z]{3} USD-st, ECB (\d+(?:\.\d+)?)\)/.exec(title);
+  if (pool) {
+    // The share and its fee make up the ECB value. What is left is an exchange difference.
+    const fee = Math.round(Number(pool[1]) * 100 / Number(pool[2])) - sum(shares), posted = expenses.find(p => Math.abs(p.amount_cents - fee) <= 1);
+    return fee <= 0 ? { ...entry, fee: 0 } : posted ? { ...entry, fee: posted.amount_cents } : fee === 1 ? { ...entry, fee: 0 } : entry;
+  }
+  if (!monthly) return { ...entry, fee: sum(expenses) };
+  const isExchange = (id: number) => id === 8500 || /valuuta|currency|exchange/i.test(`${chart.get(id)?.name_est} ${chart.get(id)?.name_eng}`);
+  const fees = expenses.filter(p => !isExchange(p.accounts_id));
+  if (!fees.length) return { ...entry, fee: 0 };
+  // Only a month of purchases alone shows their fees: a sale or an exchange debits the broker account too. At cost, such a month can
+  // hold the fee of a sale, which is an expense.
+  if (assets.length > shares.length || new Set(fees.map(p => p.accounts_id)).size > 1) return at_cost ? { ...entry, fee: 0 } : entry;
+  return { ...entry, fee: sum(fees) };
+}
+
+/** The accounts that hold or moved shares in the period. Subsidiaries, associates and real estate follow other rules. */
+function shareAccounts(accounts: readonly Account[], journals: readonly Journal[], from: string) {
+  const named = investmentAccounts(accounts), ids = new Set(accounts.filter(a => a.account_type_est === "Varad" &&
+    (named.has(a.id) || /aktsia|\bshares\b/i.test(`${a.name_est} ${a.name_eng}`)) && !/tütar|sidus|kinnisvara|subsidiar|associate|property/i.test(`${a.name_est} ${a.name_eng}`)).map(a => a.id));
+  const active = new Set<number>(), balances = new Map<number, number>();
+  for (const journal of journals) for (const posting of journal.postings ?? []) {
+    if (posting.is_deleted || !ids.has(posting.accounts_id)) continue;
+    if (journal.effective_date >= from) active.add(posting.accounts_id);
+    try { balances.set(posting.accounts_id, (balances.get(posting.accounts_id) ?? 0) + (posting.type === "D" ? 1 : -1) * Math.round(verifiedPostingEurAmount(posting, journal) * 100)); }
+    catch { active.add(posting.accounts_id); }
+  }
+  return { ids, present: [...ids].filter(id => active.has(id) || balances.get(id)).sort((a, b) => a - b) };
+}
+
+/** Undefined when the company has no shares in the period. */
+export function shareMethodCheck({ reportType, period: { from, to }, accounts, journals: all, facts }: {
+  /** "standard": a fuller report than the micro one, whose size is not known. */
+  reportType: AnnualReportType | "standard" | undefined; period: { from: string; to: string }; accounts: readonly Account[]; journals: readonly Journal[]; facts: readonly AccountFact[] | null;
+}) {
+  const journals = all.filter(j => j.registered && !j.is_deleted && j.effective_date <= to), chart = new Map(accounts.map(a => [a.id, a]));
+  const { ids, present } = shareAccounts(accounts, journals, from);
+  const ever = journals.flatMap(journal => { const entry = purchaseEntry(journal, chart, ids); return entry ? [{ ...entry, date: journal.effective_date }] : []; });
+  const entries = ever.filter(entry => entry.date >= from);
+  if (!present.length && !entries.length) return undefined;
+
+  const saved = methodsIn(facts ?? [], from, to), isMicro = reportType === "micro";
+  const expensed = entries.filter(entry => entry.fee !== 0), cost = entries.filter(entry => entry.at_cost);
+  const wrong = reportType && !isMicro ? cost : expensed;
+  const cents = (kind: PurchaseEntry["kind"]) => expensed.reduce((total, entry) => total + (entry.kind === kind ? entry.fee ?? 0 : 0), 0);
+  const fees = { order: cents("order"), exchange: cents("exchange"), both: cents("both") }, unknown = expensed.filter(entry => entry.fee === undefined).length;
+  const listed = wrong.flatMap(entry => entry.id ?? []);
+  const edition = EDITIONS.find(({ since }) => from >= since);
+
+  // Accounts whose shares these tools book in this period, or for which a choice of this period is saved.
+  const ours = new Set([...entries, ...(saved.length ? ever : [])].flatMap(entry => entry.accounts));
+  if (saved.length) for (const fact of facts ?? []) if (fact.kind === "start" && fact.historical_review) ours.add(fact.historical_review.investment_account);
+  const others = present.filter(id => !ours.has(id));
+  // Entries that show neither a method nor a fee decide nothing.
+  const isOpen = !saved.length && entries.length > 0 && !entries.some(entry => entry.at_cost || entry.fee !== 0) && facts !== null;
+
+  const conflicts: string[] = [], questions: string[] = [];
+  if (!edition) questions.push("Aktsiate arvestus. Majandusaasta algas enne 01.01.2024, seega järeldust ei tehta. Kontrolli, millised RTJ 1 ja RTJ 3 reeglid sel aastal kehtisid.");
+  else if (!reportType) questions.push("Aktsiate arvestus. Millise aastaaruande ettevõte esitab: mikroettevõtja lühendatud, väikeettevõtja lühendatud või täismahus aruande? " +
+    "Sellest sõltub, kas aktsiad on soetusmaksumuses või õiglases väärtuses ja kuhu läheb ostutasu. Väiksus üksi seda ei otsusta." +
+    (saved.length ? ` Praegu on valitud ${[...new Set(saved.map(row => METHOD_ET[row.reporting_method]))].join(" ja ")}.` : ""));
+  else {
+    const against = saved.filter(row => (row.reporting_method === AT_COST) !== isMicro);
+    if (against.length || wrong.length) conflicts.push([
+      "Aktsiate arvestus ei sobi valitud aruandega.",
+      isMicro ? "Mikroettevõtja lühendatud aruandes on aktsiad soetusmaksumuses ja ostutasu aktsia hinnas. Õiglast väärtust kasutada ei tohi, ka mitte noteeritud aktsiatel (RTJ 1 p 7)."
+        : "Väikeettevõtja lühendatud ja täismahus aruandes on noteeritud aktsiad õiglases väärtuses, ostutasu on kulu ja aasta lõpus viiakse väärtus turuhinnale (RTJ 3 p 11, 14, 33).",
+      ...(new Set(saved.map(row => row.reporting_method)).size > 1 ? ["Aasta jooksul on kasutatud kaht meetodit."] : []),
+      ...against.map(row => `Lightyeari kontol ${row.lightyear_account} on ${day(row.from)}–${day(row.to)} valitud ${METHOD_ET[row.reporting_method]}.`),
+      ...(!wrong.length ? [] : isMicro ? [`Ostutasu on kuludes ${wrong.length} ostukandes: ${[
+        ...(fees.order ? [`tellimuse tasud ${euros(fees.order)}`] : []), ...(fees.exchange ? [`valuutavahetuse tasud ${euros(fees.exchange)}`] : []),
+        ...(fees.both ? [`tellimuse ja valuutavahetuse tasud eristamata ${euros(fees.both)}`] : []), ...(unknown ? [`${unknown} kande tasu ei ole teada`] : [])].join(", ")}.`]
+        : [`Soetusmaksumuses on ${wrong.length} ostukannet. Nendes sisalduvat tasu kanded ei näita.`]),
+      ...(listed.length ? [`Vaata üle kanded ${listed.slice(0, LISTED).join(", ")}${listed.length > LISTED ? ` ja veel ${listed.length - LISTED}` : ""}.`] : []),
+      isMicro ? "Mikroettevõtja võib esitada ka väikeettevõtja lühendatud aruande, siis kehtib õiglane väärtus." : "Noteerimata aktsiad, mille väärtust ei saa usaldusväärselt mõõta, jäävad soetusmaksumusse.",
+      "Kas summa on oluline ja mida parandada, otsustavad omanik ja raamatupidaja (RTJ 1 p 80–85). Ühtegi kannet ei muudetud.",
+    ].join(" "));
+    if (facts === null) questions.push("Aktsiate arvestus. Salvestatud ostutasu valikut ei saanud lugeda. Kontrolli, kas aktsiad on soetusmaksumuses või õiglases väärtuses.");
+    const asked = isOpen ? present : others;
+    if (asked.length) questions.push(`Aktsiate arvestus. Kontol ${asked.join(", ")} on aktsiaid või muid investeeringuid, mille arvestusviisi Lightyeari kirjed selle aasta kohta ei näita. ` +
+      "Kas need on soetusmaksumuses või õiglases väärtuses ja kuhu on kirjendatud ostutasud?");
+  }
+  return {
+    status: conflicts.length ? "conflict" as const : questions.length ? "needs_answer" as const : "compatible" as const,
+    report_type: reportType ?? null,
+    rules: edition ? { applies_to: edition.applies_to, points: POINTS, links: [...edition.links, ...(isMicro ? [BOARD_ANSWER] : [])] } : null,
+    saved_methods: saved,
+    purchases: { count: entries.length, at_cost: cost.length, with_expensed_fee: expensed.length, order_fees_eur: fees.order / 100, exchange_fees_eur: fees.exchange / 100,
+      order_and_exchange_fees_eur: fees.both / 100, entries_with_unknown_fee: unknown, journal_ids: listed.slice(0, LISTED), more_journals: Math.max(0, listed.length - LISTED) },
+    attention: [...conflicts, ...questions],
+    next_et: conflicts.length || questions.length ? null : isMicro ? "Kontrolli, kas aktsiate väärtus on langenud ja vajab allahindlust." : "Kontrolli, et noteeritud aktsiad on aasta lõpus viidud turuväärtusele.",
+  };
+}
+export type ShareMethodCheck = NonNullable<ReturnType<typeof shareMethodCheck>>;

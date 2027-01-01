@@ -2,12 +2,12 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 53612,
+    "toolsListBytes": 53839,
     "descriptionsBytes": 4932,
-    "inputSchemasBytes": 44048,
+    "inputSchemasBytes": 44275,
     "largestTool": {
       "name": "run_accounting_report",
-      "bytes": 12911
+      "bytes": 13138
     },
     "serverInstructionsBytes": 1376,
     "promptMetadataBytes": 8931,
@@ -1674,6 +1674,16 @@
                   "checks"
                 ],
                 "type": "object"
+              },
+              "report_type": {
+                "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size.",
+                "enum": [
+                  "micro",
+                  "small",
+                  "medium",
+                  "large"
+                ],
+                "type": "string"
               },
               "scope": {
                 "description": "Copy scope from the first review before supplying evidence.",

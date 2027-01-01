@@ -7,6 +7,8 @@ import { factsOf, type AccountFact } from "../lightyear/account-facts.js";
 import { planFeeMethod } from "../lightyear/fee-method.js";
 import { baseNumber, withDigest } from "../lightyear/numbers.js";
 import { compareWithBooks, simulateLightyearYear } from "../lightyear/rebuild.js";
+import { savedShareMethods, shareMethodCheck } from "../reporting/share-method.js";
+import { account } from "../__fixtures__/year-check.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
 vi.mock("../bounded-read.js", async () => ({ ...await vi.importActual<typeof import("../bounded-read.js")>("../bounded-read.js"), readFileCapped: vi.fn() }));
@@ -349,5 +351,38 @@ describe("the fee of a currency exchange", () => {
     expect(simulated.reviews).toEqual([]);
     expect(compareWithBooks(simulated.journals, books, { from: "2026-01-01", to: "2026-07-31", accounts: [1120, 1550, 8335], broker_account: 1120, investment_account: 1550 }).byRef)
       .toMatchObject({ matched_equal: [expect.any(String), expect.any(String)], matched_different: [], proposed_only: [] });
+  });
+});
+
+describe("the yearly check of the report type", () => {
+  const chart = [account(1120, "Maaklerikonto", "Varad"), account(1550, "Finantsinvesteeringud", "Varad"), account(8330, "Tulu", "Tulud"), account(8335, "Kulu", "Kulud"), account(8500, "Valuutakursi kahjum", "Kulud")];
+  const check = (env: ReturnType<typeof tool>) => shareMethodCheck({ reportType: "micro", period: { from: "2026-01-01", to: "2026-12-31" }, accounts: chart,
+    journals: [...env.ledger.values()].map(journal => ({ ...journal, registered: true })), facts: savedShareMethods() });
+  const rows = [buy("2026-06-10", 2), ...paired("2026-06-11"), ...conversion("2026-06-12", "USD", 101), buy("2026-06-12", 1, 1, "USD"), sell("2026-06-20")];
+
+  it("reads the entries that these tools write", async () => {
+    const atCost = tool();
+    load(...rows);
+    expect((await atCost.book({ reporting_method: micro, cost_basis: basis })).exec.payload.created).toBe(5);
+    expect(check(atCost)).toMatchObject({ status: "compatible", purchases: { count: 3, at_cost: 3, with_expensed_fee: 0 } });
+    // As versions up to 0.82.1 booked the pounds.
+    expense(atCost, 9002, 0.3);
+    expect(check(atCost)).toMatchObject({ status: "conflict", purchases: { with_expensed_fee: 1, order_fees_eur: 0, exchange_fees_eur: 0.3, journal_ids: [9002] } });
+  });
+
+  it("adds up what was expensed at fair value", async () => {
+    const env = tool();
+    load(...rows);
+    await env.book({ reporting_method: fair, cost_basis: basis });
+    // 1 EUR and 1 USD of order fees. The pounds have 0.80 and 0.30 in one entry.
+    expect(check(env)).toMatchObject({ status: "conflict", saved_methods: [{ reporting_method: fair }],
+      purchases: { count: 3, at_cost: 0, with_expensed_fee: 3, order_fees_eur: 1.8, order_and_exchange_fees_eur: 1.1, entries_with_unknown_fee: 0 } });
+  });
+
+  it("reads a monthly entry", async () => {
+    const env = tool();
+    load(buy("2026-06-10", 2), ...paired("2026-06-11"), buy("2026-07-10", 1, 0));
+    await env.book({ reporting_method: fair, ...month("2026-06", "OPEN"), cost_basis: basis });
+    expect(check(env), JSON.stringify(env.created)).toMatchObject({ status: "conflict", purchases: { count: 1, order_and_exchange_fees_eur: 2.1, entries_with_unknown_fee: 0 } });
   });
 });

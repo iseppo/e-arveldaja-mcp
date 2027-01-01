@@ -23,6 +23,7 @@ import {
   getCashFlowCategoryRule, getLiabilityClassificationRule, initAccountingRulesConnection, resetAccountingRulesCache,
 } from "../accounting-rules.js";
 import { MutationIndeterminateError } from "../mutation-outcome.js";
+import { accountFacts } from "../lightyear/account-facts.js";
 
 // API-only fixture: the values below become normalized rows returned by the mock server.
 let apiOpeningFixture: Journal | null = null;
@@ -3602,5 +3603,55 @@ describe("year-end and balance-sheet cent comparisons in integer cents", () => {
     const reverted = await mutant<FinancialStatements>("tools/financial-statements.ts",
       "!eurosWithinTolerance(totalRevenue, totalExpenses, 1)", "Math.abs(currentYearPL) > 0.01");
     expect((await sweep(decide(reverted), [1, -1], [2, -2], 1)).length).toBeGreaterThan(0);
+  });
+});
+
+describe("shares against the chosen annual report", () => {
+  const extraAccounts = [
+    makeAccount({ id: 1550, balance_type: "D", account_type_est: "Varad", account_type_eng: "Assets", name_est: "Pikaajalised finantsinvesteeringud", name_eng: "Long-term financial investments" }),
+    makeAccount({ id: 8335, balance_type: "D", account_type_est: "Kulud", account_type_eng: "Expenses", name_est: "Kahjum finantsinvesteeringutelt", name_eng: "Loss on financial investments" }),
+  ];
+  const journals = () => [
+    makeJournal("2025-01-01", [makePosting(1020, "D", 1000), makePosting(2900, "C", 1000)], { id: 1 }),
+    makeJournal("2025-03-01", [makePosting(1020, "D", 400), makePosting(3100, "C", 400)], { id: 2 }),
+    makeJournal("2025-06-10", [makePosting(1550, "D", 100), makePosting(8335, "D", 1), makePosting(1020, "C", 101)], { id: 3, document_number: "LY:OR-TEST", title: "Lightyear Buy: 1.000000 SAP" }),
+  ];
+  const savedCost = () => vi.spyOn(accountFacts, "readOnly").mockReturnValue([{ lightyear_account: "TESTACCT1", broker_account: 1020, broker_dimension_id: null,
+    kind: "fee_method", periods: [{ method: "efs_micro_abridged_cost", from: "2025-07-01" }] }]);
+  afterEach(() => { vi.restoreAllMocks(); });
+  const answer = async <T>(name: string, args: Record<string, unknown>, books = journals()) =>
+    parseToolPayload<T>((await setupTool(name, { journals: books, extraAccounts })({ year: 2025, ...args })).content[0]!.text);
+
+  it("shows a conflict among the open points of the worksheet, and in its short view", async () => {
+    savedCost();
+    const sheet = async (selected?: string, books?: Journal[]) => (await answer<{ worksheet: AnnualReportWorksheet }>("generate_annual_report_data", { worksheet: { profile: { ...(selected ? { selected } : {}) } } }, books)).worksheet;
+    const conflict = await sheet("micro");
+    expect(conflict.share_method).toMatchObject({ status: "conflict", purchases: { order_fees_eur: 1, journal_ids: [3] } });
+    expect(conflict.category.attention).toEqual(expect.arrayContaining(conflict.share_method!.attention));
+    expect((await sheet()).share_method).toMatchObject({ status: "needs_answer", report_type: null });
+    expect((await sheet("micro", journals().slice(0, 2))).share_method).toBeNull();
+    const rik = { company: "Test Co", from: "2025-01-01", to: "2025-12-31", source: "form", confirmed: true, unit: "EUR", taxonomy: "worksheet-v1", rows: [{ id: "assets", amount: 1399 }] };
+    const short = await answer<annualReport.AnnualDifferences>("generate_annual_report_data", { worksheet: worksheetSchema.parse({ profile: { selected: "micro" }, rik, differences_only: true }) });
+    expect(short.share_method?.status).toBe("conflict");
+    expect(short.category_questions).toContain(short.share_method!.attention[0]);
+  });
+
+  it("warns in the year-end close without blocking it", async () => {
+    savedCost();
+    const open = await answer<YearEndClosePreview>("prepare_year_end_close", FALLBACK);
+    expect(open.share_method?.status).toBe("needs_answer");
+    expect(open.warnings).toContainEqual(expect.stringContaining("annual_report_type"));
+    const conflict = await answer<YearEndClosePreview>("prepare_year_end_close", { ...FALLBACK, annual_report_type: "micro" });
+    expect(conflict).toMatchObject({ plan_handle: expect.any(String), share_method: { status: "conflict" }, execution_status: { can_execute: true, recommended_to_execute: true } });
+    for (const text of [conflict.execution_status.reason, conflict.next_step_summary, conflict.warnings.join(" ")]) expect(text).toContain("share_method.attention");
+    vi.restoreAllMocks();
+    const silent = await answer<YearEndClosePreview>("prepare_year_end_close", FALLBACK, journals().slice(0, 2));
+    expect(silent).not.toHaveProperty("share_method");
+    expect(silent.execution_status.reason).toBe("Ready to execute.");
+
+    savedCost();
+    const journalsCreate = vi.fn().mockResolvedValue({ created_object_id: 1 });
+    await setupTool("execute_year_end_close", { journals: journals(), extraAccounts, journalsCreate })({ year: 2025, confirm: true, annual_report_type: "micro" });
+    expect(journalsCreate).toHaveBeenCalledTimes(2);
   });
 });

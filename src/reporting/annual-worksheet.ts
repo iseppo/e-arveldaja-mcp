@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { type WorksheetInput, WorksheetError, uniqueRows } from "./annual-worksheet-input.js";
 import { noteReview, screenProfile } from "./annual-worksheet-profile.js";
+import type { ShareMethodCheck } from "./share-method.js";
 import { comparisonQueue, explainComparison, type ComparisonDifference } from "./annual-worksheet-comparison.js";
 
 type Component = { account_id: number; amount: number };
@@ -32,6 +33,8 @@ interface Basis {
   journals: Journal[];
   rows: WorksheetLine[];
   ledgerIssues: string[];
+  /** Whether the chosen report allows how shares are booked. Undefined without shares. */
+  shareMethod?: ShareMethodCheck;
 }
 
 function validate(input: WorksheetInput, b: Basis) {
@@ -206,6 +209,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   const val = (id: string) => byId.get(id)!.amount;
   const profit = val("net_profit");
   const category = screenProfile(input.profile ?? {}, val("assets"), b.from, b.to);
+  category.attention.push(...b.shareMethod?.attention ?? []);
   const questions = noteReview(input);
   const comparativeProfit = priorValue("net_profit");
   const comparativeRetained = priorValue("retained");
@@ -231,7 +235,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   return {
     status: b.preliminary ? "preliminary" : "review", period: { from: b.from, to: b.to },
     scope: "Tööleht, mitte esitamisvalmiduse kinnitus. Kulu on negatiivne. Konto liikumised on jooksva perioodi suurimad kirjendid, mitte muutuse lõplik selgitus.",
-    ledger_issues: b.ledgerIssues, category, previous: source(previous),
+    ledger_issues: b.ledgerIssues, category, share_method: b.shareMethod ?? null, previous: source(previous),
     taxonomy: taxonomy?.version ?? "worksheet-v1", rows: worksheetRows,
     comparative_balance_difference_eur: priorDifference("assets", ["liabilities", "equity"]),
     missing_previous: input.profile?.first_year ? [] : worksheetRows.filter(r => r.previous_eur == null).map(r => r.id),
