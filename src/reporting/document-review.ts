@@ -34,7 +34,8 @@ export interface DocumentReview {
   request_draft: { scope: "page"; send: false; text: string } | null;
 }
 
-const pageSize = 10;
+// Every page reads the full lists again, so a month should fit in few pages.
+export const pageSize = 30;
 const priority = { missing: 0, uncertain: 1, covered: 2, internal_transfer: 3 };
 
 // The only interpolated fields are checked numeric IDs, canonical dates and EUR amounts.

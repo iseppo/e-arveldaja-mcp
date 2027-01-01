@@ -879,16 +879,16 @@ describe("month_end_close_checklist", () => {
   });
 
   it("pages evidence against a stable source and withholds the draft if a previous page changes", async () => {
-    const transactions = Array.from({ length: 11 }, (_, i) => ({
+    const transactions = Array.from({ length: 31 }, (_, i) => ({
       id: i + 1, date: "2024-03-01", status: "CONFIRMED", amount: i + 1, type: "C",
       accounts_dimensions_id: 1, cl_currencies_id: "EUR", uploaded_files_id: 77 + i,
     }));
     const handler = setupTool("month_end_close_checklist", { transactions });
     const first = (await monthReview(handler)).document_review!;
-    expect(first).toMatchObject({ total: 11, next_offset: 10, complete: true, counts: { covered: 11 } });
+    expect(first).toMatchObject({ total: 31, next_offset: 30, complete: true, counts: { covered: 31 } });
     const page = { document_offset: first.next_offset, document_source: first.source };
     const next = (await monthReview(handler, page)).document_review!;
-    expect(next.items.map(row => row.id)).toEqual([11]);
+    expect(next.items.map(row => row.id)).toEqual([31]);
     expect(next.next_offset).toBeUndefined();
     expect(clearRuntimeCachesMock).toHaveBeenCalledTimes(2);
     transactions[0].uploaded_files_id = 0;

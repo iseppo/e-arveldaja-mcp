@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **Checking the next month no longer starts from zero.** The server remembers the payment details it has verified and reads again only what changed. A cancelled and re-confirmed payment counts as changed. Details: applies to `month_end` and `aging` while the server runs. `fresh: true` or `clear_cache` reads everything again.
+- **Long month-end checks take less time, and a month fits in fewer pages.** Steps that only report progress no longer read all lists again. The last step still does and stops if anything changed meanwhile. Document pages hold 30 items instead of 10.
+
 ## [0.79.1] - 2027-01-01
 
 - **Foreign-currency invoices whose euro balance is fully settled no longer block every month.** A customer or supplier was held for review forever after one invoice in another currency. Now the hold applies only while an invoice is open or something else about the balance is unexplained. Details: `currency_review` in the dated balances used by `aging`, `month_end` and `year_check`.

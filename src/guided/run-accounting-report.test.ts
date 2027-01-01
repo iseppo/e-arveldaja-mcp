@@ -1,3 +1,4 @@
+import { forgetVerifiedDetails } from "../reporting/verified-details.js";
 import { describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -56,7 +57,7 @@ describe("run_accounting_report façade", () => {
     expect(result.content[0]!.text).not.toContain("2023-02-31");
   });
   it("accepts document pages only for month_end and keeps the full and compact page sizes equal", async () => {
-    const handler = setup(makeApi({ transactions: { listAll: async () => Array.from({ length: 11 }, (_, i) => ({
+    const handler = setup(makeApi({ transactions: { listAll: async () => Array.from({ length: 31 }, (_, i) => ({
       id: i + 1, type: "C", amount: i + 1, status: "CONFIRMED", accounts_dimensions_id: 1,
       cl_currencies_id: "EUR", date: "2023-02-28", description: "PRIVATE NOTE", uploaded_files_id: 7 + i,
     })) } }));
@@ -64,15 +65,15 @@ describe("run_accounting_report façade", () => {
     const result = await handler({ ...args, detail: "full" });
     const payload = parseToolPayload<import("../tools/financial-statements.js").MonthEndChecklistExtras>(result.content[0]!.text);
     const first = payload.document_review!;
-    expect(first.items).toHaveLength(10);
-    expect(first.next_offset).toBe(10);
+    expect(first.items).toHaveLength(30);
+    expect(first.next_offset).toBe(30);
     expect(payload.close_checklist).toMatchObject({ status: "clear", period: { to: "2023-02-28" } });
     expect(result.content[0]!.text).not.toContain("PRIVATE NOTE");
     const page = { document_offset: first.next_offset, document_source: first.source };
     expect(await handler({ report: "aging", ...page })).toMatchObject({ isError: true });
     const next = await handler({ ...args, ...page });
     expect(parseToolPayload<unknown>(next.content[0]!.text)).toMatchObject({
-      document_review: { source: first.source, items: [{ id: 11 }] },
+      document_review: { source: first.source, items: [{ id: 31 }] },
     });
   });
 
@@ -158,6 +159,156 @@ describe("run_accounting_report façade", () => {
       vi.unstubAllGlobals();
       resetApiCaches();
     }
+  });
+
+  describe("requests over MCP for 250 payments", () => {
+    const day = "2022-05-04";
+    async function connect(postingIds = true) {
+      resetApiCaches();
+      forgetVerifiedDetails();
+      const headers = Array.from({ length: 250 }, (_, i) => ({
+        id: 88001 + i, status: "CONFIRMED", date: day, type: "C", clients_id: 12, amount: 4,
+        accounts_dimensions_id: 1, cl_currencies_id: "EUR",
+      }));
+      let posting = 1;
+      const withIds = (j: ReturnType<typeof makeJournal>) =>
+        ({ ...j, postings: j.postings!.map(p => postingIds ? { ...p, id: posting++ } : p) });
+      const payment = (t: typeof headers[number]) => withIds(makeJournal(t.date, [makePosting(2110, "D", t.amount), makePosting(1020, "C", t.amount)],
+        { id: t.id + 1000, clients_id: 12, operation_type: "TRANSACTION", operations_id: t.id }));
+      const invoice = (id: number) => ({ id, number: "P" + id, status: "CONFIRMED", clients_id: 12, payment_status: "PAID",
+        cl_currencies_id: "EUR", create_date: day, journal_date: day, term_days: 15, gross_price: 1000, liability_accounts_id: 2110 });
+      const lists: Record<string, any[]> = {
+        "/transactions": headers, "/purchase_invoices": [invoice(1)],
+        "/journals": [withIds(makeJournal(day, [makePosting(5100, "D", 1000), makePosting(2110, "C", 1000)],
+          { id: 78900, clients_id: 12, operation_type: "PURCHASE_INVOICE", operations_id: 1 })), ...headers.map(payment)],
+      };
+      const accounts = [makeAccount(2110, "C", "Kohustused", "Võlad tarnijatele"),
+        makeAccount(5100, "D", "Kulud", "Ost"), makeAccount(1020, "D", "Varad", "Pank")];
+      const paidInvoice = new Map<number, number>();
+      const calls: string[] = [];
+      vi.stubGlobal("fetch", async (url: string) => {
+        const path = new URL(url).pathname.replace(/^\/v1/, "");
+        calls.push(path);
+        const tx = headers.find(t => path === "/transactions/" + t.id);
+        const data = tx ? { ...tx, items: [{ amount: tx.amount, accounts_id: 2110, relation_table: "purchase_invoices", relation_id: paidInvoice.get(tx.id) ?? 1 }] }
+          : path === "/accounts" ? accounts : path === "/invoice_info" ? { invoice_company_name: "Näidis OÜ" }
+          : path === "/account_dimensions" || path === "/bank_accounts" ? [] : { current_page: 1, total_pages: 1, items: lists[path] ?? [] };
+        return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+      });
+      const { server } = await createMcpServer({
+        configs: [{ name: "fixture", config: { apiKeyId: "fixture", apiPublicValue: "public-fixture",
+          apiPassword: "synthetic-only", baseUrl: "https://demo-rmp-api.rik.ee/v1" } }],
+        setupInfo: TOOL_SURFACE_SETUP_INFO, toolProfile: "guided", connect: false,
+      });
+      const client = new Client({ name: "request-count", version: "1" });
+      const pace = vi.spyOn(RequestPace.prototype, "reserve").mockReturnValue(0);
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      await Promise.all([client.connect(ct), server.connect(st)]);
+      /** One call, with the payment details and list reads it took. */
+      const call = async (args: Record<string, unknown>, name = "run_accounting_report") => {
+        calls.length = 0;
+        const result = await client.callTool({ name, arguments: args });
+        const text = (result.content as Array<{ text: string }>)[0]!.text;
+        expect(result.isError, text).not.toBe(true);
+        return { value: parseToolPayload<any>(text), details: calls.filter(c => c.startsWith("/transactions/")),
+          lists: calls.filter(c => c in lists).length };
+      };
+      const finish = async (args: Record<string, unknown>) => {
+        let step = await call(args), details = step.details.length, steps = 1;
+        while (step.value.balance_progress?.status === "pending") {
+          step = await call({ ...args, balance_handle: step.value.balance_progress.balance_handle });
+          details += step.details.length;
+          if (++steps > 9) throw new Error("The check does not finish.");
+        }
+        return { ...step, total: details, steps };
+      };
+      const close = async () => {
+        await Promise.allSettled([client.close(), server.close()]);
+        pace.mockRestore();
+        vi.unstubAllGlobals();
+        resetApiCaches();
+        forgetVerifiedDetails();
+      };
+      return { call, finish, close, headers, lists, payment, paidInvoice };
+    }
+    const may = { report: "month_end", month: "2022-05" }, june = { report: "month_end", month: "2022-06" };
+    const open = (step: { value: any }) => step.value.open_balances.payables.total_open;
+
+    it("does not read unchanged payments again for another month, for aging or after a restart", async () => {
+      const s = await connect();
+      try {
+        expect(await s.finish(may)).toMatchObject({ total: 250, steps: 3 });
+        const next = await s.finish(june);
+        expect(next).toMatchObject({ total: 0, steps: 1 });
+        expect(open(next)).toBe(0);
+        expect(next.lists).toBeGreaterThanOrEqual(3);
+        const aging = await s.finish({ report: "aging", as_of_date: "2022-05-31" });
+        expect(aging).toMatchObject({ total: 0, steps: 1, value: { payables: { cutoff: { total_open: 0 } } } });
+      } finally { await s.close(); }
+    });
+    it("reads a payment again when it was confirmed anew under the same journal ID", async () => {
+      const s = await connect();
+      try {
+        expect(open(await s.finish(may))).toBe(0);
+        // Same payment row and journal ID, new posting IDs: now it pays invoice 2.
+        const tx = s.headers[7], id = tx.id;
+        const at = s.lists["/journals"].findIndex(j => j.id === id + 1000);
+        s.paidInvoice.set(id, 2);
+        s.lists["/journals"][at] = s.payment(tx);
+        const again = await s.finish(june);
+        expect(again).toMatchObject({ details: ["/transactions/" + id], total: 1 });
+        expect(open(again)).toBeNull();
+      } finally { await s.close(); }
+    });
+    it("reads a payment again when its own row changed", async () => {
+      const s = await connect();
+      try {
+        await s.finish(may);
+        Object.assign(s.headers[3], { description: "parandatud" });
+        expect((await s.finish(june)).details).toEqual(["/transactions/" + s.headers[3].id]);
+      } finally { await s.close(); }
+    });
+    it("remembers nothing when postings have no IDs", async () => {
+      const s = await connect(false);
+      try {
+        await s.finish(may);
+        expect((await s.finish(june)).total).toBe(250);
+      } finally { await s.close(); }
+    });
+    it("reads everything again after clear_cache or with fresh", async () => {
+      const s = await connect();
+      try {
+        await s.finish(may);
+        expect((await s.call({ ...june, fresh: true })).details).toHaveLength(100);
+        forgetVerifiedDetails();
+        expect((await s.call(june)).details).toHaveLength(100);
+      } finally { await s.close(); }
+    });
+    it.each([may, { report: "aging", as_of_date: "2022-05-31" }])("does not read the lists again only to report progress ($report)", async args => {
+      const s = await connect();
+      try {
+        const first = await s.call(args);
+        const second = await s.call({ ...args, balance_handle: first.value.balance_progress.balance_handle });
+        expect(second.value.balance_progress).toMatchObject({ status: "pending", verified: 200, remaining: 50 });
+        expect(second).toMatchObject({ lists: 0 });
+        const last = await s.call({ ...args, balance_handle: second.value.balance_progress.balance_handle });
+        expect(last.lists).toBeGreaterThanOrEqual(3);
+        expect(last.value.balance_progress).toBeUndefined();
+      } finally { await s.close(); }
+    });
+    it("does not finish a check when a row changed while it was in progress", async () => {
+      const s = await connect();
+      try {
+        const first = await s.call(may);
+        s.headers[249].amount = 5;
+        const second = await s.call({ ...may, balance_handle: first.value.balance_progress.balance_handle });
+        const last = await s.call({ ...may, balance_handle: second.value.balance_progress.balance_handle });
+        expect(last.value).toMatchObject({ balance_progress: { status: "restart_required" }, summary: { ready_to_close: false } });
+        expect(last.value).not.toHaveProperty("document_review");
+        // The restart keeps everything that did not change.
+        expect((await s.finish(may)).total).toBe(50);
+      } finally { await s.close(); }
+    });
   });
 
   it("reports the EMTA double expense before declaring a month ready", async () => {

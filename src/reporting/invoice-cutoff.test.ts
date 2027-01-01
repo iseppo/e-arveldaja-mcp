@@ -469,7 +469,7 @@ describe("dated invoice control ledger", () => {
       const sales = Array.from({ length: 101 }, (_, i) => sale(i + 1, { payment_status: i ? "NOT_PAID" : "PAID" }));
       const journals = [...sales.map(inv => entry(1000 + inv.id!, ar, 3100, 1000, "SALE_INVOICE", inv.id!)),
         entry(2001, 5100, ap, 1000, "PURCHASE_INVOICE", 1), entry(2002, ap, ar, 1000, "SETTLEMENT", 5),
-        ...Array.from({ length: 11 }, (_, i) => entry(3000 + i, 5100, 1020, 20, "ENTRY", 3000 + i))];
+        ...Array.from({ length: 31 }, (_, i) => entry(3000 + i, 5100, 1020, 20, "ENTRY", 3000 + i))];
       const get = vi.fn(async (id: number) => ({ ...sales[id - 1], settlements: id === 1 ? [5] : [] }));
       const api = { journals: { listAll: async () => journals, listAllWithPostings: async () => journals },
         readonly: { getAccounts: async () => accounts, getAccountDimensions: async () => [], getBankAccounts: async () => [],
@@ -480,15 +480,15 @@ describe("dated invoice control ledger", () => {
       const ops = createReportingOperations(api, true);
       const run = async (balanceHandle?: string, documentSource?: string) => {
         const result = await ops.run({ report: "month_end", month: "2026-12", balanceHandle,
-          documentSource, documentOffset: documentSource ? 10 : undefined });
+          documentSource, documentOffset: documentSource ? 30 : undefined });
         if (!result.ok || result.value.report !== "month_end") throw Error("Missing month");
         return result.value;
       };
       const handle = (await run()).balance_progress!.balance_handle!;
       const first = await run(handle);
-      expect(first.document_review).toMatchObject({ complete: true, next_offset: 10 });
+      expect(first.document_review).toMatchObject({ complete: true, next_offset: 30 });
       const source = first.document_review!.source;
-      expect((await run(undefined, source)).document_review).toMatchObject({ offset: 10, source, complete: true });
+      expect((await run(undefined, source)).document_review).toMatchObject({ offset: 30, source, complete: true });
       expect(get).toHaveBeenCalledTimes(101);
       expect((await run(handle)).balance_progress?.status).toBe("restart_required");
       sales[0].gross_price = 999;

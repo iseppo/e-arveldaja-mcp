@@ -1,0 +1,45 @@
+import { createHash } from "node:crypto";
+import { canonicalPlanJson } from "../plan-canonicalization.js";
+import type { ApiContext } from "../tools/crud/shared.js";
+import type { Journal } from "../types/api.js";
+
+// Verified payment allocations and settlement links, kept between reports so
+// that the next month does not read every payment again. Lists never carry
+// them, so each costs one request.
+//
+// A remembered detail is used only while its list row and journals are
+// identical. Checked live 2027-01-01: cancelling and confirming a payment
+// again keeps the journal ID and number but always creates new posting IDs.
+// Without posting IDs there is no such proof and nothing is remembered.
+const maxBytes = 16 * 1024 * 1024;
+interface Memory { bytes: number; rows: Map<string, { evidence: string; json: string }> }
+let memories = new WeakMap<ApiContext["transactions"], Memory>();
+
+/** For clear_cache and an explicit `fresh`: read every detail again. */
+export function forgetVerifiedDetails(): void {
+  memories = new WeakMap();
+}
+
+/** Identifies the exact state of a row; undefined when its journals cannot prove it. */
+export function detailEvidence(identity: string, row: object, journals: readonly Journal[] | undefined): string | undefined {
+  if (!journals?.length || !journals.every(j => Number.isSafeInteger(j.id) && j.postings?.length &&
+    j.postings.every(p => Number.isSafeInteger(p.id) && p.id! > 0))) return undefined;
+  const hash = createHash("sha256").update(canonicalPlanJson([identity, row]));
+  for (const text of journals.map(j => canonicalPlanJson(j)).sort()) hash.update("\n" + text);
+  return hash.digest("hex");
+}
+
+export function recallDetail<T>(connection: ApiContext["transactions"], key: string, evidence: string | undefined): T | undefined {
+  const row = evidence && memories.get(connection)?.rows.get(key);
+  return row && row.evidence === evidence ? JSON.parse(row.json) as T : undefined;
+}
+
+export function rememberDetail(connection: ApiContext["transactions"], key: string, evidence: string | undefined, value: unknown): void {
+  if (!evidence) return;
+  let memory = memories.get(connection);
+  const json = JSON.stringify(value);
+  const bytes = Buffer.byteLength(json) + key.length + 128;
+  if (!memory || memory.bytes + bytes > maxBytes) memories.set(connection, memory = { bytes: 0, rows: new Map() });
+  memory.bytes += bytes;
+  memory.rows.set(key, { evidence, json });
+}

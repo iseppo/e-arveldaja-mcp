@@ -19,6 +19,8 @@ import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { wrapMissingDocuments } from "../tools/document-audit.js";
 import { documentPageSchema } from "../tools/financial-statements.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
+import { isInterimBalanceRead } from "../reporting/cutoff-session.js";
+import { forgetVerifiedDetails } from "../reporting/verified-details.js";
 import type {
   AccountingReportResult,
   AgingSide,
@@ -364,7 +366,10 @@ export function registerRunAccountingReportTool(
       }
       // Active-connection scope, like clear_cache's default: a guided user
       // refreshing one company's report must not drop the other companies' caches.
-      const refresh = args.fresh || args.coverage === "complete" || balanceRead;
+      // A continuation that only reports progress keeps the lists it has just
+      // read. The one that finishes the check refreshes them and compares.
+      const refresh = args.fresh || args.coverage === "complete" || (balanceRead && !isInterimBalanceRead(args.balance_handle));
+      if (args.fresh) forgetVerifiedDetails();
       const activeConnectionIndex = refresh ? options.getActiveConnectionIndex?.() : undefined;
       const cacheClear = refresh
         ? clearRuntimeCaches(activeConnectionIndex !== undefined ? { connectionIndex: activeConnectionIndex } : {})

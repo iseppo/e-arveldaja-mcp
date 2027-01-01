@@ -48,6 +48,17 @@ function currentKey(handle: string) {
   return handle;
 }
 
+/** Detail reads per call. */
+export const balanceBatch = 100;
+
+/** True when this continuation cannot finish the check, so its answer is only
+ * progress. The lists may then come from the cache: the last call reads them
+ * all again and refuses to finish when anything differs. */
+export function isInterimBalanceRead(handle: string | undefined): boolean {
+  const session = handle === undefined ? undefined : sessions.get(currentKey(handle));
+  return session !== undefined && session.expires > performance.now() && counts(session).remaining > balanceBatch;
+}
+
 function counts(session: Session) {
   const verified = session.items.size + session.offsets.size;
   const unverified = session.failures.size;

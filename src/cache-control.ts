@@ -5,6 +5,7 @@ import { readonlyCache } from "./api/readonly.api.js";
 import { readOnly } from "./annotations.js";
 import { registerTool } from "./mcp-compat.js";
 import { toMcpJson } from "./mcp-json.js";
+import { forgetVerifiedDetails } from "./reporting/verified-details.js";
 import { clearAllVatWarnings, clearVatWarnings } from "./tools/purchase-vat-defaults.js";
 
 const CLEARED_CACHES = ["api_responses", "reference_data", "vat_warning_dedupe"] as const;
@@ -71,6 +72,7 @@ export function registerCacheControlTool(
     async ({ scope }) => {
       const requestedScope = scope ?? "active_connection";
       const activeConnectionIndex = options.getActiveConnectionIndex();
+      forgetVerifiedDetails();
       const result = requestedScope === "all" || activeConnectionIndex === undefined
         ? clearRuntimeCaches()
         : clearRuntimeCaches({ connectionIndex: activeConnectionIndex });

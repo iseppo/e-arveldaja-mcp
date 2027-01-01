@@ -13,6 +13,7 @@ import { readOnly } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { isOpenInvoiceThrough } from "./aging-analysis.js";
 import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalanceProgress, type Cutoff } from "../reporting/invoice-cutoff.js";
+import { isInterimBalanceRead } from "../reporting/cutoff-session.js";
 import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
 import { reviewDocuments, type DocumentReview } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
@@ -497,11 +498,17 @@ export async function loadMonthEndScan(
   const lastDay = getMonthLastDay(month);
   const dateTo = `${month}-${String(lastDay).padStart(2, "0")}`;
 
+  // Attachment changes can leave the modification cursor unchanged, so an
+  // answer that reviews documents reads full lists, as the direct attachment
+  // audit does. A continuation that only reports progress may reuse them.
+  const resumable = hintMode === "guided";
+  if (resumable && !isInterimBalanceRead(balanceHandle)) {
+    api.journals.invalidateListCache?.();
+    api.transactions.invalidateListCache?.();
+  }
   const [allJournals, allTx, allSales, allPurchases] = await Promise.all([
-    // Attachment changes can leave the modification cursor unchanged.
-    // Read full lists as the direct attachment audit does.
-    api.journals.listAll(),
-    api.transactions.listAll(),
+    api.journals.listAll(...(resumable ? [{ reportOnly: true }] : [])),
+    api.transactions.listAll(...(resumable ? [{ reportOnly: true }] : [])),
     enableSales ? api.saleInvoices.listAll() : Promise.resolve([] as SaleInvoice[]),
     api.purchaseInvoices.listAll(),
   ]);

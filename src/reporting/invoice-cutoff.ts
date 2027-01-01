@@ -15,7 +15,9 @@ import { todayInTallinn } from "../local-date.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { YearLedger } from "./year-check/types.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
-import { balanceSession, offerDocumentSnapshot, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
+import { detailEvidence, recallDetail, rememberDetail } from "./verified-details.js";
+import { getBundleRecordIdentity } from "../accounting-rules.js";
+import { balanceBatch, balanceSession, offerDocumentSnapshot, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
 export type { BalanceRead, BalanceProgress } from "./cutoff-session.js";
 
 type Invoice = SaleInvoice | PurchaseInvoice;
@@ -94,6 +96,8 @@ export function verifiedOffsets(inv: Invoice, detail: Invoice): number[] | undef
   return [...new Set(detail.settlements)];
 }
 
+const detailBudget = balanceBatch;
+
 export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | null, purchases: PurchaseInvoice[] | null,
   knownTransactions?: Transaction[], warnings: string[] = [], read?: BalanceRead): Promise<Books | undefined> {
   if (read) {
@@ -134,9 +138,21 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
   const { journals } = ledger;
   const need = matchingControlTransactions(accounts, journals, sales, purchases, transactions);
   const candidates = offsetCandidates(journals, [...(sales ?? []), ...(purchases ?? [])]).filter(inv => inv.settlements == null);
-  const detailBudget = 100;
   const total = need.length + candidates.length;
-  if (!read && total > detailBudget) {
+  const identity = getBundleRecordIdentity().stableIdentity;
+  const registrations = indexBy(journals.filter(j => j.registered && !j.is_deleted && j.operation_type === "TRANSACTION"), j => j.operations_id);
+  const settlements = indexBy(journals.filter(j => j.registered && !j.is_deleted && j.operation_type === "SETTLEMENT"), j => j.clients_id ?? undefined);
+  const sources = [
+    ...need.map(tx => ({ key: "payment/" + tx.id, evidence: detailEvidence(identity, tx, registrations.get(tx.id!)) })),
+    ...candidates.map(inv => ({ key: ("sale_invoice_type" in inv ? "sale/" : "purchase/") + inv.id,
+      evidence: detailEvidence(identity, inv, settlements.get(inv.clients_id)) })),
+  ];
+  const known = new Map<number, unknown>();
+  sources.forEach(({ key, evidence }, index) => {
+    const value = recallDetail(api.transactions, key, evidence);
+    if (value !== undefined) known.set(index, value);
+  });
+  if (!read && total - known.size > detailBudget) {
     warnings.push(`Cutoff needs more than ${detailBudget} additional reads (${need.length} payments, ${candidates.length} possible settlement links across the full history, including later dates). ` +
       "Historical balances and advances are unverified. Aging uses current invoice statuses and face values only. " +
       "Use run_accounting_report for the same month_end or aging report and continue with balance_handle.");
@@ -148,9 +164,18 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
   if (paged && !session) return;
   const items = session?.items ?? new Map<number, NonNullable<Transaction["items"]>>();
   const links = session?.offsets ?? new Map<number, number[]>();
-  const priorVerified = items.size + links.size;
   const failures = session?.failures ?? new Map<number, string>();
   let sizeLimit = false;
+  for (const [index, value] of known) {
+    if (items.has(index) || links.has(index) || failures.has(index)) continue;
+    if (index < need.length) keep(items, index, value as NonNullable<Transaction["items"]>);
+    else keep(links, index, value as number[]);
+  }
+  const priorVerified = items.size + links.size;
+  function keep<T extends unknown[]>(target: Map<number, T>, index: number, value: T) {
+    if (!session) target.set(index, value);
+    else if (!storeDetail(session, target, index, value)) sizeLimit = true;
+  }
   function unresolved(index: number, reason: string) {
     // Never mark an unavailable row as attempted during a 429 batch.
     if (limited && reason === "unavailable") return;
@@ -167,16 +192,16 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
       const detail = api.transactions.get && await attempt(() => api.transactions.get(tx.id!));
       const match = detail && mergeControlTransaction(tx, detail);
       if (!match?.items) return unresolved(index, !detail ? "unavailable" : !detail.items?.length ? "missing allocations" : "payment mismatch");
-      if (!session) items.set(index, match.items);
-      else if (!storeDetail(session, items, index, match.items)) sizeLimit = true;
+      keep(items, index, match.items);
+      rememberDetail(api.transactions, sources[index].key, sources[index].evidence, match.items);
     } else {
       const inv = candidates[index - need.length];
       const resource = "sale_invoice_type" in inv ? api.saleInvoices : api.purchaseInvoices;
       const detail = resource?.get && await attempt<Invoice>(() => resource.get(inv.id!));
       const ids = detail && verifiedOffsets(inv, detail);
       if (!ids) return unresolved(index, detail ? "unverified settlement links" : "unavailable");
-      if (!session) links.set(index, ids);
-      else if (!storeDetail(session, links, index, ids)) sizeLimit = true;
+      keep(links, index, ids);
+      rememberDetail(api.transactions, sources[index].key, sources[index].evidence, ids);
     }
   }
   const pending: number[] = [];
