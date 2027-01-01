@@ -142,6 +142,8 @@ export interface ReceiptBatchFileResult {
   file: ReceiptFileInfo;
   classification: ReceiptClassification;
   status: ReceiptBatchStatus;
+  /** dry_run_preview only: why create_and_confirm would leave this receipt for review, creating nothing (mode create still makes the draft). */
+  confirm_hold?: string;
   extracted?: ExtractedReceiptFields;
   /** Optional layout and VAT guidance, added after booking decisions. */
   document_knowledge?: DocumentKnowledge;

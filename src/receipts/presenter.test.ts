@@ -812,6 +812,11 @@ describe("guided batch hints", () => {
     expect(summary.next_action_note).toContain("mode='create_and_confirm' with plan_handles.create_and_confirm");
     expect(summary.next_action_note).toContain("only after the owner approves its complete effects");
     expect(summary.plan_handles).toEqual(handles);
+    // Nothing would be confirmed: that mode is not recommended.
+    const held = { ...result, results: result.results.map(row => ({ ...row, status: "dry_run_preview" as const, confirm_hold: "create_and_confirm would leave this receipt for review" })) };
+    const note = renderReceiptBatchCompact(compactInput(held)).summary.next_action_note;
+    expect(note).toContain("Do not recommend mode='create_and_confirm'");
+    expect(note).toContain("confirms them in e-arveldaja");
     // The standard/full envelope can confirm later and stays as it was.
     expect(JSON.stringify(renderFull(result))).not.toContain("next_action_note");
   });

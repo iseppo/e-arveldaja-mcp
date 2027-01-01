@@ -1018,6 +1018,9 @@ async function processSingleReceipt(
         booking_suggestion: bookingSuggestion,
       });
     }
+    const confirmGate = options.dryRun ? shouldGateCreation(preCreateSummary, "create_and_confirm") : undefined;
+    const confirmHold = confirmGate?.gate
+      ? `create_and_confirm would leave this receipt for review and create nothing: confidence is ${preCreateSummary.confidence} (${confirmGate.reason}).` : undefined;
 
     // The pure amount checks of the booking (source gate, VAT-rate review,
     // createAndSetTotals' totals rules) run BEFORE the supplier is
@@ -1147,6 +1150,7 @@ async function processSingleReceipt(
       file,
       classification,
       status: created.status,
+      ...(confirmHold !== undefined && created.status === "dry_run_preview" ? { confirm_hold: confirmHold } : {}),
       extracted,
       llm_fallback: summarize(),
       supplier_resolution: materializedSupplierResolution,
@@ -1670,6 +1674,7 @@ function computeBatchFingerprint(
       // and totals (folded gross vs net + input VAT, reverse charge), so a VAT
       // status change between preview and execute is plan drift.
       prepared_booking: preparedBookingOf(result, context),
+      ...(effect === "create_and_confirm" && result.confirm_hold !== undefined ? { confirm_hold: result.confirm_hold } : {}),
     });
   });
   const bankTx: PlanData[] = bankTransactions.map(tx => stripUndefinedDeep(snapshotBankTransaction(tx)) as unknown as PlanData);
@@ -1697,12 +1702,13 @@ function receiptEffectReviews(fingerprint: PlanRecord) {
   const confirm = fingerprint.execution_effect === "create_and_confirm";
   const banks = fingerprint.bank_transactions as PlanRecord[];
   return (fingerprint.files as PlanRecord[]).filter(file => file.status === "dry_run_preview").map(file => {
+    const held = file.confirm_hold ?? null;
     const invoiceReference = `receipt:${file.file_index}:future_purchase_invoice`;
     const supplierReference = file.supplier_client_id === null ? `receipt:${file.file_index}:future_supplier` : null;
     const match = file.bank_match as PlanRecord | null;
     const bank = match ? banks.find(tx => tx.id === match.transaction_id) : undefined;
     const bankId = bank?.id;
-    const eligible = confirm && match && match.ambiguous === false && typeof match.confidence === "number" && match.confidence >= 90 && !match.cross_currency && typeof bankId === "number" && bank?.status === "PROJECT" && bank.is_deleted === false && bank.trusted_direction === "outgoing" && Array.isArray(bank.invalid) && bank.invalid.length === 0;
+    const eligible = confirm && held === null && match && match.ambiguous === false && typeof match.confidence === "number" && match.confidence >= 90 && !match.cross_currency && typeof bankId === "number" && bank?.status === "PROJECT" && bank.is_deleted === false && bank.trusted_direction === "outgoing" && Array.isArray(bank.invalid) && bank.invalid.length === 0;
     const clientTransition: PlanData = !eligible ? null : supplierReference !== null
       ? { from: bank.clients_id!, to_supplier_reference: supplierReference }
       : bank.clients_id === file.supplier_client_id ? null : { from: bank.clients_id!, to: file.supplier_client_id! };
@@ -1710,13 +1716,14 @@ function receiptEffectReviews(fingerprint: PlanRecord) {
       kind: "planned_receipt_effect", file_index: file.file_index!, relative_path: file.relative_path!, source_sha256: file.source_sha256!,
       invoice_reference: invoiceReference, invoice_number: file.invoice_number!,
       supplier_client_id: file.supplier_client_id!, supplier_identity: file.supplier_identity!,
-      create_supplier: supplierReference !== null, supplier_reference: supplierReference,
+      create_supplier: held === null && supplierReference !== null, supplier_reference: supplierReference,
       gross_amount: file.gross_amount!, currency: file.currency!,
       // The bound booking the create writes (rows with accounts, dimensions, VAT
       // fields; liability account; totals), so the owner approves the accounting
       // choices, not only the supplier and amount.
       prepared_booking: file.prepared_booking ?? null,
-      create_invoice: true, upload_document: true, confirm_invoice: confirm,
+      create_invoice: held === null, upload_document: held === null, confirm_invoice: confirm && held === null,
+      ...(held !== null ? { held_for_review: held } : {}),
       bank_confirmation: eligible ? {
         transaction_id: bankId, distribution: { related_table: "purchase_invoices", invoice_reference: invoiceReference, amount: file.gross_amount! },
         client_transition: clientTransition,
