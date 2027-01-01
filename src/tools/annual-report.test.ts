@@ -613,6 +613,13 @@ describe("buildAnnualReportData", () => {
     await expect(run({ ...preparation, balances: [...preparation.balances, ...preparation.balances] })).rejects.toThrow(/Duplicate/);
     await expect(run({ ...preparation, balances: [{ ...preparation.balances[0], account_id: 3100 }] })).rejects.toThrow(/inventory/);
   });
+  it("shows an invoice as unpaid for every unpaid status e-arveldaja returns", () => {
+    const rows = ["NOT_PAID", "", null, "PARTIALLY_PAID", undefined, "PAID"].map((payment_status, i) =>
+      ({ id: i + 1, status: "CONFIRMED", journal_date: "2026-11-30", payment_status }) as never);
+    expect(invoiceFollowup("2026-11-30", "2027-01-02", rows, [], [], 0).rows.map(r => [r.invoice_id, r.paid_now]))
+      .toEqual([[1, false], [2, false], [3, false], [4, false], [5, null]]);
+  });
+
   it("uses the same 45-day boundary as year_check", () => {
     const window = (date: string) => invoiceFollowup("2026-11-30", date, [], [], [], 0);
     expect(window("2027-01-13").window_open).toBe(true);
