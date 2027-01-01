@@ -205,7 +205,8 @@ describe("month_overview with partial data", () => {
     const o = await overviewOf(b, { fail: path => path === "/transactions/" + unread.id ? 404 : undefined });
     expect(o.overdue.receivables).toMatchObject({ status: "partial", total: null, known_part: 8142.66 + 120, count: 2,
       unresolved: { partners: 1, invoices: 2, face_value: 900 }, reason: expect.stringContaining("ka tasutud arved") });
-    expect(question(o, "unresolved_partners")).toMatchObject({ count: 1, invoices: 2, face_value: 900, affects: ["overdue"] });
+    expect(question(o, "unresolved_partners")).toMatchObject({ count: 1, invoices: 2, face_value: 900, affects: ["overdue"],
+      partners: [{ side: "customer", clients_id: 16, who: expect.stringMatching(/UNTRUSTED_OCR_START[^]*Klient 16/), invoices: 2 }] });
     expect(o.overdue.payables.status).toBe("ok");
     expect(o.profit.revenue).toBe(6785.55);
     // The document check needs every payment, so it says that it is not complete.
@@ -314,8 +315,8 @@ describe("month_overview with partial data", () => {
     const plain = await overviewOf(serviceCompany());
     await close!();
     const b = serviceCompany();
-    const wrong = b.entry(LAST + "-08", [b.d(5230, 1000), b.c(1020, 1000)]);
-    b.entry(LAST + "-08", [b.c(5230, 1000), b.d(1020, 1000)], { parent_id: wrong.id });
+    const wrong = b.entry(LAST + "-08", [b.d(5230, 2500), b.c(1020, 2500)]);
+    b.entry(LAST + "-08", [b.c(5230, 2500), b.d(1020, 2500)], { parent_id: wrong.id });
     const right = b.entry(LAST + "-08", [b.d(5230, 1200), b.c(1020, 1200)]);
     const s = await serve(b);
     const o = await s.overview();
@@ -331,6 +332,51 @@ describe("month_overview with partial data", () => {
     b.entry(LAST + "-08", [b.c(5230, 50), b.d(1020, 50)], { parent_id: wrong.id });
     const o = await overviewOf(b);
     expect(o.cash).toMatchObject({ money_in: 50, status: "ok" });
+  });
+
+  it("names the three largest unresolved partners, but nobody paid through payroll", async () => {
+    const b = serviceCompany();
+    const unread = [[31, 500], [32, 900], [33, 100], [34, 700]].map(([client, net]) => {
+      const inv = b.purchase("2022-09-04", 5200, net!, client, client === 32 ? { client_name: "Mari Maasikas" } : {});
+      const tx = b.pay("2022-09-20", inv);
+      inv.transactions = undefined;
+      return tx.id;
+    });
+    b.entry("2022-09-28", [b.d(5300, 10), b.c(2610, 10)], { clients_id: 32 });
+    const s = await serve(b, { fail: path => unread.some(id => path === "/transactions/" + id) ? 404 : undefined });
+    const { text } = await s.raw({ report: "month_overview", month: LAST });
+    const o = parseToolPayload<Overview>(text);
+    expect(o.overdue.payables).toMatchObject({ status: "partial", total: null });
+    expect(question(o, "unresolved_partners")).toMatchObject({ count: 4, partners: [
+      { side: "supplier", clients_id: 32, invoices: 1 }, { clients_id: 34, who: expect.stringContaining("Tarnija 34") }, { clients_id: 31 }] });
+    expect(question(o, "unresolved_partners")!.partners![0]).not.toHaveProperty("who");
+    expect(text).not.toContain("Maasikas");
+  });
+
+  it("asks about a cash account below zero, per bank account", async () => {
+    const at = async (amount: number, more: (b: MonthBooks) => void = () => {}) => {
+      const b = serviceCompany();
+      b.row("2022-10-12", "C", amount, [b.d(5200, amount)], { accounts_dimensions_id: 2 });
+      b.row(LAST + "-12", "D", 1, [b.c(3000, 1)], { accounts_dimensions_id: 2 });
+      more(b);
+      const o = await overviewOf(b);
+      await close!();
+      return o;
+    };
+    const o = await at(41);
+    // The account as a whole is well above zero.
+    expect(o.cash).toMatchObject({ status: "provisional", closing: expect.any(Number), open_questions: ["negative_cash"] });
+    expect(o.cash.closing).toBeGreaterThan(0);
+    expect(question(o, "negative_cash")).toMatchObject({ count: 1, affects: ["cash"], effect: expect.stringContaining("arvelduskrediit"),
+      accounts: [{ account_id: 1020, account: "Pank", accounts_dimensions_id: 2, name: expect.stringMatching(/UNTRUSTED_OCR_START[^]*Teine konto/), balance: -40 }] });
+    for (const part of [o.profit, o.overdue.receivables, o.overdue.payables]) expect(part.status).toBe("ok");
+    // A few cents are a known rounding difference.
+    expect(question(await at(1.1), "negative_cash")).toBeUndefined();
+    // An opening amount without a dimension could belong to either, so only the whole account counts.
+    expect(question(await at(41, b => { delete b.journals[0]!.postings[0]!.accounts_dimensions_id; }), "negative_cash")).toBeUndefined();
+    const whole = await at(41, b => b.entry(LAST + "-13", [b.d(5200, 70), b.c(1025, 70)]));
+    expect(question(whole, "negative_cash")!.accounts).toMatchObject([{ accounts_dimensions_id: 2 }, { account_id: 1025, balance: -70 }]);
+    expect(question(whole, "negative_cash")!.accounts![1]).not.toHaveProperty("name");
   });
 
   it("does not ask for the document of another month's invoice paid in this one", async () => {

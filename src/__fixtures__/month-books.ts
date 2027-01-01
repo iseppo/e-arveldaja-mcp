@@ -24,8 +24,9 @@ export function monthBooks() {
   const bankAccounts: BankAccount[] = [{ account_name_est: "Põhikonto", account_no: "1", accounts_dimensions_id: 1 },
     { account_name_est: "Teine konto", account_no: "2", accounts_dimensions_id: 2 }];
   let id = 1000, posting = 1;
-  const d = (account: number, amount: number, base?: number) => makePosting(account, "D", amount, base);
-  const c = (account: number, amount: number, base?: number) => makePosting(account, "C", amount, base);
+  const own = (account: number) => account === 1020 ? { accounts_dimensions_id: 1 } : {};
+  const d = (account: number, amount: number, base?: number) => makePosting(account, "D", amount, base, own(account));
+  const c = (account: number, amount: number, base?: number) => makePosting(account, "C", amount, base, own(account));
   function entry(date: string, postings: Posting[], more: Partial<Journal> = {}) {
     const j = makeJournal(date, postings.map(p => ({ ...p, id: posting++ })), { id: ++id, operation_type: "ENTRY", base_document_files_id: more.operation_type ? null : 1, ...more });
     journals.push(j);

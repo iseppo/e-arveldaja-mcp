@@ -17,6 +17,7 @@ import type { Account, BankAccount, Journal, PurchaseInvoice, SaleInvoice } from
 import { isCashFlowCashAccount } from "./annual-cash-flow.js";
 import { collectDocumentRows, type DocumentRow } from "./document-review-evidence.js";
 import { endsReport, type BalanceProgress } from "./invoice-cutoff.js";
+import { STATEMENT_BALANCE_TOLERANCE_EUR } from "../statement-balance-check.js";
 import { bookingOrder, withoutReversals } from "./reversals.js";
 import type { ProfitAndLossResult } from "./types.js";
 import { payrollAccountIds } from "./year-check/payroll.js";
@@ -31,6 +32,7 @@ export const UNUSUAL_COST = {
   monthsBack: 12, minMonths: 3, abovePct: 25, minEur: 100, minPctOfCosts: 3, shown: 5, entries: 2,
 } as const;
 const LARGEST_OVERDUE = 5;
+const NAMED_PARTNERS = 3;
 
 type Status = "ok" | "provisional" | "partial" | "pending" | "not_available" | "not_checked";
 type Area = "profit" | "cash" | "overdue" | "unusual_costs" | "comparisons";
@@ -52,7 +54,8 @@ export interface OpenQuestion {
   face_value?: number | null;
   invoices?: number;
   oldest_date?: string;
-  accounts?: { accounts_dimensions_id: number; months: string[]; name?: string }[];
+  accounts?: { accounts_dimensions_id?: number; account_id?: number; account?: string; name?: string; months?: string[]; balance?: number }[];
+  partners?: { side: "customer" | "supplier"; clients_id?: number; who?: string; invoices: number }[];
   affects: Area[];
   effect: string;
 }
@@ -204,15 +207,48 @@ function profitLoader(api: ApiContext, books: Books) {
   return { read, first };
 }
 
+/** What marks a payment or a client as payroll. Such names are never returned. */
+function payrollMarks(books: Books, source: Scan["source"] | undefined) {
+  const roles = payrollAccountIds(books);
+  const costs = new Set(books.accounts.filter(a => a.account_type_est === "Kulud" && roles.has(a.id)).map(a => a.id));
+  const benefits = new Set(books.accounts
+    .filter(a => /puhkus|päevaraha|töötaja|töövõtja|isikliku auto|kompensatsioon|hüvitis|lähetus/i.test(a.name_est)).map(a => a.id));
+  const debts = new Set(payrollLiabilityCandidates(resolvePayrollLiability(books.accounts)));
+  const clients = new Set<number | null | undefined>();
+  for (const j of books.journals) if (live(j) && j.postings.some(p => !p.is_deleted && (debts.has(p.accounts_id) || costs.has(p.accounts_id) ||
+    // A hotel or a fuel station sends an invoice. An employee is paid without one.
+    (j.operation_type !== "PURCHASE_INVOICE" && benefits.has(p.accounts_id))))) clients.add(j.clients_id);
+  for (const tx of source?.transactions ?? []) if (salaryPaymentEvidence(tx).explicitSalary) clients.add(tx.clients_id);
+  clients.delete(null);
+  clients.delete(undefined);
+  return { costs: new Set([...costs, ...benefits]), debts, clients };
+}
+
+/** Euro cents per dimension of one account, or for the whole account when some postings carry no dimension. */
+function dimensionBalances(books: Books, accountId: number, dateTo: string): Map<number | null, number> {
+  const sums = new Map<number | null, number>();
+  for (const row of listAccountDimensionPostings(books.journals, accountId, { dateTo })) {
+    sums.set(row.accounts_dimensions_id, (sums.get(row.accounts_dimensions_id) ?? 0) + (row.type === "D" ? 1 : -1) * toCents(row.amount));
+  }
+  // As in the statement balance check: an amount without a dimension may belong to any of them.
+  return sums.get(null) ? new Map([[null, [...sums.values()].reduce((a, b) => a + b, 0)]]) : sums;
+}
+
+/** Cash accounts below zero. Differences of a few cents, known from Wise, do not count. */
+function negativeCash(books: Books, dateTo: string) {
+  try {
+    return books.accounts.filter(isCashFlowCashAccount).flatMap(a => [...dimensionBalances(books, a.id, dateTo)]
+      .filter(([, cents]) => cents < -toCents(STATEMENT_BALANCE_TOLERANCE_EUR))
+      .map(([id, cents]) => ({ account_id: a.id, account: a.name_est, ...(id !== null && { accounts_dimensions_id: id }), balance: euros(cents) })));
+  } catch (error) { unvalued(error); return []; } // The cash block names that entry.
+}
+
 /** The largest entries behind a cost, with a name only when it cannot be a payroll recipient. */
-function costEntries(books: Books, source: Scan["source"] | undefined, documents: readonly DocumentRow[], month: string) {
+function costEntries(books: Books, source: Scan["source"] | undefined, payrollOf: ReturnType<typeof payrollMarks>, documents: readonly DocumentRow[], month: string) {
   const { from, to } = bounds(month);
   const isClosing = closingJournalTest(books.accounts);
   const journals = new Map(books.journals.filter(j => live(j) && j.effective_date >= from && j.effective_date <= to && !isClosing(j))
     .sort(bookingOrder).map(j => [j.id!, j]));
-  const payrollCosts = payrollAccountIds(books);
-  for (const a of books.accounts) if (/puhkus|päevaraha|töötaja|töövõtja|isikliku auto|kompensatsioon|hüvitis|lähetus/i.test(a.name_est)) payrollCosts.add(a.id);
-  const payrollDebts = payrollLiabilityCandidates(resolvePayrollLiability(books.accounts));
   const purchases = new Map(source?.purchases.map(p => [p.id, p]));
   const byJournal = new Map(source?.purchases.filter(p => !p.is_deleted).flatMap(p => (p.journals ?? []).map(id => [id, p] as const)));
   const transactions = new Map(source?.transactions.map(t => [t.id, t]));
@@ -227,7 +263,7 @@ function costEntries(books: Books, source: Scan["source"] | undefined, documents
       const invoice = j.operation_type !== "PURCHASE_INVOICE" ? undefined
         : j.operations_id != null ? purchases.get(j.operations_id) : byJournal.get(id);
       const payment = j.operation_type === "TRANSACTION" ? transactions.get(j.operations_id) : undefined;
-      const payroll = payrollCosts.has(accountId) || j.postings.some(p => !p.is_deleted && payrollDebts.includes(p.accounts_id)) ||
+      const payroll = payrollOf.costs.has(accountId) || payrollOf.clients.has(j.clients_id) || j.postings.some(p => !p.is_deleted && payrollOf.debts.has(p.accounts_id)) ||
         (payment && salaryPaymentEvidence(payment).explicitSalary);
       const who = payroll ? undefined : invoice?.client_name || payment?.bank_account_name || undefined;
       const document = invoice ? "purchase_invoice/" + invoice.id : payment ? "transaction/" + payment.id : "journal/" + id;
@@ -240,7 +276,7 @@ function costEntries(books: Books, source: Scan["source"] | undefined, documents
   };
 }
 
-function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: boolean) {
+function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: boolean, payrollClients: ReadonlySet<unknown>) {
   const none = { total: null, count: null };
   if (sales && !enableSales) return { status: "not_checked" as Status, ...none, reason: "Müügi tööriistad on välja lülitatud." };
   if (!loaded) return { status: "not_available" as Status, ...none, reason: "Tehingute või arvete nimekirja ei saanud lugeda. Proovi uuesti." };
@@ -272,14 +308,26 @@ function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: bool
       : noEuro > 0 ? { reason: `${noEuro} välisvaluutas arvel puudub summa eurodes.` }
       : scan.monthOpen && { reason: `Kuu ei ole lõppenud. Kasutatud on ${scan.overdueAsOf} makseseisu ja osaliselt tasutud arved on täissummas.` }),
     largest: list.items.filter(row => !row.excluded_from_eur_totals).sort((a, b) => b.gross - a.gross || a.id - b.id).slice(0, LARGEST_OVERDUE).map(row => ({
-      invoice_id: row.id, ...(row.client && { who: row.client }), open: row.gross, due_date: row.due_date, days_overdue: row.days_overdue!,
+      invoice_id: row.id, ...(row.client && !payrollClients.has(current.get(row.id)?.clients_id) && { who: row.client }), open: row.gross, due_date: row.due_date, days_overdue: row.days_overdue!,
       ...(side && current.get(row.id)?.payment_status === "PAID" && { paid_later: true as const }),
     })),
   };
 }
 
+/** The unresolved partners with the largest invoices, so the owner knows where to start. */
+function unresolvedPartners(source: Scan["source"], payrollClients: ReadonlySet<unknown>) {
+  return ([["supplier", source.payables, source.purchases], ["customer", source.receivables, source.sales]] as const).flatMap(([side, cutoff, list]) =>
+    (cutoff?.partners ?? []).filter(p => !p.verified).map(p => {
+      const rows = cutoff!.unverified.rows.filter(row => row.clients_id === p.clients_id);
+      const who = payrollClients.has(p.clients_id) ? undefined
+        : (list as readonly (SaleInvoice | PurchaseInvoice)[]).find(inv => p.clients_id && inv.clients_id === p.clients_id && inv.client_name)?.client_name;
+      return { face: rows.reduce((sum, row) => sum + Math.abs(row.face_value_eur ?? 0), 0),
+        partner: { side, ...(p.clients_id && { clients_id: p.clients_id }), ...(who && { who }), invoices: rows.length } };
+    })).sort((a, b) => b.face - a.face || (a.partner.clients_id ?? 0) - (b.partner.clients_id ?? 0)).slice(0, NAMED_PARTNERS).map(row => row.partner);
+}
+
 /** Everything known that could still change a figure. */
-function openQuestions(loaded: Scan, month: string, enableSales: boolean, missing: readonly DocumentRow[], silentBanks: NonNullable<OpenQuestion["accounts"]>) {
+function openQuestions(loaded: Scan, month: string, enableSales: boolean, payrollClients: ReadonlySet<unknown>, missing: readonly DocumentRow[], silentBanks: (NonNullable<OpenQuestion["accounts"]>[number] & { months: string[] })[]) {
   const { scan, extras } = loaded;
   const list: OpenQuestion[] = [];
   const ask = (code: string, count: number | null, affects: Area[], effect: string, more: Partial<OpenQuestion> = {}) => {
@@ -336,6 +384,7 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, missin
   ask("unresolved_partners", unresolved, ["overdue"], "Nende partnerite arvete ja maksete seos on lahtine. Arvete kogusumma sisaldab ka tasutud arveid.", {
     invoices: sides.reduce((sum, side) => sum + (side?.unverified.count ?? 0), 0),
     face_value: total(sides.map(side => side ? side.unverified.face_value_eur : 0)),
+    partners: unresolvedPartners(loaded.source, payrollClients),
   });
   const silentMonths = silentBanks.flatMap(a => a.months);
   ask("bank_rows_missing", silentBanks.length, [...(silentMonths.includes(month) ? ["profit"] as const : []),
@@ -365,16 +414,14 @@ function silentBanks(loaded: Scan, books: Books, month: string, monthOpen: boole
     if (!seen.has(tx.accounts_dimensions_id)) seen.set(tx.accounts_dimensions_id, new Set());
     seen.get(tx.accounts_dimensions_id)!.add(monthOf(tx.date));
   }
+  const accountOf = new Map(books.journals.flatMap(j => (j.postings ?? []).filter(p => !p.is_deleted && p.accounts_dimensions_id)
+    .map(p => [p.accounts_dimensions_id!, p.accounts_id] as const)));
   const back = Array.from({ length: UNUSUAL_COST.monthsBack + 1 }, (_, i) => UNUSUAL_COST.monthsBack - i);
   return [...seen].map(([id, active]) => {
+    const account = accountOf.get(id);
     const empty = (m: string) => {
-      let cents: number | undefined;
-      for (const j of books.journals) if (live(j) && j.effective_date <= bounds(m).to) for (const p of j.postings ?? []) {
-        if (p.is_deleted || p.accounts_dimensions_id !== id) continue;
-        try { cents = (cents ?? 0) + (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)); }
-        catch { return false; }
-      }
-      return cents === 0;
+      try { return account !== undefined && dimensionBalances(books, account, bounds(m).to).get(id) === 0; }
+      catch (error) { unvalued(error); return false; }
     };
     const months = back.slice(0, monthOpen ? -1 : undefined).map(n => before(month, n)).filter(m => !active.has(m) &&
       Array.from({ length: 11 }, (_, i) => i + 1).some(n => active.has(before(m, n)) && active.has(before(m, n + 1))) && !empty(m));
@@ -408,16 +455,21 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
   // An invoice of another month may be listed because it was paid in this one.
   const missing = loaded?.source.documents ? collectDocumentRows(loaded.source.documents).rows
     .filter(row => row.status === "missing" && monthOf(row.date) === month) : [];
+  const negative = negativeCash(books, to);
+  const payroll = payrollMarks(books, loaded?.source);
   let bankAccounts: BankAccount[] = [];
-  if (silent.length) {
+  if (silent.length || negative.some(a => a.accounts_dimensions_id)) {
     try { bankAccounts = await api.readonly.getBankAccounts(); }
     catch (error) { if (endsReport(error)) throw error; }
   }
-  const questions = loaded ? openQuestions(loaded, month, enableSales, missing, silent.map(a => {
-    const name = bankAccounts.find(b => b.accounts_dimensions_id === a.accounts_dimensions_id)?.account_name_est;
+  const named = <T extends { accounts_dimensions_id?: number }>(a: T) => {
+    const name = a.accounts_dimensions_id && bankAccounts.find(b => b.accounts_dimensions_id === a.accounts_dimensions_id)?.account_name_est;
     return { ...a, ...(name && { name }) };
-  })) : [{ code: "lists_unread", count: null, affects: ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
-    effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." } satisfies OpenQuestion];
+  };
+  const questions: OpenQuestion[] = loaded ? openQuestions(loaded, month, enableSales, payroll.clients, missing, silent.map(named)) : [{ code: "lists_unread", count: null, affects: ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
+    effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." }];
+  if (negative.length) questions.push({ code: "negative_cash", count: negative.length, accounts: negative.map(named), affects: ["cash"],
+    effect: "Kontol on raamatupidamises miinus. Kui see ei ole arvelduskrediit, siis võib mõni laekumine olla kirjendamata või mõni väljaminek kaks korda kirjendatud." });
   const affecting = (area: Area) => questions.filter(q => q.affects.includes(area)).map(q => q.code);
   const settled = (area: Area): Status => month_open || affecting(area).length ? "provisional" : "ok";
   /** Questions that no single month carries still apply to the comparison months. */
@@ -473,7 +525,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
 
   const overdueCodes = affecting("overdue");
   const side = (sales: boolean) => {
-    const value = overdueSide(loaded, sales, enableSales);
+    const value = overdueSide(loaded, sales, enableSales, payroll.clients);
     // Drafts and partners of the other side say nothing about this one.
     const kinds = ["transaction", sales ? "sale_invoice" : "purchase_invoice"];
     const own = overdueCodes.filter(code => code !== "unresolved_partners" && code !== (sales ? "purchase_drafts" : "sale_drafts") &&
@@ -493,7 +545,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
       reason: `Võrdluseks sobivaid kuid on ${history.length}, vaja on vähemalt ${UNUSUAL_COST.minMonths}.` }
     : (() => {
       const { rule, items } = unusualCosts(target.report, history, chart);
-      const entries = costEntries(books, loaded?.source, missing, month);
+      const entries = costEntries(books, loaded?.source, payroll, missing, month);
       return {
         status: settled("unusual_costs"), ...openNote, rule,
         compared_months: { from: history[0]!.month, to: history.at(-1)!.month, count: history.length },
