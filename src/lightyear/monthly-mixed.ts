@@ -13,7 +13,7 @@ import type { LightyearActivity } from "./mcp-activity.js";
 import { MONTH_NUMBER, monthReference } from "./movement-key.js";
 import type { LyPosting } from "./projection-types.js";
 import type { Run } from "./run.js";
-import type { TradeCommand, TradesProjection } from "./trade-projection.js";
+import { purchaseFees, type TradeCommand, type TradesProjection } from "./trade-projection.js";
 
 export const monthlyMixedSchema = z.object({
   month: z.string().regex(/^\d{4}-\d{2}$/),
@@ -122,8 +122,9 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   const evidence = monthlyEvidence(projection.commands, run.rows, account, month, reporting_method);
   if (typeof evidence === "string") return evidence;
   const { reference, postings, rows, details_sha256, sells, gains_method, title } = evidence;
+  const fee = (key: "order_fee_eur" | "exchange_fee_eur") => projection.commands.reduce((sum, command) => sum + Math.round((command.resultRow.purchase_fees?.[key] ?? 0) * 100), 0) / 100, inCost = reporting_method === "efs_micro_abridged_cost";
   const count = (type: string) => rows.filter(row => row.type === type).length;
-  const summary = { month, lightyear_account: account, reporting_method, reconciliation_id: parsed.data.reconciliation_id, buys: count("Buy"), sells: count("Sell"), conversions: count("Conversion"), details_sha256 };
+  const summary = { month, lightyear_account: account, reporting_method, reconciliation_id: parsed.data.reconciliation_id, buys: count("Buy"), sells: count("Sell"), conversions: count("Conversion"), ...purchaseFees(fee("order_fee_eur"), inCost, fee("exchange_fee_eur"), inCost), details_sha256 };
   const command: TradeCommand = {
     ...(gains_method ? { gains_method } : {}),
     // Only cash funds sold at par: nothing in the month shows a cost method.

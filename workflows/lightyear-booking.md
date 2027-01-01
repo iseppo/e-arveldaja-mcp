@@ -136,12 +136,13 @@ Call `lightyear_portfolio_summary` with the account statement's `file_path` or m
 
 ### Step 4: Preview trades
 
-Check the company's reporting framework, report format and investment policy first. Use the company's own approved rules and ask only for missing facts. Do not infer the method from its size, VAT status, broker or earlier entries. Explain why the purchase fee matters. For a €1,000 listed equity purchase with a €5 transaction fee, cash falls by €1,005 under either method.
+Ask which annual report the company files. That decides where purchase fees go under the Estonian financial reporting standard, not size, VAT status or broker. An earlier wrong booking does not set the method. Example: €1,000 of listed shares and a €5 fee.
 
-- Under the Estonian financial reporting standard (EFS), a micro-enterprise using the micro abridged annual report records €1,005 at cost and reviews impairment. Select `efs_micro_abridged_cost` (purchase fee into the share's cost). For sales, use reconciled `cost_basis` including capitalised fees and impairment. Resolve any held USD sale before dependent entries.
-- For EFS equities measured at fair value, record €1,000 in investments and €5 in expenses. Select `efs_fair_value` (purchase fee into expenses). Check the reporting-date valuation separately. A micro-enterprise using another report format can also follow this method when applicable. Stop for review if the framework, instrument or applicable method is uncertain.
+- **Micro-enterprise abridged report** (Estonian: mikroettevõtja lühendatud aastaaruanne): `efs_micro_abridged_cost`. Shares stay at cost, even listed ones: €1,005. Review impairment. Sales need reconciled `cost_basis` with capitalised fees.
+- **Small-enterprise abridged or full report, listed shares**: `efs_fair_value`. €1,000 in investments, €5 in expenses. Check the reporting-date valuation separately. Stop for review of IFRS, unlisted shares or other instruments.
+- **Exchange fee**: for an exchange made only for this purchase it follows the order fee. Dollar purchases are paid from the USD balance, so their exchange fee is an expense. Show both fees from `purchase_fees`.
 
-Show `purchase_fee_method`. The choice is saved with the first approved plan using it, or an opening with positions. Omit `reporting_method` afterwards. If none is saved, ask the owner. To change it on the owner's decision, add `reporting_method_change` with `from`, `first_day`, the owner's `reason` and `owner_confirmed: true`. Earlier entries and lots stay unchanged. Later sales need `cost_basis`, not the gains file.
+Show `purchase_fee_method`. The choice is saved with the first approved plan using it, or an opening with positions. Omit `reporting_method` afterwards. If none is saved, ask the owner. To change it on the owner's decision, add `reporting_method_change` with `from`, `first_day`, the owner's `reason` and `owner_confirmed: true`. Earlier entries and lots stay unchanged. The owner confirms that this is immaterial or agreed with the accountant. Later sales need `cost_basis`, not the gains file.
 
 **Switching frequency.** Follow the month-boundary rules above. Keep dated orders with each monthly journal. Check deadlines and company procedures. Never offer one annual journal.
 

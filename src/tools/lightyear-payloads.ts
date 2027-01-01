@@ -216,9 +216,10 @@ export type LightyearTradesPayload = Partial<LightyearDraftConfirmationFields> &
   reporting_method?: ReportingMethod;
   /** The owner's saved or proposed choice for purchase fees, in plain words. */
   purchase_fee_method?: FeeMethodView;
-  fee_policy: { trade_fee: "undecided"; fx_conversion_fee: "expensed"; account: number }
-    | { trade_fee: "expensed"; fx_conversion_fee: "expensed"; account: number; cost_basis: "fee_exclusive" }
-    | { trade_fee: "capitalized"; fx_conversion_fee: "expensed"; fx_fee_account: number; account: number; cost_basis: "fee_inclusive" };
+  /** `paired_fx_conversion_fee`: of an exchange made for one purchase only. Any other exchange fee is an expense. */
+  fee_policy: { trade_fee: "undecided"; paired_fx_conversion_fee: "undecided"; fx_conversion_fee: "expensed"; account: number }
+    | { trade_fee: "expensed"; paired_fx_conversion_fee: "expensed"; fx_conversion_fee: "expensed"; account: number; cost_basis: "fee_exclusive" }
+    | { trade_fee: "capitalized"; paired_fx_conversion_fee: "capitalized"; fx_conversion_fee: "expensed"; fx_fee_account: number; account: number; cost_basis: "fee_inclusive" };
   warnings?: string[];
   /** Counts of FX warnings left out: rows already booked, or tickers skipped. Only when > 0. */
   suppressed_warnings?: LightyearSuppressedWarnings;
@@ -260,9 +261,9 @@ export function renderTradesPayload(input: RenderInput & { projection: TradesPro
     ...(projection.methodChange ? { method_change: { ...projection.methodChange, ...(dryRun ? {} : { status: input.methodSaved ? "recorded" : "not_recorded" }) } } : {}),
     ...(input.reportingMethod ? { reporting_method: input.reportingMethod } : {}),
     ...(projection.feeMethod ? { purchase_fee_method: describeFeeMethod(projection.feeMethod, projection.feeMethod.source === "saved" ? "already_saved" : dryRun ? "saved_on_execution" : input.feeMethodSaved ? "saved" : "not_saved") } : {}),
-    fee_policy: !input.reportingMethod ? { trade_fee: "undecided", fx_conversion_fee: "expensed", account: accounts.fee } : isMicro
-      ? { trade_fee: "capitalized", fx_conversion_fee: "expensed", fx_fee_account: accounts.fee, account: accounts.investment, cost_basis: "fee_inclusive" }
-      : { trade_fee: "expensed", fx_conversion_fee: "expensed", account: accounts.fee, cost_basis: "fee_exclusive" },
+    fee_policy: !input.reportingMethod ? { trade_fee: "undecided", paired_fx_conversion_fee: "undecided", fx_conversion_fee: "expensed", account: accounts.fee } : isMicro
+      ? { trade_fee: "capitalized", paired_fx_conversion_fee: "capitalized", fx_conversion_fee: "expensed", fx_fee_account: accounts.fee, account: accounts.investment, cost_basis: "fee_inclusive" }
+      : { trade_fee: "expensed", paired_fx_conversion_fee: "expensed", fx_conversion_fee: "expensed", account: accounts.fee, cost_basis: "fee_exclusive" },
     ...confirmation,
     ...(month ? {
       month: {

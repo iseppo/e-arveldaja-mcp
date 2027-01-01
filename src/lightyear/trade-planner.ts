@@ -1,11 +1,16 @@
 import { isRateDayFor } from "../fx/target-days.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
+import { roundMoney } from "../money.js";
+import type { Journal } from "../types/api.js";
 import type { AccountFact, SaleCostFact } from "./account-facts.js";
 import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis } from "./cost-basis.js";
-import type { State } from "./coverage.js";
+import type { BookedGroup, State } from "./coverage.js";
 import { parseLightyearDate, type CapitalGainsRow } from "./csv.js";
 import { feeMethodOn, type FeePolicy } from "./fee-method.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
+import { canonicalPoolPostings, isEurJournal } from "./journal-evidence.js";
+import { memberHash } from "./movement-key.js";
+import { claimOf } from "./numbers.js";
 import { replayPositions, type Opening, type Positions } from "./positions.js";
 import type { Replay } from "./replay.js";
 import type { Run } from "./run.js";
@@ -24,6 +29,8 @@ export interface LightyearTradesPlanInput {
   opening?: Opening;
   /** Where purchase fees go. Without it the caller must not book a purchase with a fee. */
   reporting_method?: FeePolicy;
+  /** The entries that hold purchases, when it is not this run that knows them. */
+  booked?: readonly BookedEntry[];
   /** Parsed capital-gains rows; null without a gains file. */
   gainsRows: CapitalGainsRow[] | null;
   gains_method?: CostMethod;
@@ -47,10 +54,45 @@ function listedRow(row: Row, state: State): TradeResultRow {
   return { ...base, status: "duplicate", ...(ids.length === 1 ? { journal_id: ids[0]! } : {}), skip_reason: `Entry ${ids.join(" and ")}${state.state === "booked" && state.by === "owner" ? ", made by hand, books it (the owner's answer)" : " books it"}.` };
 }
 
-export function investmentDebit(trade: InvestmentTrade, rates: Run["rates"], isMicro = false): number | undefined {
+/** What a purchase adds to the investment account. `exchangeFeeExpensed`: see expensedExchangeFees. */
+export function investmentDebit(trade: InvestmentTrade, rates: Run["rates"], isMicro = false, exchangeFeeExpensed = false): number | undefined {
   if (trade.pool) { const value = ecbValue(trade, rates); return "code" in value ? undefined : isMicro ? value.total : value.total - value.fee; }
   const ready = classifyTradeIntrinsicReadiness(trade);
-  return ready.kind === "ready" ? Math.round(trade.eur_amount * 100) - (isMicro ? 0 : Math.round(ready.converted_trade_fee_eur * 100)) : undefined;
+  if (ready.kind !== "ready") return undefined;
+  if (isMicro) return Math.round(roundMoney(trade.eur_amount + (exchangeFeeExpensed ? 0 : trade.fx_fee_eur)) * 100);
+  return Math.round(trade.eur_amount * 100) - Math.round(ready.converted_trade_fee_eur * 100);
+}
+
+export type BookedEntry = Pick<BookedGroup, "keys" | "journals">;
+/**
+ * Purchases at cost whose entry left the fee of their own currency exchange in expenses, as these tools did through 0.82. An entry keeps
+ * what it holds, so everything that works out a cost from the statement has to know them. The debits show it: an entry never nets them.
+ */
+export function expensedExchangeFees(entries: Iterable<BookedEntry>, trades: readonly InvestmentTrade[], rates: Run["rates"], policy: FeePolicy | undefined): Set<string> {
+  const isMicro = (trade: InvestmentTrade) => feeMethodOn(policy, trade.date) === "efs_micro_abridged_cost";
+  const buys = new Map(trades.filter(trade => trade.type === "Buy").map(trade => [trade.reference, trade])), expensed = new Set<string>();
+  if (![...buys.values()].some(trade => trade.fx_fee_eur > 0 && isMicro(trade))) return expensed;
+  for (const { keys, journals: [journal, ...others] } of entries) {
+    const members = keys.flatMap(key => buys.get(key) ?? []), paired = members.filter(trade => trade.fx_fee_eur > 0 && isMicro(trade));
+    if (!journal || others.length || !paired.length || !isEurJournal(journal)) continue;
+    const debits = new Set(canonicalPoolPostings(journal.postings ?? [], journal).filter(posting => posting.type === "D").map(posting => posting.amount_cents));
+    const sum = (isExpensed: boolean) => members.reduce((total, trade) => total + (investmentDebit(trade, rates, isMicro(trade), isExpensed) ?? Number.NaN), 0);
+    if (debits.has(sum(true)) && !debits.has(sum(false))) for (const { reference } of paired) expensed.add(reference);
+  }
+  return expensed;
+}
+
+/** The entries of purchases in another currency, for a calculation that has no coverage of the books. */
+export function entriesOfPurchases(journals: readonly Journal[], trades: readonly InvestmentTrade[]): BookedEntry[] {
+  const buys = trades.filter(trade => trade.type === "Buy" && trade.fx_fee_eur > 0), byHash = new Map(trades.map(trade => [memberHash(trade.reference), trade.reference]));
+  return !buys.length ? [] : journals.flatMap((journal): BookedEntry[] => {
+    if (journal.is_deleted || !journal.effective_date || !journal.postings?.length || !isEurJournal(journal)) return [];
+    const claim = claimOf(journal.document_number ?? "");
+    if (claim?.kind === "month") return [{ keys: claim.members.flatMap(hash => byHash.get(hash) ?? []), journals: [journal] }];
+    const day = journal.effective_date.slice(0, 10), paid = new Set(canonicalPoolPostings(journal.postings, journal).filter(posting => posting.type === "C").map(posting => posting.amount_cents));
+    return buys.filter(trade => claim?.kind === "movement" ? claim.key === trade.reference : trade.date === day && paid.has(Math.round(roundMoney(trade.eur_amount + trade.fx_fee_eur) * 100)))
+      .map(trade => ({ keys: [trade.reference], journals: [journal] }));
+  });
 }
 
 /** What each open movement is worth, which of them can be booked now, and their journals. */
@@ -110,7 +152,8 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
 
   // 2. What depends on what is before it: the average cost of the USD, and the cost of the sold securities.
   const rowOf = new Map(rows.map(row => [row.reference, row]));
-  const debitOf = (trade: InvestmentTrade) => investmentDebit(trade, run.rates, isMicro(trade.date));
+  const expensed = expensedExchangeFees(input.booked ?? run.coverage.groups, all, run.rates, reporting_method);
+  const debitOf = (trade: InvestmentTrade) => investmentDebit(trade, run.rates, isMicro(trade.date), expensed.has(trade.reference));
   const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
   let replay: Replay, positions: Positions | undefined;
   for (;;) {
@@ -150,7 +193,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   if (unbookable.length) warnings.push(`${unbookable.length} movement(s) that these tools cannot book: ${unbookable.slice(0, 10).map(row => `${wrap(row.reference)} (${rowOf.get(row.reference)?.type ?? ""}, ${row.date})`).join(", ")}. Check them with the owner and book them by hand (create_journal), then answer own_entries.`);
 
   const projection = computeTradesProjection({
-    trades: open, gainsMap: gains, reporting_method, gains_method: input.gains_method, ...(opening ? { costs } : {}),
+    trades: open, gainsMap: gains, reporting_method, expensed, gains_method: input.gains_method, ...(opening ? { costs } : {}),
     seedWarnings: warnings, gainsRows, ...accounts, conversions: openConversions,
   });
   for (const entry of projection.planned) if (entry.kind === "result") { const ids = stopped.get(entry.row.reference)?.ids; if (ids?.length) entry.row.candidate_journal_ids = ids; }

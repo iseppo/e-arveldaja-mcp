@@ -24,7 +24,8 @@ import type { Opening } from "./positions.js";
 import type { LyPosting } from "./projection-types.js";
 import type { Replay } from "./replay.js";
 import { runOver } from "./run.js";
-import { planLightyearTrades } from "./trade-planner.js";
+import { extractTrades } from "./trade-extraction.js";
+import { entriesOfPurchases, planLightyearTrades, type BookedEntry } from "./trade-planner.js";
 import type { TradesProjection } from "./trade-projection.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
 
@@ -123,6 +124,8 @@ export interface SimulateParams {
    * month-end holding is reported without it.
    */
   statementPeriod?: { from: string; to: string } | null;
+  /** The live journals, when known. They show how the exchange fees of booked purchases were treated. */
+  books?: readonly Journal[];
   /** Where purchase fees go. Needed when a purchase has a fee or a sale uses the gains report. */
   reportingMethod?: ReportingMethod;
 }
@@ -150,6 +153,8 @@ export interface SimulateBookingsParams {
   /** Confirmed positions instead of the broker's gains, as in book_lightyear_trades. */
   opening_lots?: Opening;
   reporting_method?: FeePolicy;
+  /** What the books hold of these purchases. It decides only how an exchange fee was booked. */
+  booked?: readonly BookedEntry[];
 }
 
 /** The booking planners over `rows` from an asserted start. Income first, as the owner books it, then trades and conversions beside it. */
@@ -195,7 +200,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   warnings.push(...income.warnings);
 
   const trades = planLightyearTrades({
-    run: await look(), period, gainsRows: params.gainsRows, ...(params.opening_lots ? { opening: params.opening_lots } : {}), ...(params.reporting_method ? { reporting_method: params.reporting_method } : {}), skipSet: KNOWN_CASH_EQUIVALENT_TICKERS,
+    run: await look(), period, gainsRows: params.gainsRows, ...(params.opening_lots ? { opening: params.opening_lots } : {}), ...(params.reporting_method ? { reporting_method: params.reporting_method } : {}), ...(params.booked ? { booked: params.booked } : {}), skipSet: KNOWN_CASH_EQUIVALENT_TICKERS,
     accounts: {
       investment_account: accounts.investment_account, ...(accounts.investment_dimension_id === undefined ? {} : { investment_dimension_id: accounts.investment_dimension_id }),
       broker_account: accounts.broker_account, ...(accounts.broker_dimension_id === undefined ? {} : { broker_dimension_id: accounts.broker_dimension_id }),
@@ -230,8 +235,8 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
     // Rows without a valid timestamp stay in: the production checks refuse them (unplaceable).
     return day === null || (day > opening.as_of && day <= params.to);
   });
-  const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv);
-  if (!params.reportingMethod && rows.some(row => !KNOWN_CASH_EQUIVALENT_TICKERS.has(row.ticker) && ((row.type === "Buy" && row.fee > 0) || (row.type === "Sell" && gainsRows !== null))))
+  const gainsRows = params.gainsCsv === null ? null : parseCapitalGains(params.gainsCsv), { trades } = extractTrades(rows);
+  if (!params.reportingMethod && trades.some(trade => !trade.cash_equivalent && (trade.type === "Buy" ? trade.fee_eur > 0 || trade.fx_fee_eur > 0 : gainsRows !== null)))
     throw new CostBasisError("Pass --reporting-method: efs_micro_abridged_cost (purchase fee into the share's cost) or efs_fair_value (into expenses).");
   const replayFrom = addUtcDays(opening.as_of, 1);
   // The export's own coverage, never the replay/report bounds (rr-lightyear #1): the declared period, else
@@ -248,7 +253,7 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
 
   const { journals, reviews, warnings, replay } = await simulateLightyearBookings({
     rows, gainsRows, lightyearAccount: params.lightyearAccount, opening, accounts, period, ecb: params.ecb, chart: params.chart,
-    ...(params.reportingMethod ? { reporting_method: params.reportingMethod } : {}),
+    ...(params.reportingMethod ? { reporting_method: params.reportingMethod } : {}), ...(params.books ? { booked: entriesOfPurchases(params.books, trades) } : {}),
   });
 
   // 3. Month ends: the replayed pool and its ECB value.

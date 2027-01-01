@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 273836,
+    "toolsListBytes": 273898,
     "descriptionsBytes": 33092,
-    "inputSchemasBytes": 207692,
+    "inputSchemasBytes": 207754,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -7261,7 +7261,7 @@
             "type": "string"
           },
           "reporting_method": {
-            "description": "The owner's choice for the broker's fee on purchases. efs_micro_abridged_cost: purchase fee into the share's cost (required for a micro-enterprise with the abridged report, sales need cost_basis). efs_fair_value: purchase fee into expenses. No default. Omit once saved.",
+            "description": "Where purchase fees go, by the annual report the company files. efs_micro_abridged_cost: into the share's cost (micro-enterprise abridged report, sales need cost_basis). efs_fair_value: into expenses (small-enterprise abridged or full report with listed shares). No default. Omit once saved.",
             "enum": [
               "efs_micro_abridged_cost",
               "efs_fair_value"
@@ -7286,7 +7286,7 @@
               },
               "owner_confirmed": {
                 "const": true,
-                "description": "Owner confirmed the change, its first day and that earlier fees stay where they were booked.",
+                "description": "Owner confirmed the change, its first day, and that leaving earlier amounts as they are is immaterial or agreed with the accountant.",
                 "type": "boolean"
               },
               "reason": {

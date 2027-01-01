@@ -266,7 +266,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
       gain_loss_account: z.number().optional().describe("Realized gain account, credited on a sell gain (default: auto-detect 'Tulu aktsiatelt ja osadelt', standard 8330)"),
       loss_account: z.number().optional().describe("Realized loss account, debited on a sell loss (default: auto-detect 'Kulu aktsiatelt ja osadelt', standard 8335)"),
       fee_account: z.number().optional().describe("Expensed trade and FX-conversion fees (default 8335)."),
-      reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("The owner's choice for the broker's fee on purchases. efs_micro_abridged_cost: purchase fee into the share's cost (required for a micro-enterprise with the abridged report, sales need cost_basis). efs_fair_value: purchase fee into expenses. No default. Omit once saved."),
+      reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional().describe("Where purchase fees go, by the annual report the company files. efs_micro_abridged_cost: into the share's cost (micro-enterprise abridged report, sales need cost_basis). efs_fair_value: into expenses (small-enterprise abridged or full report with listed shares). No default. Omit once saved."),
       reporting_method_change: reportingMethodChangeSchema.optional().describe("Only when the owner changes the treatment of purchase fees from a day on. Give the new one in reporting_method."),
       cost_basis: costBasisArgument.optional().describe("Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. No gains file or custom filters."),
       monthly_mixed: monthlyMixedSchema.optional().describe("One month-end entry for all trades and conversions of a closed month. Income and transfers remain separate."),
@@ -440,10 +440,10 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         }
         const projection = planWith(opening, period), feeOf = new Map(run.rows.map(row => [row.reference, row.fee]));
         if (!policy) {
-          const buys = projection.commands.filter(command => command.tradeType === "Buy" && feeOf.get(command.reference) !== 0).length;
+          const buys = projection.commands.filter(command => command.tradeType === "Buy" && (feeOf.get(command.reference) !== 0 || command.resultRow.purchase_fees)).length;
           const sales = projection.commands.some(command => command.tradeType === "Sell" && !command.at_par) || (!hasGainsFile && args.skip_tickers === undefined && factsOf("lots", run.scope).length > 0 &&
             projection.planned.some(entry => entry.kind === "result" && entry.row.type === "Sell" && entry.row.status === "skipped" && run.coverage.of(entry.row.reference).state === "open"));
-          if (buys || sales) return askFees(buys ? `${buys} purchase(s) in this plan have a broker's fee.` : "The cost of a sale in this plan depends on how the purchase fees were treated.");
+          if (buys || sales) return askFees(buys ? `${buys} purchase(s) in this plan have a fee.` : "The cost of a sale in this plan depends on how the purchase fees were treated.");
         }
         if (run.start.historical_review?.closed_period && opening) {
           if (projection.commands.some(command => command.date <= opening.as_of))

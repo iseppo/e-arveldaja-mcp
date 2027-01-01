@@ -281,6 +281,16 @@ export interface TradeResultRow {
   pool?: TradeResultPool;
   /** Realised FX of the pool part (relief − ECB or dealt value). */
   fx_result?: { account: number; amount: number; kind: "gain" | "loss" };
+  purchase_fees?: PurchaseFees;
+}
+
+/** The two fees of a purchase and where each goes. The exchange counts only when it was made for this purchase. */
+export interface PurchaseFees { order_fee_eur?: number; order_fee_to?: "share_cost" | "expenses"; exchange_fee_eur?: number; exchange_fee_to?: "share_cost" | "expenses" }
+export function purchaseFees(order: number, orderInCost: boolean, exchange = 0, exchangeInCost = false): { purchase_fees?: PurchaseFees } {
+  return order > 0 || exchange > 0 ? { purchase_fees: {
+    ...(order > 0 ? { order_fee_eur: order, order_fee_to: orderInCost ? "share_cost" : "expenses" } : {}),
+    ...(exchange > 0 ? { exchange_fee_eur: exchange, exchange_fee_to: exchangeInCost ? "share_cost" : "expenses" } : {}),
+  } } : {};
 }
 
 /** USD-pool evidence of a trades-run row (references wrapped at output). */
@@ -368,6 +378,8 @@ interface TradesProjectionParams {
   /** The cost of the orders, when it is calculated from the positions. */
   costs?: ReadonlyMap<string, OrderCostBasis>;
   reporting_method?: FeePolicy;
+  /** Purchases whose entry holds the fee of their own exchange in expenses (expensedExchangeFees). Only a calculation of booked ones has them. */
+  expensed?: ReadonlySet<string>;
   trades: InvestmentTrade[];
   gainsMap: ReadonlyMap<string, CapitalGainsRow>;
 
@@ -598,6 +610,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
           fx_rate_text: fxRateText,
         },
         ...(fxResult ? { fx_result: fxResult } : {}),
+        ...purchaseFees(cents(valuation.fee_eur_cents), capitalize),
       };
       const poolRecord = {
         kind: "buy_relief",
@@ -626,19 +639,19 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
     }
 
     if (trade.type === "Buy") {
-      // EUR gross and the paired FX leg’s EUR net both include the order fee.
-      // Conversion fees remain separate expenses under either reporting method.
-      const investmentCostEur = capitalize ? trade.eur_amount : roundMoney(trade.eur_amount - tradeFeeEur);
-      const totalCashOutEur = roundMoney(trade.eur_amount + trade.fx_fee_eur);
+      // EUR gross and the paired FX leg’s EUR net both include the order fee, but not the fee of the exchange. That exchange was made
+      // for this purchase only, so at cost its fee belongs to the share as well (RTJ 3: it would not have arisen without the purchase).
+      const totalCashOutEur = roundMoney(trade.eur_amount + trade.fx_fee_eur), exchangeFeeInCost = capitalize && !params.expensed?.has(trade.reference);
+      const investmentCostEur = !capitalize ? roundMoney(trade.eur_amount - tradeFeeEur) : exchangeFeeInCost ? totalCashOutEur : trade.eur_amount;
       postings.push({ accounts_id: investment_account, ...investmentDim, type: "D", amount: investmentCostEur });
-      if (trade.fx_fee_eur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: trade.fx_fee_eur });
+      if (trade.fx_fee_eur > 0 && !exchangeFeeInCost) postings.push({ accounts_id: feeAccount, type: "D", amount: trade.fx_fee_eur });
       if (!capitalize && tradeFeeEur > 0) postings.push({ accounts_id: feeAccount, type: "D", amount: tradeFeeEur });
       postings.push({ accounts_id: broker_account, ...brokerDim, type: "C", amount: totalCashOutEur });
       const fxInfo = trade.fx_rate ? ` (${trade.ccy} FX ${trade.fx_rate})` : "";
       const title = `Lightyear Buy: ${trade.quantity.toFixed(6)} ${trade.ticker}${fxInfo}`;
       const resultRow: TradeResultRow = {
         reference: trade.reference, ticker: trade.ticker, type: trade.type, date: trade.date,
-        eur_amount: trade.eur_amount, status: "would_create",
+        eur_amount: trade.eur_amount, status: "would_create", ...purchaseFees(tradeFeeEur, capitalize, trade.fx_fee_eur, exchangeFeeInCost),
       };
       commands.push({
         reference: trade.reference, date: trade.date, ticker: trade.ticker, isin: trade.isin, tradeType: "Buy",

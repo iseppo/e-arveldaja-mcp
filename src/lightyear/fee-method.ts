@@ -5,7 +5,8 @@ import { factsOf, type AccountScope, type FeeMethodPeriod, type StartFact } from
 import type { ReportingMethod } from "./cost-basis.js";
 
 /**
- * Where the broker's fee on a purchase goes: into the cost of the share or into expenses (RTJ 3 p 9-11). Only the owner knows it.
+ * Where the fees of a purchase go: into the cost of the share or into expenses (RTJ 3 p 9-11). The type of the annual report decides, and
+ * only the owner knows it.
  * It is asked once, saved with an approved plan, and never worked out from the entries: an earlier mistake is no policy.
  */
 export const FEE_TREATMENTS: Record<ReportingMethod, string> = {
@@ -17,7 +18,7 @@ export const reportingMethodChangeSchema = z.object({
   from: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).describe("The treatment before the change."),
   first_day: z.string().refine(isStrictDate).describe("First day of the new treatment (YYYY-MM-DD). Entries and lots from before it stay as they are."),
   reason: z.string().regex(/^\S[^\r\n]{4,199}$/).describe("The owner's reason. Never supply one yourself."),
-  owner_confirmed: z.literal(true).describe("Owner confirmed the change, its first day and that earlier fees stay where they were booked."),
+  owner_confirmed: z.literal(true).describe("Owner confirmed the change, its first day, and that leaving earlier amounts as they are is immaterial or agreed with the accountant."),
 }).strict();
 export type ReportingMethodChange = z.infer<typeof reportingMethodChangeSchema>;
 
@@ -66,10 +67,11 @@ export function planFeeMethod(saved: FeeMethodPeriod[], since: string, through: 
 }
 
 /** What to ask the owner, once. */
-export const feeMethodQuestion = (why: string) => `Nothing is booked. ${why} Ask the owner where the broker's fee on a purchase goes: ` +
-  "into the share's price (cost), reporting_method \"efs_micro_abridged_cost\", which a micro-enterprise with the abridged annual report must use, " +
-  "or into expenses (fair value), reporting_method \"efs_fair_value\". Pass the answer in reporting_method. It is saved with the first approved plan and not asked again. " +
-  "Do not work it out from earlier entries: how a fee was booked before does not decide it.";
+export const feeMethodQuestion = (why: string) => `Nothing is booked. ${why} Ask the owner which annual report the company files, because that decides where purchase fees go. ` +
+  "The micro-enterprise abridged report (mikroettevõtja lühendatud aastaaruanne): into the share's price, reporting_method \"efs_micro_abridged_cost\". Shares are then kept at cost, also listed ones. " +
+  "The small-enterprise abridged report or a full report, with listed shares: into expenses, reporting_method \"efs_fair_value\". Shares are then kept at fair value. " +
+  "Being a small company does not decide it, because a micro-enterprise may file a fuller report. Nor does an earlier entry, which can be wrong. " +
+  "The answer is saved with the first approved plan and not asked again.";
 
 /** The choice in plain words, for a preview and after an execution. */
 export function describeFeeMethod({ periods, source }: FeeMethodPlan, status: "already_saved" | "saved_on_execution" | "saved" | "not_saved") {
@@ -78,7 +80,8 @@ export function describeFeeMethod({ periods, source }: FeeMethodPlan, status: "a
   return {
     status, periods: shown,
     note: `${source === "saved" ? "The saved choice is used" : source === "change" ? "The owner changes the choice" : "The owner's choice"}: ${FEE_TREATMENTS[last.method]} from ${last.from}.` +
-      (last.changed_from ? ` Entries and lots from before that day stay as they are, also when their fees went ${last.changed_from === "efs_fair_value" ? "into expenses" : "into the cost"}. Sales use the carrying amount of each lot.` : ""),
+      (last.changed_from ? ` Entries and lots from before that day stay as they are, also when their fees went ${last.changed_from === "efs_fair_value" ? "into expenses" : "into the cost"}. Sales use the carrying amount of each lot.` : "") +
+      (source === "change" ? " A change of method and a material error are normally corrected in earlier amounts too (RTJ 1 p 69-73, 84). Ask the owner to confirm that the earlier amounts are immaterial or that this is agreed with the accountant." : ""),
   };
 }
 export type FeeMethodView = ReturnType<typeof describeFeeMethod>;

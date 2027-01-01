@@ -1309,15 +1309,18 @@ const LightyearTradesPayloadSchema = z.strictObject({
   }).optional(),
   fee_policy: z.union([z.strictObject({
   trade_fee: z.literal("undecided"),
+  paired_fx_conversion_fee: z.literal("undecided"),
   fx_conversion_fee: z.literal("expensed"),
   account: z.number(),
 }), z.strictObject({
   trade_fee: z.literal("expensed"),
+  paired_fx_conversion_fee: z.literal("expensed"),
   fx_conversion_fee: z.literal("expensed"),
   account: z.number(),
   cost_basis: z.literal("fee_exclusive"),
 }), z.strictObject({
   trade_fee: z.literal("capitalized"),
+  paired_fx_conversion_fee: z.literal("capitalized"),
   fx_conversion_fee: z.literal("expensed"),
   fx_fee_account: z.number(),
   account: z.number(),

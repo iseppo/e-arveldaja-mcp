@@ -669,7 +669,7 @@ export function registerLightyearTools(
           const comparison = await compareCostMethods(source.rows, source.period, compare_cost_methods, async date => {
               const year = await resolveFinancialYearContaining(api, date);
               return year?.unreadable_close ? undefined : year?.period;
-            }, deps.ecb);
+            }, deps.ecb, () => api.journals.listAllWithPostings());
           return { content: [{ type: "text", text: toMcpJson(comparison) }] };
         } catch (error) {
           if (error instanceof CostBasisError) return planErrorResult("lightyear_cost_comparison_refused", error.message);

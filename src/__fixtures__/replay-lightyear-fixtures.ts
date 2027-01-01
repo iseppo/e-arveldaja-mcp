@@ -121,7 +121,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "EUR", "0", "-50.50", "1.188119", "0", "-50.50", "0"),
       row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "USD", "0", "60", "0.841667", "0", "60", "0"),
       row("12/02/2026 15:00:01", "OR-USD", "NVDA", "US67066G1040", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
-      row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "EUR", "0", "-58.20", "0.859107", "0", "-58.20", "0"),
+      row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "EUR", "0", "-58.50", "0.859107", "0.30", "-58.20", "0"),
       row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "GBP", "0", "50", "1.164", "0", "50", "0"),
       row("13/02/2026 15:00:01", "OR-GBP", "SHEL", "GB00BP6MXD84", "Buy", "1", "GBP", "49.50", "50", "", "0.50", "49.50", "0"),
       row("18/02/2026 12:15:16", "OR-USDPOOL", "AMD", "US0079031078", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
@@ -134,6 +134,15 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { monthly_mixed: { month: "2026-02", ...signoff }, cost_basis: { method: "fifo", ...signoff, as_of: "2026-01-31",
         lots: [{ isin: "DE0007164600", reference: "OR-OPEN", acquired_on: "2026-01-12", quantity: "1", carrying_cents: 3000 }] } },
       withBrokerDimension));
+
+    // A free order whose only fee is that of its own exchange.
+    const poundsFile = statementFile(folder, "2026-02-01_2026-02-28", [
+      row("13/02/2026 15:00:00", "CN-GBP2", "", "", "Conversion", "0", "EUR", "0", "-58.50", "0.859107", "0.30", "-58.20", "0"),
+      row("13/02/2026 15:00:00", "CN-GBP2", "", "", "Conversion", "0", "GBP", "0", "50", "1.164", "0", "50", "0"),
+      row("13/02/2026 15:00:01", "OR-GBP2", "SHEL", "GB00BP6MXD84", "Buy", "1", "GBP", "50", "50", "", "0", "50", "0"),
+    ]);
+    trades("free order with the fee of its own exchange", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_micro_abridged_cost", file_path: poundsFile }, { pool: [poolOpening(0, 0, "1.2", "2026-01-31")] }));
 
     // A USD→EUR conversion with no fee and no FX needs no entry.
     const journalFreeFile = statementFile(folder, "2026-01-01_2026-01-31", [

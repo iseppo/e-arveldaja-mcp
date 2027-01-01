@@ -1,5 +1,6 @@
 import { isPosting } from "./journal-evidence.js";
 import { z } from "zod";
+import type { Journal } from "../types/api.js";
 import { dayAfter, dayBefore } from "../financial-period.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { exactDecimal } from "../money-cents.js";
@@ -19,6 +20,7 @@ import { incomeRates } from "./run.js";
 import { openingReplayRows } from "./statement-cash.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades, tradeReservedConversionRefs, type InvestmentTrade } from "./trade-extraction.js";
+import { entriesOfPurchases } from "./trade-planner.js";
 import type { TradeCommand } from "./trade-projection.js";
 import { extractPoolConversions } from "./trade-valuation.js";
 import { replayUsdOpening } from "./usd-pool.js";
@@ -199,18 +201,19 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 }
 
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
-async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: FeePolicy, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes) {
+async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: FeePolicy, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes, books?: () => Promise<readonly Journal[]>) {
   requireKnownMovements(rows);
   const trades = extractTrades(rows).trades.filter(t => !skip.has(t.ticker));
   if (!trades.length) return undefined;
   const first = [...trades].sort((a, b) => a.date.localeCompare(b.date) || a.datetime.localeCompare(b.datetime))[0]!;
   if (first.type === "Sell") throw new CostBasisError(`The history starts with a sale (${first.date}), so earlier purchases are missing. Use a statement from the first purchase.`);
   const pool = await preparePool(rows, trades, ecb, frozen);
+  const booked = books && trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0) ? entriesOfPurchases(await books(), trades) : undefined;
   const as_of = dayBefore(period.from);
   const run = async (method: CostMethod) => {
     const simulated = await simulateLightyearBookings({
       rows, gainsRows: null, lightyearAccount: "COMPARISON", opening: { as_of, usd_cents: 0, eur_cents: 0, rate: "1" },
-      accounts, period, frozen: pool.rates, reporting_method,
+      accounts, period, frozen: pool.rates, reporting_method, ...(booked ? { booked } : {}),
       opening_lots: { method, as_of, reconciliation_id: "COMPARISON", lots: [] },
     });
     // Whatever booking would hold leaves the figures incomplete.
@@ -266,7 +269,7 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
 /** Run the booking engine over the whole statement with both methods. Anything it would hold refuses the comparison. */
 export async function compareCostMethods(
   rows: AccountStatementRow[], period: Year | null, options: Options,
-  financialYear: (date: string) => Promise<FinancialYear | undefined>, ecb?: EcbRateDeps,
+  financialYear: (date: string) => Promise<FinancialYear | undefined>, ecb?: EcbRateDeps, books?: () => Promise<readonly Journal[]>,
 ) {
   const { to, through, reporting_method } = options;
   if (!period) throw new CostBasisError("Use the original account statement with its dates in the file name.");
@@ -278,7 +281,7 @@ export async function compareCostMethods(
   const { rows: selected, count: roundedRates } = withDealtRates(withSplits(rows.filter(row =>
     !(isStrictDate(parseLightyearDate(row.date)) && parseLightyearDate(row.date) > through)), options.splits));
   refuseUnexplainedSplit(selected, new Map(rows.map(row => [row.row_index, row])), options);
-  const history = await simulatedHistory(selected, { from: period.from, to: through }, reporting_method, ecb);
+  const history = await simulatedHistory(selected, { from: period.from, to: through }, reporting_method, ecb, undefined, books);
   if (!history) throw new CostBasisError("The statement has no securities trades through this day.");
   const { pool, run } = history;
 
