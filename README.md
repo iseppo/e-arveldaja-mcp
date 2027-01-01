@@ -288,7 +288,7 @@ The server includes 17 built-in workflow prompts that any MCP client can discove
 | `month-end-close` | Blockers, missing docs, duplicates, trial balance, P&L, balance sheet |
 | `year-end-check` | Review a financial year, see up to ten questions and learn what evidence is missing |
 | `new-supplier` | Create supplier with Estonian business registry lookup |
-| `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables. Also one month for the manager ("juhi kuuülevaade") |
+| `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables. Also a monthly overview for the manager |
 | `lightyear-booking` | Review and book trades, income and USD valuations from [Lightyear’s official MCP server](https://lightyear.com/docs/mcp/connect) or CSV |
 | `setup-credentials` | Verify and import API credentials from `apikey.txt` into `.env` storage |
 | `setup-e-arveldaja` | Explain how to configure API credentials when running in setup mode |
@@ -491,7 +491,7 @@ For a month that is still open, overdue invoices are evaluated as of today (Esto
 
 ### Monthly overview for the manager
 
-Ask for example "Tee juhi kuuülevaade novembri kohta". One call, `{"report":"month_overview","month":"2026-11"}`, returns:
+Ask for example "Prepare a manager's monthly overview for November". One call, `{"report":"month_overview","month":"2026-11"}`, returns:
 
 - the result, compared with the previous month and the same month last year
 - money in and out, with own transfers and currency revaluation shown separately
@@ -687,7 +687,7 @@ Document parsing (PDF, JPG, PNG) uses LiteParse OCR locally by default. If you s
 
 After three technical failures on the same connection in ten minutes, the server asks the assistant to offer feedback once per server session. It adds a separate note to the error response. Clients that only display the first content block may omit the note. Validation, approval prompts and cancellations do not count. The suggestion sends nothing. Even if you agree to draft a report, you can still edit or decline it before sending.
 
-Ask your assistant to send feedback directly to the maintainer. For example, “Koosta arendajale veateade. Pärast teise lehe valimist näen uuesti esimest lehte. Näita mulle teksti enne saatmist.”
+Ask your assistant to send feedback directly to the maintainer. For example, “Draft a bug report for the developer. After I choose page two, I see page one again. Show me the text before sending it.”
 
 `send_feedback` is available on standard, full and legacy custom profiles, even without accounting credentials. The guided profiles can use the [web form](https://tagasiside.seppo.ai/). Public, anonymized reports can also go to [GitHub Issues](https://github.com/iseppo/e-arveldaja-mcp/issues).
 
