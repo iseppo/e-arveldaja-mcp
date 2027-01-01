@@ -27,7 +27,7 @@ First run `accounting_inbox` with mode "scan" and read `source_updates` (if it i
 
 ## Step 1: Run the checklist
 
-Verify the fiscal-year start from the closing records or with the owner. Check the target month and each earlier month back to the verified fiscal-year start, including months in the previous calendar year. For example, a January 2026 close for a December–November year must include December 2025. Any earlier draft, unknown start or gap in coverage blocks the close.
+Verify the fiscal-year start from the closing records or with the owner. One check of the target month also counts drafts of every kind from each earlier month back to the last close, including the previous calendar year. Do not repeat it for earlier months. `drafts_before_last_close` counts drafts left out because they are dated before `open_from`. If the fiscal-year start is earlier than `open_from`, these drafts block the close too. Otherwise mention them separately. Any earlier draft or unknown start blocks the close.
 
 Use `close_checklist.first_action` to decide where to start. Include `earlier_draft_records` for prior invoice and bank drafts in the open books. Check the affected months for the full lists when truncated. Count each record once by kind and ID across all monthly checks.
 
@@ -36,7 +36,7 @@ For `invalid_records`, show each returned kind, ID and reason. A missing ID has 
 <!-- E_ARVELDAJA_FEATURE_START:standard -->
 Call `month_end_close_checklist` with `month`: the YYYY-MM value. Overdue and due-before-month-end lists show at most 10 rows (`truncated`); report their `count` and `total`.
 
-`earlier_unconfirmed_in_year` lists unconfirmed journals from earlier months since the last verified close, including across calendar years (count, oldest date, IDs). Report them with the blockers. Even when the count is zero, repeat `month_end_close_checklist` for the earlier fiscal months to cover the full period and recover any truncated IDs.
+`earlier_unconfirmed_in_year` lists unconfirmed journals from earlier months since the last verified close, including across calendar years (count, oldest date, IDs). `earlier_draft_records` lists earlier bank rows and invoices. Report both with the blockers. Counts are complete. Check an earlier month on its own only to get IDs missing from a truncated list.
 
 `emta_cit_double_expense` flags a dividend income tax that e-arveldaja's EMTA prepayment import may have expensed again on 5830 (the import books every JTM payment to 5830). Leave the EMTA import entry as it is. A `matched_dividend_tax` finding carries a `proposed_correction` (D dividend tax liability / C 5830, not booked). When its `dividend_tax_journal_ids` is empty, no 89xx expense was found: first read the journal that credited the liability, and propose the correction only when that journal debited 89xx and the owner confirms the JTM was that dividend tax. Then show the correction, and after the owner approves book it with `create_journal` and offer `confirm_journal`. An `open_liability_only` finding has no correction: ask the owner whether the payment was dividend tax, and propose nothing unless they confirm it.
 
@@ -45,7 +45,7 @@ For `accrual_without_payout`, ask the owner whether this JTM was dividend tax (T
 <!-- E_ARVELDAJA_FEATURE_START:guided -->
 Set aside `dividend_shaped` drafts for accountant review before confirmation. Check `year_end_hint` against the actual financial year.
 
-Call `run_accounting_report` with `report`: `month_end` and `month`: the YYYY-MM value. Compact output cuts long lists (`truncated`): report the `count` values, and call again with `detail: "full"` when you need every row. `earlier_unconfirmed_in_year` counts earlier drafts since the last verified close and may truncate IDs even in full detail. For each earlier fiscal month, repeat `month_end` and check its `unconfirmed_journals.count`.
+Call `run_accounting_report` with `report`: `month_end` and `month`: the YYYY-MM value. Compact output cuts long lists (`truncated`): report the `count` values, and call again with `detail: "full"` when you need every row. `earlier_unconfirmed_in_year` (journals) and `earlier_draft_records` (bank rows and invoices) count all earlier drafts since the last close, but may truncate the lists even in full detail. Check an earlier month on its own only to get missing IDs.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->
 
 For `correction_pending_registration`, review the existing correction draft and its evidence with the owner. Never book a second correction. Repeat the check after registration.
@@ -205,7 +205,7 @@ Purchase-side only means HAS BLOCKERS for the whole month. Explain the missing s
 
 Status is HAS BLOCKERS when `ready_to_close` is false, OR `check.balanced` is false, OR the trial balance or balance sheet is off by 0.01 EUR or more, OR exact duplicates were found<!-- E_ARVELDAJA_FEATURE_START:limited-vat -->, OR an applicable Step 4b VAT check left a blocker<!-- E_ARVELDAJA_FEATURE_END:limited-vat -->. Missing documents, suspicious duplicate matches and overdue items are WARNINGS.
 
-Earlier unconfirmed journals (`earlier_unconfirmed_in_year.count` above zero or drafts found in earlier monthly checks), incomplete earlier-month coverage or an unresolved fiscal start also mean HAS BLOCKERS, even with `ready_to_close: true`. Include earlier drafts in the blocker count without double counting.
+Earlier unconfirmed journals (`earlier_unconfirmed_in_year.count` above zero or any `earlier_draft_records`), drafts before `open_from` but inside the open fiscal year, or an unresolved fiscal start also mean HAS BLOCKERS, even with `ready_to_close: true`. Include earlier drafts in the blocker count without double counting.
 
 If blockers exist, list specific actions needed. Offer to help fix them.
 <!-- E_ARVELDAJA_FEATURE_START:year-end -->

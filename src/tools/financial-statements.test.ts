@@ -1782,12 +1782,18 @@ describe("month_end_close_checklist earlier drafts, EMTA dividend tax check and 
     ], truncated: false };
     const result = await run("2025-02", options);
     expect(result.earlier_draft_records).toEqual(expected);
+    const setAside = { open_from: "2025-01-01", count: 1, oldest_date: "2024-12-31" };
+    expect(result.drafts_before_last_close).toEqual(setAside);
     expect(result.summary).toMatchObject({ issues_found: 3, ready_to_close: false });
     expect(result.close_checklist).toMatchObject({ status: "blocked", checks: [{ code: "earlier_draft_records", count: 3 }] });
     const guided = await createReportingOperations(createApi(options), true).run({ report: "month_end", month: "2025-02" });
-    expect(guided).toMatchObject({ ok: true, value: { earlier_draft_records: expected } });
+    expect(guided).toMatchObject({ ok: true, value: { earlier_draft_records: expected, drafts_before_last_close: setAside } });
     const hidden = await run("2025-02", options, { enableSales: false });
     expect(hidden.earlier_draft_records?.items).toEqual(expected.items.slice(0, 2));
+    const old = makeJournal("2024-11-30", [makePosting(5000, "D", 1), makePosting(1020, "C", 1)], { id: 99, registered: false });
+    expect((await run("2025-02", { ...options, journals: [close, old], transactions: [], purchaseInvoices: [], saleInvoices: [] })))
+      .toMatchObject({ drafts_before_last_close: { ...setAside, oldest_date: "2024-11-30" } });
+    expect((await run("2025-02", { ...options, transactions: [tx] })).drafts_before_last_close).toBeUndefined();
   });
 
   it("omits earlier_unconfirmed_in_year when there are none and caps the id list", async () => {

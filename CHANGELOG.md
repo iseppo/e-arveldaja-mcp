@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.81.1] - 2027-01-01
+
+- **The company overview and month-end check need far fewer requests.** Both now check the chosen month once instead of once for every earlier month. That one check also counts drafts from all earlier months.
+- **Drafts older than the last year-end close are now mentioned.** They were left out of the month-end check without a word. Details: the new field `drafts_before_last_close` gives their number, the oldest date and the date the open period starts. They do not block the month by themselves.
 - **Refreshing data no longer throws away verified payments.** `clear_cache` and `fresh: true` now only read the lists again, so the next month-end check stays fast. Changed payments are still read again. Details: to delete the saved payments and verify every one again, use `clear_cache` with `forget_verified_payments: true`. Repeating `fresh: true` while a check continues no longer reloads all lists for interim balance steps or findings pages.
 - **The annual report workflow no longer asks for an unneeded refresh.** The Lightyear workflow now names the right message when older activity is missing.
 

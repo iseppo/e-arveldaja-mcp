@@ -4,7 +4,7 @@ import { RESPONSE_BUDGETS } from "../response-budget.js";
 
 // Keep editorial highlights in the installed package. Never fetch instructions
 // or marketing copy during initialization or an accounting call.
-const version = "0.81.0";
+const version = "0.81.1";
 const news = {
   year: {
     et: "Profiilides standard ja full saad koostada raamatupidajale aastaaruande võrdluse koos selgituste, tõendiviidete ja lahtiste küsimustega.",

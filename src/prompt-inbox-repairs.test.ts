@@ -52,14 +52,14 @@ describe.each(["standard", "guided", "guided-sales", "full"] as const)("inbox an
   it("blocks earlier drafts even if the single month passed and uses the fiscal start", () => {
     const body = render("month-end", "2026-01");
     const checklist = body.split("## Step 1:")[1]!.split("## Step 2:")[0]!;
-    expect(checklist).toMatch(/each earlier month back to the verified fiscal-year start.*previous calendar year/);
-    expect(body).toMatch(/drafts found in earlier monthly checks.*HAS BLOCKERS.*ready_to_close: true/);
+    expect(checklist).toMatch(/each earlier month back to the last close.*previous calendar year.*drafts_before_last_close.*block the close too/);
+    expect(body).toMatch(/earlier_draft_records.*drafts before `open_from`.*HAS BLOCKERS.*ready_to_close: true/);
     expect(body).toContain("the verified fiscal-year start");
     expect(body).not.toContain("`date_from`: YYYY-01-01");
     if (toolProfile.startsWith("guided")) {
-      expect(checklist).toContain("repeat `month_end`");
+      expect(checklist).not.toContain("repeat `month_end`");
     } else {
-      expect(checklist).toContain("repeat `month_end_close_checklist`");
+      expect(checklist).not.toContain("repeat `month_end_close_checklist`");
       expect(body).toMatch(/earlier_unconfirmed_in_year\.count.*HAS BLOCKERS.*ready_to_close: true/);
       expect(body).toMatch(/accrual_without_payout.*liability_ambiguous.*Withhold any proposal/);
       expect(body).toMatch(/period_end.*initial preview.*profit_and_loss_before_year_start.*actual cutoff/);

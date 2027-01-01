@@ -566,12 +566,17 @@ export async function loadMonthEndScan(
   if (ap && (ap.summary.unresolved_partners || ar?.summary.unresolved_partners)) {
     warnings.push("Unresolved partners excluded from overdue totals. Review the full aging report for this date.");
   }
+  let draftsBeforeClose: MonthEndChecklistExtras["drafts_before_last_close"];
   const hasEarlierDrafts = scan.earlierUnconfirmedJournalsInYear.length > 0 || scan.earlierDrafts.length > 0;
   if (hasEmta || (hasEarlierDrafts && allJournals.some(j => j.registered && !j.is_deleted && j.effective_date <= dateTo))) {
     try {
       const [accounts, journals] = await Promise.all([api.readonly.getAccounts(), api.journals.listAllWithPostings(undefined, { reportOnly: true })]);
       const { openBooksStart } = await import("./annual-report.js");
       const openFrom = openBooksStart(accounts, journals, dateFrom, dateTo);
+      // Never drop these silently: the detected close may not be the real one.
+      const setAside = [...scan.earlierUnconfirmedJournalsInYear.map(j => j.effective_date), ...scan.earlierDrafts.map(row => row.date)]
+        .filter(date => date < openFrom).sort();
+      if (setAside.length > 0) draftsBeforeClose = { open_from: openFrom, count: setAside.length, oldest_date: setAside[0]! };
       scan.earlierUnconfirmedJournalsInYear = scan.earlierUnconfirmedJournalsInYear.filter(j => j.effective_date >= openFrom);
       scan.earlierDrafts = scan.earlierDrafts.filter(row => row.date >= openFrom);
       if (hasEmta) {
@@ -691,6 +696,7 @@ export async function loadMonthEndScan(
         ...(earlier.length > EARLIER_UNCONFIRMED_ID_CAP && { ids_truncated: true as const }),
       },
     }),
+    ...(draftsBeforeClose && { drafts_before_last_close: draftsBeforeClose }),
     ...(emtaFindings.length > 0 && { emta_cit_double_expense: emtaFindings }),
     ...(yearEnd && yearEnd.lastTwoMonths.includes(month) && {
       year_end_hint: yearEnd.nativeCloseJournalId !== undefined
@@ -800,6 +806,8 @@ export function monthEndWarnings(scan: MonthEndScan, month: string, dateTo: stri
 export interface MonthEndChecklistExtras extends ReturnType<typeof monthClose> {
   invalid_records?: ReturnType<typeof invalidMonthRecords>;
   document_review?: DocumentReview;
+  /** Drafts left out of the counts because they predate the detected last close. */
+  drafts_before_last_close?: { open_from: string; count: number; oldest_date: string };
   earlier_draft_records?: { count: number; items: EarlierDraft[]; truncated: boolean };
   balance_progress?: BalanceProgress;
   open_balances?: { payables: Cutoff["summary"]; receivables?: Cutoff["summary"] };

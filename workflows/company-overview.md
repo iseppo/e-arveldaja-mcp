@@ -19,7 +19,7 @@ If the user says they recently changed data in the e-arveldaja web UI or asks fo
 If the user says they recently changed data in the e-arveldaja web UI or asks for fresh numbers, pass `fresh: true` on the first `run_accounting_report` call (it clears this company's cached data first). Aging and month-end automatically refresh on each call. Restart without a balance handle after edits.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->
 
-Reporting is only accurate after the relevant journals, invoices, and transactions are confirmed: unconfirmed (PROJECT) records are not yet in the ledger. Step 0 below reads the unconfirmed counts for EVERY calendar month of the selected period, from `date_from`'s month through the reporting month (each call covers one month). When any month has a non-zero `unconfirmed_*` count, name those months and counts in the summary rather than presenting the figures as final. For a partial first or last month, label counts as full-month checks. They can include drafts before `date_from` or after `date_to`. Do not attribute those counts to the exact reporting period. Disclose beside the balance sheet that earlier months were not checked.
+Reporting is only accurate after the relevant journals, invoices, and transactions are confirmed: unconfirmed (PROJECT) records are not yet in the ledger. Step 0 below checks the reporting month once. That check also counts drafts from all earlier months: those since the last close, and in `drafts_before_last_close` those before it. When any count is non-zero, name the counts and oldest dates in the summary rather than presenting the figures as final. Do not repeat the check for each month. For a partial last month, label counts as full-month checks. They can include drafts before `date_from` or after `date_to`. Do not attribute those counts to the exact reporting period.
 
 Pass the SAME operator-selected reporting date to every report, including `as_of_date` for aging. Use each verified cutoff.total_open. If incomplete, report verified_open separately, state how many partners are unresolved and review the underlying movements. Never substitute zero for null. With control_account_gap=true, aging excludes unverified invoices. Withhold the total even if the buckets show zero. Use fallback figures only when no cutoff was built. Historical aging uses current payment status and an invoice paid after the cutoff may be absent. Display that limitation next to any fallback figures. Confirmation drafts are unsent. Report prepayment_gap_partners separately even with a known invoice balance. A missing partner on an advance needs review.
 
@@ -28,7 +28,7 @@ If the single-call aging tool exceeds its detail budget, use run_accounting_repo
 <!-- E_ARVELDAJA_FEATURE_END:balance-pages -->
 
 <!-- E_ARVELDAJA_FEATURE_START:standard -->
-0. Call `month_end_close_checklist` with `month`: each YYYY-MM of the selected period in turn; use only its `unconfirmed_*` counts.
+0. Call `month_end_close_checklist` with `month`: the reporting month, once. Use its `unconfirmed_*` counts, `earlier_unconfirmed_in_year`, `earlier_draft_records` and `drafts_before_last_close`.
 1. Call `compute_balance_sheet` with `date_to`: the selected reporting date.
 2. Call `compute_profit_and_loss` with `date_from`: the selected period start and `date_to`: the selected reporting date.
 3. Call `compute_payables_aging` with `as_of_date`: the selected reporting date.
@@ -37,7 +37,7 @@ If the single-call aging tool exceeds its detail budget, use run_accounting_repo
 4. Call `compute_receivables_aging` with `as_of_date`: the selected reporting date.
 <!-- E_ARVELDAJA_FEATURE_END:sales -->
 <!-- E_ARVELDAJA_FEATURE_START:guided -->
-0. Call `run_accounting_report` with report="month_end" and month: each YYYY-MM of the selected period in turn; use only its `unconfirmed_*` counts.
+0. Call `run_accounting_report` with report="month_end" and `month`: the reporting month, once. Use its `unconfirmed_*` counts, `earlier_unconfirmed_in_year`, `earlier_draft_records` and `drafts_before_last_close`.
 1. Call `run_accounting_report` with report="balance_sheet" and date_to: the selected reporting date.
 2. Call `run_accounting_report` with report="profit_and_loss", date_from: the selected period start and date_to: the selected reporting date.
 3. Call `run_accounting_report` with report="aging" and as_of_date: the selected reporting date; read the payables side, and the receivables side when the result includes one.

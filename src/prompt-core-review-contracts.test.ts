@@ -82,10 +82,10 @@ describe("control prompt review 2026-10-31", () => {
     expect(guided).not.toContain("may lag those edits");
   });
 
-  it.each(["standard", "guided"] as const)("company overview checks drafts in every month of the period on %s", profile => {
+  it.each(["standard", "guided"] as const)("company overview checks drafts of all months with one call on %s", profile => {
     const body = render("company-overview", profile);
-    expect(body).toContain("reads the unconfirmed counts for EVERY calendar month of the selected period");
-    expect(body).toContain("each YYYY-MM of the selected period in turn");
+    expect(body).toContain("checks the reporting month once");
+    expect(body).toMatch(/the reporting month, once.*earlier_unconfirmed_in_year.*earlier_draft_records.*drafts_before_last_close/);
     expect(body).not.toContain("the reporting date's YYYY-MM");
   });
 
