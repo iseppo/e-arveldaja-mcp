@@ -9,6 +9,7 @@ import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { desandboxAllStrings, renderExternalEntity } from "../external-text-renderer.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { isRecord } from "../record-utils.js";
+import { validateLegalEntityIdentity } from "../legal-entity-identity.js";
 import { resolveSupplierInternal } from "../tools/supplier-resolution.js";
 import { resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { decodeApiResponseCritical, decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
@@ -803,6 +804,12 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return { status: "created", clients_id: resolution.client.id };
     }
     if (!execute) {
+      // The create refuses an unverified identity, so say it before the owner approves.
+      const preview = resolution.preview_client;
+      const identity = validateLegalEntityIdentity({ reg_code: preview?.code, vat_no: preview?.invoice_vat_no, country: preview?.cl_code_country });
+      if (!identity.ok) {
+        return { status: "needs_input", code: identity.code, message: `${identity.reason} Supply the customer's registry code, or the clients_id of an existing customer.` };
+      }
       return {
         status: "would_create",
         ...(resolution.preview_client?.name !== undefined ? { preview_name: resolution.preview_client.name } : {}),
