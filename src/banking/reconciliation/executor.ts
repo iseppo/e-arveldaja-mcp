@@ -6,6 +6,7 @@ import { snapshotBankTransaction, compareBankTransactionMaterial, changedLinkedI
 import { findRegistrationJournal } from "../receipt-ledger-check.js";
 import { confirmedDistributionEvidence } from "./confirmed-transfer-proof.js";
 import { positiveEurAmount } from "../eur-amount-proof.js";
+import { CONFIRM_ONE_LEG_INLINE, ONE_TRANSFER_ONE_LEG } from "./hold-registry.js";
 import type { Journal, Transaction, SaleInvoice, PurchaseInvoice } from "../../types/api.js";
 import { isProjectTransaction } from "../../transaction-status.js";
 import { roundMoney } from "../../money.js";
@@ -1340,7 +1341,11 @@ function requiresCurrencyReview(a: Transaction, b: Transaction): boolean {
   return transactionCurrency(a) !== transactionCurrency(b) || !sameAmountToTheCent(a.amount, b.amount);
 }
 
-const currencyReviewReason = "The transfer legs differ in currency or nominal amount. A shared EUR value alone cannot prove the distribution. Confirm inline with the correct per-account amounts.";
+/** Another row already takes the one matching journal (existing, or planned earlier in this run). */
+const SAME_KEY_JOURNAL_TAKEN_REASON =
+  "An existing or planned transfer journal with the same amount, date and accounts already covers another row, and its reference does not tell them apart: this may be a genuine second transfer or a duplicate mirror leg. Check both statements. Only if it is a real second transfer, confirm one row of it inline, never both legs.";
+
+const currencyReviewReason = "The transfer legs differ in currency or nominal amount. A shared EUR value alone cannot prove the distribution. " + ONE_TRANSFER_ONE_LEG;
 
 // Every claimant is measured against the same journal, even if an earlier
 // matching phase has already consumed or held it. A damaged marker can veto
@@ -1532,13 +1537,13 @@ export async function runInterAccountMatching(
   /** Review reason for an `uncovered` row, by why its journal(s) do not settle it. */
   function uncoveredReason(resolution: Extract<TransferResolution, { status: "uncovered" }>, amount: number, sourceTitle: string, targetTitle: string): string {
     if (resolution.kind === "does_not_move") {
-      return `Journal #${resolution.journal_id} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then confirm the row inline or correct the journal.`;
+      return `Journal #${resolution.journal_id} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then correct the journal or confirm one row of the transfer inline, never both legs.`;
     }
     const ids = resolution.journal_ids.map(id => `#${id}`).join(", ");
     const claim = resolution.kind === "moves_transfer_other_label"
       ? `Journal(s) ${ids} already move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction under a document number no imported leg carries (possibly this transfer booked from the other account's side)`
       : `Journal(s) ${ids} carry this transfer's bank reference (more than one journal, or one not yet registered), so this transfer may already be booked`;
-    return `${claim}. Do not confirm the row: if one of them is this movement, nothing is left to book (register it if it is still a draft, correct any duplicate journal) and delete the PROJECT row(s) after the owner approves. Only if the owner confirms it is a separate transfer, confirm the row inline.`;
+    return `${claim}. Do not confirm the row: if one of them is this movement, nothing is left to book (register it if it is still a draft, correct any duplicate journal) and delete the PROJECT row(s) after the owner approves. Only if the owner confirms it is a separate transfer, confirm one row of it inline, never both legs.`;
   }
 
   function recordInterAccountJournal(
@@ -1748,7 +1753,7 @@ export async function runInterAccountMatching(
         candidate_incoming_dimension_ids: candidates.map(candidate => candidate.txIn.accounts_dimensions_id),
         confidence: Math.max(...candidates.map(candidate => candidate.confidence)),
         code: "transfer_leg_outside_date_gap",
-        reason: `Transactions ${candidates.map(candidate => candidate.txIn.id).join(", ")} could each be the other side of transfer ${txOut.id}: same EUR amount, at most ${WIDE_PAIR_MAX_BUSINESS_DAYS} business days apart but beyond max_date_gap ${maxGap}. Check the bank statements, then confirm the right pair inline, or confirm each separately if they are separate transfers.`,
+        reason: `Transactions ${candidates.map(candidate => candidate.txIn.id).join(", ")} could each be the other side of transfer ${txOut.id}: same EUR amount, at most ${WIDE_PAIR_MAX_BUSINESS_DAYS} business days apart but beyond max_date_gap ${maxGap}. Check the bank statements, then ${CONFIRM_ONE_LEG_INLINE}, or confirm each separately if they are separate transfers.`,
       });
       blockedOneSidedTxIds.add(txOut.id);
       for (const candidate of candidates) blockedOneSidedTxIds.add(candidate.txIn.id!);
@@ -1777,8 +1782,8 @@ export async function runInterAccountMatching(
         confidence: topConfidence,
         code: "instruction_id_unavailable",
         reason: ambiguousLhvIncoming.length > 0
-          ? `Incoming transaction ${ambiguousLhvIncoming.map(candidate => candidate.txIn.id).join(", ")} came from an LHV MCP statement, which carries no payment instruction id, and more than one outgoing transaction (${txOut.id} among them) could be its other side. Check both statements and confirm the right pair inline.`
-          : `Incoming transaction ${reserved!.txIn.id} is one of several possible mirrors of LHV MCP debit ${ambiguousLhvDebitByMirror.get(reserved!.txIn.id!)}. The statement has no payment instruction id. Check both statements and confirm the right pair inline.`,
+          ? `Incoming transaction ${ambiguousLhvIncoming.map(candidate => candidate.txIn.id).join(", ")} came from an LHV MCP statement, which carries no payment instruction id, and more than one outgoing transaction (${txOut.id} among them) could be its other side. Check both statements and ${CONFIRM_ONE_LEG_INLINE}.`
+          : `Incoming transaction ${reserved!.txIn.id} is one of several possible mirrors of LHV MCP debit ${ambiguousLhvDebitByMirror.get(reserved!.txIn.id!)}. The statement has no payment instruction id. Check both statements and ${CONFIRM_ONE_LEG_INLINE}.`,
       });
       blockedOneSidedTxIds.add(txOut.id);
       for (const candidate of candidates) blockedOneSidedTxIds.add(candidate.txIn.id!);
@@ -1811,7 +1816,7 @@ export async function runInterAccountMatching(
           candidate_incoming_dimension_ids: disputed.map(tx => tx.accounts_dimensions_id),
           confidence: topConfidence,
           code: "instruction_id_conflict",
-          reason: `Outgoing transaction ${txOut.id} best matches incoming ${leaders.map(tx => tx.id).join(", ")}, but its payment instruction id names incoming ${named.map(tx => tx.id).join(", ")} instead (Wise reference suffix). Check both statements and confirm the right pair inline.`,
+          reason: `Outgoing transaction ${txOut.id} best matches incoming ${leaders.map(tx => tx.id).join(", ")}, but its payment instruction id names incoming ${named.map(tx => tx.id).join(", ")} instead (Wise reference suffix). Check both statements and ${CONFIRM_ONE_LEG_INLINE}.`,
         });
         blockedOneSidedTxIds.add(txOut.id);
         for (const tx of disputed) blockedOneSidedTxIds.add(tx.id!);
@@ -1881,7 +1886,7 @@ export async function runInterAccountMatching(
       ambiguousRefless.push({
         transaction_ids: [txOut.id, txIn.id!], amount: txOut.amount, date: txOut.date,
         source_account: fromTitle, target_account: toTitle,
-        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, bestCandidate.comparableAmount, fromTitle, toTitle) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
+        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, bestCandidate.comparableAmount, fromTitle, toTitle) : SAME_KEY_JOURNAL_TAKEN_REASON,
       });
       continue;
     }
@@ -1914,7 +1919,7 @@ export async function runInterAccountMatching(
         candidate_incoming_dimension_ids: [txIn.accounts_dimensions_id],
         confidence: bestCandidate.confidence,
         code: "direction_unresolved",
-        reason: `keep_side "incoming" needs a checksum-verified incoming CAMT marker on transaction ${txIn.id}; without it the incoming leg cannot be confirmed safely. Re-run with keep_side "outgoing" or confirm the pair inline.`,
+        reason: `keep_side "incoming" needs a checksum-verified incoming CAMT marker on transaction ${txIn.id}; without it the incoming leg cannot be confirmed safely. Re-run with keep_side "outgoing" or ${CONFIRM_ONE_LEG_INLINE}.`,
       });
       blockedOneSidedTxIds.add(txOut.id);
       blockedOneSidedTxIds.add(txIn.id!);
@@ -2138,7 +2143,7 @@ export async function runInterAccountMatching(
         candidate_incoming_dimension_ids: [counterpart.accounts_dimensions_id],
         confidence: bestCandidate.confidence,
         code: "direction_unresolved",
-        reason: `keep_side "incoming" needs a checksum-verified incoming CAMT marker on transaction ${counterpartId}; without it the incoming leg cannot be confirmed safely. Re-run with keep_side "outgoing" or confirm the pair inline.`,
+        reason: `keep_side "incoming" needs a checksum-verified incoming CAMT marker on transaction ${counterpartId}; without it the incoming leg cannot be confirmed safely. Re-run with keep_side "outgoing" or ${CONFIRM_ONE_LEG_INLINE}.`,
       });
       blockedOneSidedTxIds.add(sourceId);
       blockedOneSidedTxIds.add(counterpartId);
@@ -2191,7 +2196,7 @@ export async function runInterAccountMatching(
       ambiguousRefless.push({
         transaction_ids: [sourceId, counterpartId], amount: source.amount, date: source.date,
         source_account: fromTitleEarly, target_account: toTitleEarly,
-        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, distributionAmount, fromTitleEarly, toTitleEarly) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
+        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, distributionAmount, fromTitleEarly, toTitleEarly) : SAME_KEY_JOURNAL_TAKEN_REASON,
       });
       continue;
     }
@@ -2397,7 +2402,7 @@ export async function runInterAccountMatching(
         confidence: Math.min(aTarget.confidence, bTarget.confidence),
         code: "possible_fee_deducted_transfer",
         reason: directionsProven
-          ? `Possible fee-deducted transfer: outgoing ${out.id} (${out.amount}) and incoming ${inc.id} (${inc.amount}). If they are the same transfer, confirm the outgoing leg with the fee split and remove the incoming mirror; otherwise confirm each separately.`
+          ? `Possible fee-deducted transfer: outgoing ${out.id} (${out.amount}) and incoming ${inc.id} (${inc.amount}). If they are the same transfer, confirm the outgoing leg with the fee split and remove the incoming mirror after the owner approves; otherwise confirm each separately.`
           : `Possible fee-deducted transfer: transactions ${out.id} (${out.amount}) and ${inc.id} (${inc.amount}) point at each other's account with near-equal amounts, but their bank direction is unresolved. Check the bank statements: if they are the same transfer, book it once with the fee split; otherwise confirm each separately.`,
       });
     }
@@ -2659,7 +2664,7 @@ export async function runInterAccountMatching(
       ambiguousRefless.push({
         transaction_ids: [tx.id], amount: nominalAmount, currency, amount_eur: amountEur, date: tx.date,
         source_account: sourceTitle, target_account: targetTitle,
-        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, amountEur, sourceTitle, targetTitle) : "A same-key inter-account journal (matching amount/date/accounts) was already booked this run and its reference does not disambiguate; cannot tell a genuine second transfer from a duplicate mirror leg. Confirm inline if this is a real second transfer.",
+        reason: resolution.status === "uncovered" ? uncoveredReason(resolution, amountEur, sourceTitle, targetTitle) : SAME_KEY_JOURNAL_TAKEN_REASON,
       });
       continue;
     }
@@ -2793,7 +2798,7 @@ function transferMappingMaterial(bankAccounts: Parameters<typeof buildBankAccoun
 function buildAccountDistribution(dimensionToAccountsId: Map<number, number>, targetDimensionId: number, amount: number) {
   const accountsId = dimensionToAccountsId.get(targetDimensionId);
   if (!accountsId) {
-    throw new Error(`Cannot resolve accounts_id for dimension ${targetDimensionId}. Use list_account_dimensions to verify.`);
+    throw new Error(`Cannot resolve accounts_id for dimension ${targetDimensionId}. Check in e-arveldaja that the dimension is active and linked to an account.`);
   }
   return {
     related_table: "accounts" as const,

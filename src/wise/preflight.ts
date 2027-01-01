@@ -3,6 +3,7 @@ import { parseCSV } from "../csv.js";
 import { companyIdentityKey, normalizeCompanyName, sameCompanyIdentity } from "../company-name.js";
 import { roundMoney } from "../money.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
+import { describeAvailableDimensions, dimensionLookupHint } from "../account-validation.js";
 import { DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT } from "../accounting-defaults.js";
 import { assertRealDate, capture, reject } from "../camt/preflight.js";
 import { isStrictDate } from "../strict-date.js";
@@ -827,12 +828,12 @@ export function resolveWiseFeeAccountDimensionId(
   if (defaultFeeDimensions.length > 1) {
     const candidateIds = defaultFeeDimensions.map((item) => item.id).join(", ");
     throw new Error(
-      `Wise fee rows require fee_account_dimensions_id because account ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} has multiple active dimensions (${candidateIds}).`
+      `Wise fee rows require fee_account_dimensions_id because account ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} has multiple active dimensions (${candidateIds}). ${describeAvailableDimensions(defaultFeeDimensions)}`
     );
   }
 
   throw new Error(
-    `Wise fee rows require fee_account_dimensions_id. No unique active dimension for account ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} was found. Use list_account_dimensions to find it.`
+    `Wise fee rows require fee_account_dimensions_id. No unique active dimension for account ${DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT} was found: add one in e-arveldaja, or ask the owner which expense account dimension to use. ${dimensionLookupHint()}`
   );
 }
 
@@ -844,7 +845,7 @@ export function buildAccountDistributionFromDimension(
   const dimension = accountDimensions.find(item => item.id === accountsDimensionsId && !item.is_deleted);
   if (!dimension?.id) {
     throw new Error(
-      `Account dimension ${accountsDimensionsId} not found. Use list_account_dimensions to find a valid fee account dimension ID.`
+      `Account dimension ${accountsDimensionsId} not found. Pass a fee account dimension ID. ${describeAvailableDimensions(accountDimensions.filter(item => item.accounts_id === DEFAULT_OTHER_FINANCIAL_EXPENSE_ACCOUNT))}`
     );
   }
 

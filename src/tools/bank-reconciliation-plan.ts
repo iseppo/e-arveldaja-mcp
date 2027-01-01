@@ -64,7 +64,10 @@ export function reconItemOutcome(report: PlanExecutionReport, transactionId: num
     if (failed) {
       const code = failed.code ?? "failed";
       return { status: "failed", code,
-        reason: `Transaction ${transactionId} was not booked: step ${failed.command_id} failed (${code}). It is still unconfirmed; run a fresh dry run before retrying.`,
+        // Drift: the row or its evidence changed since the preview, so its current state is not known here.
+        reason: report.stop_reason?.category === "plan_drift" && report.stop_reason.command_id === failed.command_id
+          ? `Transaction ${transactionId}: step ${failed.command_id} stopped (${code}). This run did not book it. Re-read it: it may have been confirmed or changed elsewhere, and its client may already be updated. Then run a fresh dry run.`
+          : `Transaction ${transactionId} was not booked: step ${failed.command_id} failed (${code}). It is still unconfirmed; run a fresh dry run before retrying.`,
         ...(failed.failure_detail ? { failure_detail: failed.failure_detail } : {}) };
     }
     const unknown = partitions.indeterminate.find(item => item.command_id === id);

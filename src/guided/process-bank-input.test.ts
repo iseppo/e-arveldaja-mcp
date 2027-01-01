@@ -386,6 +386,8 @@ describe("process_bank_input — Wise account identity (never auto-select a non-
     const result = parse(await handler({ mode: "prepare", file_path: csv }));
     expect(result).toMatchObject({ status: "needs_input", category: "bank_account_dimension_required", mutation_occurred: false });
     expect(JSON.stringify(result)).toContain("Wise");
+    // The configured accounts are named with their IDs: guided has no tool that lists them.
+    expect(result.question).toMatch(/Bank accounts: 7 \(LHV/);
     expect(result.summary).toBeUndefined();
     expect(api.transactions.create).not.toHaveBeenCalled();
   });

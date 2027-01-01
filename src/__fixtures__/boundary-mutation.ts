@@ -1042,7 +1042,7 @@ export const THRESHOLD_INVENTORY: Record<string, ThresholdCategory> = {
   MAX_CANDIDATE_INVOICES: "display",
   COMPACT_ITEM_CAP: "display", EARLIER_UNCONFIRMED_ID_CAP: "display", EXECUTION_PLAN_PAGE_SIZE: "display", GUIDED_PLAN_PAGE_SIZE: "display",
   MAX_DETAILED_DIFFS: "display", MAX_EXPOSED_ISSUES: "display", MAX_GUIDED_PLAN_PAGE_SIZE: "display", MAX_ROWS_PER_DIFF: "display",
-  MAX_IMPORTED_TEXT_CHARS: "display",
+  MAX_IMPORTED_TEXT_CHARS: "display", MAX_LISTED_DIMENSIONS: "display",
   PROMPT_SURFACE_LIMIT: "display", STANDALONE_LIST_CAP: "display", ZERO_WRITE_HELD_LIST_CHARS: "display",
   // time (15)
   INITIAL_RETRY_DELAY_MS: "time", MAX_RATE_LIMIT_DELAY_MS: "time", MAX_RATE_LIMIT_TOTAL_DELAY_MS: "time",

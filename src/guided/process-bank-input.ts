@@ -38,6 +38,7 @@ import {
   buildBankDimensionCandidates,
   resolveBankAccount,
   type BankResolutionInput,
+  noBankDimensionHint,
 } from "../resolution/bank-account-resolution.js";
 import type { AccountDimension } from "../types/api.js";
 import { ambiguous, notFound, type Resolution } from "../resolution/types.js";
@@ -197,7 +198,10 @@ export function registerProcessBankInputTool(
     const wiseCandidates = first.input.candidates.filter(c => wiseDimensionIds.has(c.accounts_dimensions_id));
     const guarded: Resolution<number> = wiseCandidates.length === 0
       ? notFound(
-          "No bank account is identified as the Wise account (name or bank \"Wise\", or BIC TRWI…), so this Wise CSV is not booked to another bank automatically. Pass the Wise bank account's accounts_dimensions_id explicitly.",
+          "No bank account is identified as the Wise account (name or bank \"Wise\", or BIC TRWI…), so this Wise CSV is not booked to another bank automatically. Pass the Wise bank account's accounts_dimensions_id explicitly. " +
+            (first.input.candidates.length > 0
+              ? `Bank accounts: ${first.input.candidates.map(c => `${c.accounts_dimensions_id} (${c.label})`).join(", ")}.`
+              : noBankDimensionHint()),
         )
       : ambiguous(
           wiseCandidates.slice(0, 3).map(c => ({ id: String(c.accounts_dimensions_id), label: c.label })),
@@ -521,7 +525,7 @@ export function registerProcessBankInputTool(
         return textResult({
           error: detected.format === "ambiguous"
             ? "The file matched both CAMT.053 and Wise CSV signatures and cannot be routed."
-            : "The file was not recognized as a CAMT.053 statement or a Wise transaction-history CSV.",
+            : "The file was not recognized as a CAMT.053 statement, an LHV MCP statement JSON or a Wise transaction-history CSV.",
           category: detected.format === "ambiguous" ? "bank_input_ambiguous" : "bank_input_unsupported",
           camt_rejected_field_count: detected.camt_rejected_field_count,
           wise_rejected_field_count: detected.wise_rejected_field_count,
@@ -551,7 +555,7 @@ export function registerProcessBankInputTool(
       }
       if (detected.format === "wise" && args.skip_inter_account_legs !== undefined) {
         return textResult({
-          error: "skip_inter_account_legs applies to CAMT.053 statements only; this file is a Wise CSV.",
+          error: "skip_inter_account_legs applies to CAMT.053 and LHV MCP statements only; this file is a Wise CSV.",
           category: "invalid_argument_for_input",
           retry: "never",
           mutation_occurred: false,

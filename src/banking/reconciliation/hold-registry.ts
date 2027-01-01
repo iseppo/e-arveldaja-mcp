@@ -15,7 +15,13 @@ export type InterAccountReviewCode =
 const RECONCILE_TOOLS = ["reconcile_inter_account_transfers", "reconcile_bank_transactions", "accounting_inbox"] as const;
 const STANDARD_FULL: readonly HoldProfile[] = ["standard", "full"];
 
-/** "Confirm the right pair inline" / "delete the mirror after the owner approves". */
+/** Each leg's confirm books the whole transfer, so confirming both books it twice. */
+export const CONFIRM_ONE_LEG_INLINE = "confirm only one leg of the right pair inline, never both, with block_on_duplicate: true";
+export const ONE_TRANSFER_ONE_LEG =
+  "If both rows are one transfer, confirm only one leg against the other bank account, with each account's own amount and any fee split, and block_on_duplicate: true. " +
+  "Never confirm both legs. Delete the other row only after the owner approves.";
+
+/** "Confirm one leg of the right pair inline" / "delete the mirror after the owner approves". */
 const confirmOrDeleteInline = (what: string) => ({
   kind: "ledger_correction", what, tools: ["confirm_transaction", "delete_transaction"], profiles: STANDARD_FULL,
 } as const);
@@ -33,7 +39,7 @@ function reconciliation<C extends string>(code: C, exit: HoldSpec["exit"], effec
 
 export const INTER_ACCOUNT_REVIEW_SPECS = {
   ambiguous_pair: reconciliation("ambiguous_pair",
-    confirmOrDeleteInline("Several candidate legs: confirm the right pair inline after checking both statements.")),
+    confirmOrDeleteInline(`Several candidate legs: after checking both statements, ${CONFIRM_ONE_LEG_INLINE}.`)),
   // Emitted when no leg has a signed outgoing marker (keep_side cannot help) and
   // when keep_side "incoming" lacks a verified incoming marker.
   direction_unresolved: reconciliation("direction_unresolved",
@@ -47,9 +53,9 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
   conflicting_transfer_amounts: reconciliation("conflicting_transfer_amounts",
     confirmOrDeleteInline("The legs' EUR amounts conflict: check both statements and book the transfer once at the correct EUR amount; verify the mirror and get the owner's approval before removing it.")),
   instruction_id_conflict: reconciliation("instruction_id_conflict",
-    confirmOrDeleteInline("The payment instruction id names another candidate: confirm the right pair inline.")),
+    confirmOrDeleteInline(`The payment instruction id names another candidate: ${CONFIRM_ONE_LEG_INLINE}.`)),
   instruction_id_unavailable: reconciliation("instruction_id_unavailable",
-    confirmOrDeleteInline("An LHV MCP row has several plausible counterparts: confirm the right pair inline.")),
+    confirmOrDeleteInline(`An LHV MCP row has several plausible counterparts: ${CONFIRM_ONE_LEG_INLINE}.`)),
   ambiguous_refless: reconciliation("ambiguous_refless",
     confirmOrDeleteInline("A ref-less collision: confirm or delete the rows only after explicit approval.")),
   camt_marker_unverified: reconciliation("camt_marker_unverified",
@@ -76,7 +82,7 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
   mirror_iban_conflict: reconciliation("mirror_iban_conflict",
     confirmOrDeleteInline("The journal's counterparty IBAN does not establish this account as the mirror: check both statements, then book or delete the row.")),
   cross_currency_review: reconciliation("cross_currency_review",
-    confirmOrDeleteInline("A cross-currency pair: confirm each leg with the correct per-account amounts after the owner approves.")),
+    confirmOrDeleteInline(`A cross-currency pair. ${ONE_TRANSFER_ONE_LEG}`)),
   mirror_proposal: reconciliation("mirror_proposal", {
     kind: "owner_acknowledgement",
     tools: ["reconcile_inter_account_transfers", "reconcile_bank_transactions"],

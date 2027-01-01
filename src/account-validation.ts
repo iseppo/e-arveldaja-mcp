@@ -6,6 +6,7 @@ import type {
   SaleInvoiceItem,
   TransactionDistribution,
 } from "./types/api.js";
+import { NEEDS_STANDARD_PROFILE, textForProfile } from "./tool-profile.js";
 
 export interface AccountValidationTarget {
   id: number;
@@ -66,11 +67,21 @@ interface DimensionFieldTarget {
   unsupportedWhenRequired?: boolean;
 }
 
-function describeAvailableDimensions(dimensions: AccountDimension[]): string {
-  const dimLabels = dimensions.map(d => `${d.id} (${d.title_est})`);
-  return dimLabels.length > 0
-    ? `Available dimensions: ${dimLabels.join(", ")}.`
-    : "Use list_account_dimensions to find valid dimension IDs.";
+/** Where dimension IDs are listed: the guided profiles have no such tool. */
+export function dimensionLookupHint(): string {
+  return textForProfile(`list_account_dimensions lists the dimension IDs. ${NEEDS_STANDARD_PROFILE}`, "Use list_account_dimensions to find valid dimension IDs.");
+}
+
+const MAX_LISTED_DIMENSIONS = 20;
+
+/** The active dimensions a caller can choose from (ID and title), else where to find them. */
+export function describeAvailableDimensions(dimensions: readonly AccountDimension[]): string {
+  const active = dimensions.filter(d => d.id !== undefined && !d.is_deleted);
+  if (active.length === 0) return dimensionLookupHint();
+  const listed = active.slice(0, MAX_LISTED_DIMENSIONS).map(d => `${d.id} (${d.title_est})`).join(", ");
+  return active.length > MAX_LISTED_DIMENSIONS
+    ? `Available dimensions: ${listed}, and ${active.length - MAX_LISTED_DIMENSIONS} more. ${dimensionLookupHint()}`
+    : `Available dimensions: ${listed}.`;
 }
 
 function validateDimensionTarget(

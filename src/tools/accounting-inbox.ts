@@ -106,6 +106,7 @@ import {
   projectBankResolution,
   resolveBankAccountSync,
   type BankDimensionCandidate,
+  noBankDimensionHint,
 } from "../resolution/bank-account-resolution.js";
 
 const MIN_AUTO_BOOKING_RULE_MATCH_LENGTH = 3;
@@ -1008,7 +1009,7 @@ function buildMissingDimensionQuestion(
 ): InboxQuestion {
   const topCandidates = candidates.slice(0, 3);
   const recommendation = topCandidates.length === 0
-    ? "No clear default was found. Use list_bank_accounts or list_account_dimensions to choose the right bank account dimension."
+    ? `No clear default was found. ${noBankDimensionHint()}`
     : `Recommended default: ${topCandidates[0]!.label} (${topCandidates[0]!.accounts_dimensions_id}).`;
   return {
     id,
@@ -2186,10 +2187,11 @@ export function resolveReviewItemPlan(
       next_step_summary: confirmedMatches.length > 1
         ? `Multiple confirmed transactions match this CAMT row${newTransactionId !== undefined ? ` alongside new PROJECT transaction ${newTransactionId}` : ""}. Choose the authoritative older row first; only then should any metadata patching or deletion happen.`
         : confirmedMatch && newTransactionId !== undefined
-        ? `Default cleanup: keep confirmed transaction ${numberAt(confirmedMatch, "id")}, use its suggested missing-field patch as reference, and delete new PROJECT transaction ${newTransactionId}.`
+        ? `Default cleanup: keep confirmed transaction ${numberAt(confirmedMatch, "id")}, fill its missing fields from the suggested patch, and after the owner approves delete new PROJECT transaction ${newTransactionId} with cleanup_camt_possible_duplicate.`
         : confirmedMatch
-          ? `Default cleanup: keep confirmed transaction ${numberAt(confirmedMatch, "id")} and do not let the CAMT import create a duplicate row for the same bank movement.`
-          : "No automatic cleanup should happen yet; compare the old row and the CAMT row, keep the one with stronger bank-reference/source-document traceability, and delete the weaker duplicate only after that choice is clear.",
+          ? `Default cleanup: keep confirmed transaction ${numberAt(confirmedMatch, "id")} as the booking of this bank movement. Approval creates this row too. After execute, remove the new row with cleanup_camt_possible_duplicate once the owner approves.`
+          : "No automatic cleanup should happen yet; compare the old row and the CAMT row, choose the one with stronger bank-reference/source-document traceability with the owner, and delete the other only after the owner approves." +
+            (newTransactionId === undefined ? " Approving the import plan creates the CAMT row too." : ""),
     };
   }
 

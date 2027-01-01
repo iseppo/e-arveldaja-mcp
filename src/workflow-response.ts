@@ -565,6 +565,8 @@ interface DryRunToolSpec {
   buildImpact: (counts: DryRunToolCounts, preview: Record<string, unknown>) => string[];
   duplicateRisk: (counts: DryRunToolCounts) => string;
   blockedReasons: (counts: DryRunToolCounts) => string[];
+  /** Whole sentences for counts that stop this preview's own approval step but not the plan itself. */
+  blockedNotes?: (counts: DryRunToolCounts) => string[];
 }
 
 const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
@@ -591,16 +593,20 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
     ].filter((line): line is string => line !== undefined),
     duplicateRisk: counts => [
       counts.duplicateCount > 0
-        ? `${counts.duplicateCount} possible duplicate(s) were reported; resolve those review items before approval.`
+        ? `${counts.duplicateCount} possible duplicate(s) were reported; review them before approval, because approving the plan creates these rows too.`
         : "No possible duplicate transactions were reported by the dry run.",
       counts.journalReviewCount > 0
         ? `${counts.journalReviewCount} skipped row(s) need existing-journal review (needs_review camt_journal_review); approval does not import them.`
         : undefined,
     ].filter((line): line is string => line !== undefined).join(" "),
     blockedReasons: counts => [
-      impactLine(counts.duplicateCount, "possible duplicate"),
       impactLine(counts.errorCount, "import error"),
     ].filter((line): line is string => line !== undefined),
+    // Deliberate stop: a preview with possible duplicates gets no ready-made approval; the rows are reviewed first.
+    blockedNotes: counts => counts.duplicateCount > 0
+      ? [`${counts.duplicateCount} ${counts.duplicateCount === 1 ? "row" : "rows"} may duplicate existing ones; review them first, because approving the plan creates them too. ` +
+          "Clean up after execute with cleanup_camt_possible_duplicate."]
+      : [],
   },
   {
     tool: "import_wise_transactions",
@@ -723,10 +729,15 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
       counts.errorCount > 0 ? `${counts.errorCount} confirmation error(s) must be reviewed before approval` : undefined,
     ].filter((line): line is string => line !== undefined),
     duplicateRisk: () => "Review invoice and transaction matches before approving confirmation.",
+    // The preview reports its skipped rows as errors too: only what goes beyond them is an error of its own.
     blockedReasons: counts => [
-      impactLine(counts.skipped, "skipped transaction"),
-      impactLine(counts.errorCount, "confirmation error"),
+      impactLine(Math.max(0, counts.errorCount - counts.skipped), "confirmation error"),
     ].filter((line): line is string => line !== undefined),
+    // Deliberate stop: a preview with skipped rows gets no ready-made approval; the skipped rows are reviewed first.
+    blockedNotes: counts => counts.skipped > 0
+      ? [`${counts.skipped} skipped ${counts.skipped === 1 ? "row stays" : "rows stay"} unconfirmed; review ${counts.skipped === 1 ? "it" : "them"} first.` +
+          (counts.autoConfirmed > 0 ? " The plan covers only the listed rows; approve it or narrow with transaction_ids." : "")]
+      : [],
   },
   {
     tool: "reconcile_inter_account_transfers",
@@ -753,9 +764,13 @@ const DRY_RUN_TOOL_REGISTRY: DryRunToolSpec[] = [
     ].filter((line): line is string => line !== undefined),
     duplicateRisk: () => "Existing inter-account journals are checked before approval; review already-handled and ambiguous transfers.",
     blockedReasons: counts => [
-      impactLine(counts.skippedAmbiguous, "ambiguous transfer"),
       impactLine(counts.errorCount, "reconciliation error"),
     ].filter((line): line is string => line !== undefined),
+    // Deliberate stop, as above: the ambiguous transfers are reviewed first, though the plan never touches them.
+    blockedNotes: counts => counts.skippedAmbiguous > 0
+      ? [`${counts.skippedAmbiguous} ambiguous ${counts.skippedAmbiguous === 1 ? "transfer stays" : "transfers stay"} unconfirmed; check both bank statements first.` +
+          (counts.matchedPairs + counts.matchedOneSided + counts.mirrorDeletions > 0 ? " The plan covers only the listed transfers." : "")]
+      : [],
   },
 ];
 
@@ -793,9 +808,13 @@ export function approvalPreviewsFromDryRunSteps(steps: unknown[]): ApprovalPrevi
     .filter((preview): preview is ApprovalPreview => preview !== undefined);
 }
 
-function blockedDryRunReasons(tool: MaterializingDryRunTool, preview: Record<string, unknown>): string[] {
+/** Why this preview offers no approval step: real blockers as one "Blocked by" sentence, then the notes that say what to do. */
+function blockedDryRunSentences(tool: MaterializingDryRunTool, preview: Record<string, unknown>): string[] {
   const spec = DRY_RUN_TOOL_REGISTRY.find(candidate => candidate.tool === tool);
-  return spec ? spec.blockedReasons(spec.extractCounts(preview)) : [];
+  if (!spec) return [];
+  const counts = spec.extractCounts(preview);
+  const reasons = spec.blockedReasons(counts);
+  return [...(reasons.length > 0 ? [`Blocked by ${reasons.join(", ")}.`] : []), ...(spec.blockedNotes?.(counts) ?? [])];
 }
 
 export function workflowActionFromBlockedDryRunStep(step: unknown): WorkflowAction | undefined {
@@ -806,15 +825,15 @@ export function workflowActionFromBlockedDryRunStep(step: unknown): WorkflowActi
   if (!tool || !isMaterializingDryRunTool(tool) || !preview) return undefined;
   if (approvalPreviewFromDryRunStep(step)) return undefined;
 
-  const reasons = blockedDryRunReasons(tool, preview);
-  if (reasons.length === 0) return undefined;
+  const sentences = blockedDryRunSentences(tool, preview);
+  if (sentences.length === 0) return undefined;
 
   return {
     kind: "review_item",
     label: blockedDryRunLabel(tool),
     why: [
       stringAt(step, "summary") ?? "This materializing dry run is not safe to approve yet.",
-      `Blocked by ${reasons.join(", ")}.`,
+      ...sentences,
     ].join(" "),
     approval_required: false,
     args: {

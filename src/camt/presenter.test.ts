@@ -514,6 +514,21 @@ describe("CAMT full-envelope untrusted-text wrapping", () => {
   });
 });
 
+it("the compact preview says that approval creates possible duplicates too, and where to compare them", () => {
+  const entry = { date: "2026-02-01", amount: 11, currency: "EUR", direction: "CRDT", counterparty_name: "Vendor", description: "d",
+    duplicate: false, duplicate_transaction_ids: [] } as unknown as ParsedCamtEntry;
+  const duplicate = camtPossibleDuplicateRow({ entry, possibleDuplicateMatches: [
+    { id: 9, status: "CONFIRMED", match_reasons: ["counterparty_name"], suggested_patch_missing_fields: {} }] } as unknown as CamtCreateDescriptor);
+  const message = (possibleDuplicates: typeof duplicate[], dryRun: boolean) =>
+    renderCamtImportCompact({ mode: dryRun ? "DRY_RUN" : "EXECUTED", data: { ...makeData(1), planHandle: "plan-1", possibleDuplicates } }).summary.message;
+  const preview = message([duplicate], true);
+  expect(preview).toContain("Approval creates the possible duplicates too.");
+  expect(preview).toContain("get_execution_plan_page, section 'reviews'");
+  expect(preview).toContain("cleanup_camt_possible_duplicate once the owner approves");
+  expect(message([], true)).not.toContain("Approval creates");
+  expect(message([duplicate], false)).not.toContain("Approval creates");
+});
+
 describe("camtPossibleDuplicateRow", () => {
   it("carries the opaque leg identity of its statement entry", () => {
     const entry = {

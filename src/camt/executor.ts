@@ -1,3 +1,4 @@
+import { describeAvailableDimensions } from "../account-validation.js";
 import { createHash } from "node:crypto";
 import { readsConflictOnState } from "./read-state-conflict.js";
 import { stat } from "node:fs/promises";
@@ -226,7 +227,7 @@ export async function ensureAccountDimensionExists(
   const dimensions = await api.readonly.getAccountDimensions(options);
   if (!dimensions.some(dimension => dimension.id === accountsDimensionsId && !dimension.is_deleted)) {
     throw new Error(
-      `Account dimension ${accountsDimensionsId} not found. Use list_account_dimensions to find the bank account dimension ID.`
+      `Account dimension ${accountsDimensionsId} not found. Pass the bank account's dimension ID. ${describeAvailableDimensions(dimensions)}`
     );
   }
 }

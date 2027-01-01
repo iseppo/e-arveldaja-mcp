@@ -27,6 +27,7 @@
  * the sync core.
  */
 import type { AccountDimension, BankAccount } from "../types/api.js";
+import { NEEDS_STANDARD_PROFILE, textForProfile } from "../tool-profile.js";
 import { ambiguous, notFound, resolved, type Resolution, type ResolutionEvidence } from "./types.js";
 
 export interface BankDimensionCandidate {
@@ -165,10 +166,18 @@ function rungUniqueLocalCount(input: BankResolutionInput): Resolution<number> | 
   );
 }
 
+/** No bank account with a dimension is known: what to do, naming only what the profile has. */
+export function noBankDimensionHint(): string {
+  return textForProfile(
+    `Link the bank account to its account dimension in e-arveldaja, or pass accounts_dimensions_id: list_bank_accounts and list_account_dimensions show the IDs. ${NEEDS_STANDARD_PROFILE}`,
+    "Use list_bank_accounts or list_account_dimensions to choose the right bank account dimension.",
+  );
+}
+
 function terminal(input: BankResolutionInput): Resolution<number> {
   if (input.candidates.length === 0) {
     return notFound(
-      "No bank account dimension is available. Use list_bank_accounts or list_account_dimensions to choose one.",
+      "No bank account dimension is available. " + noBankDimensionHint(),
     );
   }
   return ambiguous(

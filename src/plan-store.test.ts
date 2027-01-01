@@ -153,6 +153,8 @@ describe("ExecutionPlanStore", () => {
     expect((failure as Error).message).toContain("Re-run the same dry run for a fresh plan_handle");
     // Other plan errors stay unchanged.
     expect(new PlanStoreError("plan_handle_consumed").next_action).toBeUndefined();
+    // `mutation_occurred: false` beside it speaks of the refused call only; the message says what the first use may have done.
+    expect(new PlanStoreError("plan_handle_consumed").message).toMatch(/This call wrote nothing, but an earlier execute .* may have written\. Check the ledger, then run a fresh dry run\./);
   });
 
   it("keeps all 128 active plans and refuses the 129th without eviction", () => {

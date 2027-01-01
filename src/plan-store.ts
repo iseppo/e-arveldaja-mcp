@@ -66,7 +66,8 @@ export type PlanStoreErrorCode =
 const SAFE_ERROR_MESSAGES: Readonly<Record<PlanStoreErrorCode, string>> = Object.freeze({
   plan_capacity_exceeded: "The execution-plan store is full. Wait for a plan to expire or consume an existing plan.",
   plan_handle_invalid: "The execution-plan handle is invalid or unknown.",
-  plan_handle_consumed: "The execution-plan handle has already been consumed.",
+  plan_handle_consumed: "The execution-plan handle has already been used. This call wrote nothing, but an earlier execute used the handle and may have written. " +
+    "Check the ledger, then run a fresh dry run.",
   plan_handle_expired: `The execution-plan handle has expired (a plan lasts ${EXECUTION_PLAN_TTL_MS / 60_000} minutes after its dry run). ` +
     "Re-run the same dry run for a fresh plan_handle; ask the owner again only if the new plan differs from the approved one.",
   plan_domain_mismatch: "The execution-plan handle belongs to a different operation.",

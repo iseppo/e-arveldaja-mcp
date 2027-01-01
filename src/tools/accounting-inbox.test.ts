@@ -1505,6 +1505,18 @@ ${entryXml}
     expect(payload.next_step_summary).toContain("bank_ref_number cannot be copied");
   });
 
+  it("a previewed CAMT duplicate says that approval creates the row too and how to remove it afterwards", async () => {
+    const { handler } = setupAccountingInboxTool({}, "resolve_accounting_review_item");
+    const summary = async (existing: Record<string, unknown>) => (parseMcpResponse((await handler({
+      review_item_json: JSON.stringify({ review_type: "camt_possible_duplicate", item: { existing_transactions: [existing] } }),
+    })).content[0]!.text) as { next_step_summary: string }).next_step_summary;
+    expect(await summary({ id: 77, status: "CONFIRMED" })).toContain(
+      "Approval creates this row too. After execute, remove the new row with cleanup_camt_possible_duplicate once the owner approves.");
+    const unconfirmed = await summary({ id: 77, status: "PROJECT" });
+    expect(unconfirmed).toContain("delete the other only after the owner approves");
+    expect(unconfirmed).toContain("Approving the import plan creates the CAMT row too.");
+  });
+
   it("prepare_accounting_review_action refuses CAMT duplicate cleanup when multiple confirmed matches exist", async () => {
     const { handler } = setupAccountingInboxTool({}, "prepare_accounting_review_action");
 

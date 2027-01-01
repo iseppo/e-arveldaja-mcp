@@ -217,7 +217,7 @@ export function uncertainClientRollback(id: number, error: unknown): MutationInd
 }
 
 const LINKED_INVOICE_CLIENT_MISMATCH_NEXT_ACTION =
-  "Re-run confirm_transaction with reassign_client_to_invoice: true to book the receipt under the invoice's " +
+  "After the owner approves, re-run confirm_transaction with reassign_client_to_invoice: true to book the receipt under the invoice's " +
   "client, or fix the linked invoice; the journal client comes from the transaction's client and would land " +
   "the 1210/2310 entry in the wrong sub-ledger.";
 

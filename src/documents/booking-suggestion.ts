@@ -1,3 +1,4 @@
+import { textForProfile } from "../tool-profile.js";
 import { resolveCompanyVatStatus } from "../company-vat-status.js";
 import { limitedVatPointOfUseNote, type SupplierFacts } from "../limited-vat.js";
 import { reverseChargeSuggestion } from "../reverse-charge.js";
@@ -182,7 +183,7 @@ export async function computeBookingSuggestion(
           if (dims.size > 1) {
             dimension_conflicts.push({ account_id: acct, dimension_field: dimKey, dimension_ids: [...dims].sort((a, b) => a - b) });
             notes.push(
-              `ambiguous_dimension: account ${acct} was booked to multiple historical dimensions (${[...dims].sort((left, right) => left - right).join(", ")}) for this supplier — do not guess; call list_account_dimensions and confirm the dimension with the operator.`,
+              `ambiguous_dimension: account ${acct} was booked to multiple historical dimensions (${[...dims].sort((left, right) => left - right).join(", ")}) for this supplier — do not guess; ${textForProfile("confirm the dimension with the operator; its titles are in the e-arveldaja UI.", "call list_account_dimensions and confirm the dimension with the operator.")}`,
             );
           }
         }

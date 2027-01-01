@@ -1476,7 +1476,7 @@ export function buildPossibleDuplicateRecommendationNote(
   action: PossibleDuplicateAction,
 ): string {
   if (action === "link_confirmed_transaction_then_delete_new_project_transaction") {
-    return "Default cleanup is to enrich the older confirmed transaction with the CAMT bank reference and any other missing metadata, then delete the new PROJECT transaction.";
+    return "Default cleanup: keep the older confirmed transaction and fill its missing reference number, counterparty or description (the bank reference cannot be copied), then, after approval, delete the new PROJECT transaction with cleanup_camt_possible_duplicate.";
   }
   return "A likely duplicate was found, but the older match is not confirmed. Review both transaction statuses before deciding whether to keep the old row or the newly imported PROJECT transaction.";
 }

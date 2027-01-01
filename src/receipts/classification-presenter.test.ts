@@ -364,6 +364,27 @@ describe("classification apply compact", () => {
     expect(compact.summary.message).toBe(expected);
   });
 
+  it("a preview in which every group is skipped asks for review, not for approval, and gives each reason", () => {
+    const skipped = (counterparty: string, note: string) => ({
+      category: "unknown" as const, counterparty, status: "skipped" as const, notes: [note], transactions: [61] });
+    const result: ApplyClassificationsResult = {
+      mode: "DRY_RUN", dryRun: true, planHandle: "plan-1",
+      summary: { applied: 0, skipped: 2, dry_run_preview: 0, failed: 0 },
+      results: [skipped("Party A", "No supplier client matched."), skipped("Party B", "Account 2960 is protected.")],
+    };
+    const { summary } = renderApplyClassificationsCompact({ result, classificationsJson: { groups: [] } });
+    expect(summary.status).toBe("needs_review");
+    expect(summary.next_action).toBeUndefined();
+    expect(summary.message).toContain("Nothing to approve");
+    expect((summary.warnings ?? []).map(warning => warning.message)).toEqual([
+      expect.stringContaining("No supplier client matched."), expect.stringContaining("Account 2960 is protected."),
+    ]);
+    // One bookable group: the plan can be approved as before.
+    const mixed = { ...result, results: [...result.results, { ...skipped("Party C", ""), status: "dry_run_preview" as const }] };
+    const approvable = renderApplyClassificationsCompact({ result: mixed, classificationsJson: { groups: [] } }).summary;
+    expect(approvable).toMatchObject({ status: "ready_for_approval", next_action: { args: { mode: "execute_apply", plan_handle: "plan-1" } } });
+  });
+
   it("reports all affected invoice IDs even if the guided response drops detailed blockers", () => {
     const result = baseApply();
     result.summary.failed = 120;

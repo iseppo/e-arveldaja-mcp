@@ -112,7 +112,7 @@ function partitionWarnings(result: UnmatchedAnalysisResult): CompactWarning[] {
   const selfIban = (row: UnmatchedAnalysisResult["ownTransfers"][number]) => row.reasons.includes("counterparty_iban_is_source");
   const lists: Array<[string, Array<{ transaction_id: number }>, string]> = [
     ["invoice_partly_paid", residual, `may pay the rest of a partly paid invoice (${invoiceList(residual)}). ${PARTLY_SETTLED_NEXT_ACTION}`],
-    ["already_booked", result.alreadyBooked, "already booked by a journal carrying their bank reference; verify, then delete the PROJECT row"],
+    ["already_booked", result.alreadyBooked, "already booked by a journal carrying their bank reference; verify, then delete the PROJECT row after the owner approves"],
     ["counterparty_iban_is_source", result.ownTransfers.filter(selfIban), "show the source account as counterparty. Verify the statement and correct the row before booking"],
     ["own_transfers", result.ownTransfers.filter(row => !selfIban(row)), "transfers between own accounts; reconcile with reconcile_bank_transactions mode=\"inter_account_dry_run\""],
     [DIRECTION_TYPE_CONFLICT, result.possibleDuplicates.filter(row => row.code === DIRECTION_TYPE_CONFLICT),
@@ -529,7 +529,7 @@ export function renderApplyClassificationsCompact(
       .map(group => ({
         item_id: wrapUntrustedOcr(group.counterparty) ?? "",
         code: "skipped",
-        message: `Classification group ${group.category} was skipped and not booked.`,
+        message: `Classification group ${group.category} was skipped and not booked.${group.notes?.length ? ` ${group.notes.join(" ")}` : ""}`,
       })),
     "the standard/full profile lists every group; re-preview to review them.",
   );
@@ -568,12 +568,15 @@ export function renderApplyClassificationsCompact(
     transactions: group.transactions.length,
   }));
 
+  // A preview in which no group would be booked has nothing to approve.
+  const nothingToApply = dryRun && !results.some(group => group.status === "dry_run_preview");
   const status: OperationSummaryV1["status"] = dryRun
-    ? "ready_for_approval"
+    ? nothingToApply ? "needs_review" : "ready_for_approval"
     : (statusSummary.failed > 0 || partialMutationCount > 0 || unbookedRows.length > 0)
       ? "partial"
       : "completed";
-  const message = applyClassificationsMessage(result);
+  const message = applyClassificationsMessage(result) +
+    (nothingToApply ? " Nothing to approve: no group can be booked. See the reason for each group." : "");
 
   const scope = {
     ...(input.connectionName ? { connection: input.connectionName } : {}),
@@ -582,7 +585,7 @@ export function renderApplyClassificationsCompact(
 
   // dry_run_apply → execute_apply carries the SAME reviewed classifications_json
   // (self-completable, approval_required). Inbox continuation requires prior state.
-  const next_action = dryRun
+  const next_action = dryRun && !nothingToApply
     ? {
         tool: "classify_bank_transactions",
         args: {

@@ -243,7 +243,7 @@ describe("B1 controls", () => {
 describe("B1 review reasons by uncovered kind", () => {
   const OLD_TEXT = "not this row's booking";
   const DO_NOT_CONFIRM = "Do not confirm the row: if one of them is this movement, nothing is left to book";
-  const SEPARATE_ONLY = "Only if the owner confirms it is a separate transfer, confirm the row inline.";
+  const SEPARATE_ONLY = "Only if the owner confirms it is a separate transfer, confirm one row of it inline, never both legs.";
 
   async function heldReason(world: World, rows: number[]): Promise<string> {
     const dry = await reconcileWithHandle(world);
@@ -300,7 +300,7 @@ describe("B1 review reasons by uncovered kind", () => {
     const reason = await heldReason(world, [1001, 1002]);
     expect(reason).toContain(`Journal #${journalId} matches this transfer's reference or key, but it does not move 100 EUR`);
     expect(reason).toContain(OLD_TEXT);
-    expect(reason).toContain("confirm the row inline or correct the journal");
+    expect(reason).toContain("correct the journal or confirm one row of the transfer inline, never both legs");
     expect(reason).not.toContain(DO_NOT_CONFIRM);
   });
 

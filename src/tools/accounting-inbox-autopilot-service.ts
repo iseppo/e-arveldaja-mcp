@@ -40,7 +40,7 @@ import {
 import { CAMT_SETTLEMENT_TIME_UNREADABLE } from "../camt/parser.js";
 import { CAMT_REVIEW_ACKNOWLEDGED } from "../camt/review-acknowledgement.js";
 import type { CamtSkipCode } from "../camt/hold-registry.js";
-import type { InterAccountAmbiguousPairCode, InterAccountReflessCode } from "../banking/reconciliation/hold-registry.js";
+import { ONE_TRANSFER_ONE_LEG, type InterAccountAmbiguousPairCode, type InterAccountReflessCode } from "../banking/reconciliation/hold-registry.js";
 import { unroutedHoldCode } from "../hold-spec.js";
 import type { WiseImportPreview } from "../wise/presenter.js";
 import { wiseReviewBlocksApproval, wiseSeparateFollowUp } from "../wise/types.js";
@@ -1031,7 +1031,7 @@ function summarizeAutopilotToolResult(
           "cross_currency",
           row.transaction_ids,
           `Inter-account transaction(s) ${row.transaction_ids.join(", ")} are a cross-currency pair (${row.amount_out} out / ${row.amount_in} in): ${row.reason}`,
-          "Held out of the plan. Confirm each leg with the correct per-account amounts after the owner approves.",
+          `Held out of the plan. ${ONE_TRANSFER_ONE_LEG}`,
         )),
         ...proposedMirrors.map(row => transferFollowUp(
           "mirror_proposal",

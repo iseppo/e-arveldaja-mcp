@@ -606,6 +606,12 @@ export function renderExactMatchPayload(input: {
   };
 }
 
+/** Rows the inter-account plan leaves out, for the approval card. */
+export function interAccountHeldNote(held: number, crossCurrency: number): string {
+  const counts = [held > 0 ? `${held} held for review` : "", crossCurrency > 0 ? `${crossCurrency} cross-currency` : ""].filter(Boolean);
+  return counts.length > 0 ? ` ${counts.join(", ")}; not in this plan.` : "";
+}
+
 // --- Inter-account FULL envelope (byte-identical to the pre-refactor tool) ----
 
 export function buildInterAccountPayload(input: {
@@ -1414,7 +1420,7 @@ export function renderInterAccountCompact(input: InterAccountCompactInput): Reco
       ? `; this plan deletes ${mirrorDeletesPlanned} proposed mirror row(s) (verify each against the bank statements before approving)`
       : `; ${proposedMirrors.length} proposed mirror deletion(s) for owner review (to delete them after explicit approval, re-run this dry run with delete_proposed_mirrors: true)`;
   const message = dryRun
-    ? `Inter-account dry run would reconcile ${m.matchedPairs.length} transfer pair(s), ${m.matchedOneSided.length} one-sided transfer(s), skip ${m.ambiguousPairs.length} ambiguous, and report ${errorCount} error(s)${mirrorNote}.`
+    ? `Inter-account dry run would reconcile ${m.matchedPairs.length} transfer pair(s), ${m.matchedOneSided.length} one-sided transfer(s), skip ${m.ambiguousPairs.length} ambiguous, and report ${errorCount} error(s)${mirrorNote}.${interAccountHeldNote(m.ambiguousRefless.length, m.crossCurrencyPairs.length)}`
     : `Inter-account reconcile handled ${m.matchedPairs.length} transfer pair(s) and ${m.matchedOneSided.length} one-sided transfer(s)${mirrorsDeleted > 0 ? `, deleted ${mirrorsDeleted} proposed mirror row(s)` : ""}; ${errorCount} error(s).`;
   // A plan with nothing to execute but proposed mirrors points at the opt-in
   // re-preview that binds their deletions, not at an empty execute.

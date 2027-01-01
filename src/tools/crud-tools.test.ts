@@ -4372,6 +4372,68 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     expect(refusal.next_action).toContain("one consolidated distribution");
   });
 
+  // Each leg's confirm registers the whole transfer (one journal touching both banks), so the hint texts say
+  // "confirm only one leg". Row 31 left LHV, row 41 is the same money arriving on SEB, row 32 is another LHV payment.
+  describe("the second leg after the first", () => {
+    function ledger() {
+      const row = (id: number, dim: number, type: "C" | "D", dir: "DBIT" | "CRDT") => ({
+        id, status: "PROJECT", is_deleted: false, clients_id: 5, type, amount: 500, cl_currencies_id: "EUR", date: "2026-03-20",
+        accounts_dimensions_id: dim, description: `Transfer [source_direction=${dir}]`,
+      });
+      const rows = [row(31, 100, "C", "DBIT"), row(32, 100, "C", "DBIT"), row(41, 200, "D", "CRDT")];
+      const journals: unknown[] = [];
+      const { api, handler } = interAccountHarness(journals);
+      api.transactions.get.mockImplementation(async (id: number) => rows.find(candidate => candidate.id === id));
+      api.transactions.listAll.mockImplementation(async () => rows);
+      api.transactions.confirm.mockImplementation(async (id: number, [line]: Array<{ related_sub_id: number; amount: number }>) => {
+        const tx = rows.find(candidate => candidate.id === id)!;
+        tx.status = "CONFIRMED";
+        journals.push({
+          id: 900 + id, registered: true, is_deleted: false, effective_date: tx.date, title: "Transfer", document_number: null,
+          operation_type: "TRANSACTION", operations_id: id,
+          postings: [
+            { accounts_id: 1020, accounts_dimensions_id: tx.accounts_dimensions_id, type: tx.type, amount: tx.amount, is_deleted: false },
+            { accounts_id: 1020, accounts_dimensions_id: line!.related_sub_id, type: tx.type === "C" ? "D" : "C", amount: line!.amount, is_deleted: false },
+          ],
+        });
+        return { code: 200, messages: [] };
+      });
+      const confirm = async (id: number, target: number, block?: boolean) => {
+        const response = await handler({
+          id, distributions: [{ related_table: "accounts", related_id: 1020, related_sub_id: target, amount: 500 }],
+          ...(block ? { block_on_duplicate: true } : {}),
+        }) as { content: Array<{ text: string }> };
+        return parseToolPayload<{ category?: string; conflicting_journal_ids?: number[]; existing_inter_account_journal_ids?: number[]; warnings?: string[] }>(response.content[0]!.text);
+      };
+      return { journals, confirm };
+    }
+
+    it("is only warned about by default: the transfer is then booked twice", async () => {
+      const { journals, confirm } = ledger();
+      await confirm(31, 200);
+      const second = await confirm(41, 100);
+      expect(second.existing_inter_account_journal_ids).toEqual([931]);
+      expect(second.warnings?.join(" ")).toContain("Confirming may book the transfer twice");
+      // Two journals, each D SEB 500 / C LHV 500, for one movement.
+      expect(journals).toHaveLength(2);
+    });
+
+    it("is refused with block_on_duplicate: true, and nothing is registered", async () => {
+      const { journals, confirm } = ledger();
+      await confirm(31, 200, true);
+      const second = await confirm(41, 100, true);
+      expect(second).toMatchObject({ category: "possible_duplicate_posting", conflicting_journal_ids: [931] });
+      expect(journals).toHaveLength(1);
+    });
+
+    it("block_on_duplicate: true also refuses a separate transfer of the same amount and date", async () => {
+      const { journals, confirm } = ledger();
+      await confirm(31, 200, true);
+      expect(await confirm(32, 200, true)).toMatchObject({ category: "possible_duplicate_posting", conflicting_journal_ids: [931] });
+      expect(journals).toHaveLength(1);
+    });
+  });
+
   it("retains duplicate evidence in the initial CAMT refusal and gives no bypass advice on a digest retry", async () => {
     const { api, call, patch } = camtHarness();
     const refusal = await call();

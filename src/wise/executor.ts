@@ -1,3 +1,4 @@
+import { textForProfile } from "../tool-profile.js";
 import { noteNotStarted, stopBeforeNextItem } from "../invocation-stop.js";
 import { WISE_LANE_B_GAP_DAYS, WISE_MANUAL_LOOKALIKE_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import {
@@ -196,15 +197,16 @@ async function acquireWiseExecutionLock(key: string): Promise<() => Promise<void
 }
 
 /** What to do with an own-transfer Wise row left in PROJECT. When a
- * precondition blocked the confirm (a journal or bank row that may already
- * book the transfer), confirming it by hand could book the transfer twice. */
-function interAccountOrphanHint(apiId: number, blockedByPrecondition: boolean, clientUpdated: boolean): string {
+ * precondition blocked the confirm (a journal that may already book the
+ * transfer, a changed client or counterpart), confirming it by hand could book the transfer twice. */
+export function interAccountOrphanHint(apiId: number, blockedByPrecondition: boolean, clientUpdated: boolean): string {
   const client = clientUpdated
     ? " Its client was already set to the company's own client before the confirm failed."
     : "";
+  const where = textForProfile(" on the standard or full profile");
   return blockedByPrecondition
-    ? `Transaction ${apiId} was created but left in PROJECT status because a check found a journal or bank row that may already book this transfer (see the status).${client} Inspect that journal or row first: if it books this transfer, delete_transaction(${apiId}); otherwise rerun the import preview.`
-    : `Transaction ${apiId} was created but left in PROJECT status. Rerunning the import will skip it via wise_id dedup.${client} Confirm it with confirm_transaction(${apiId}) against the target bank account, or delete_transaction(${apiId}) and rerun.`;
+    ? `Transaction ${apiId} was created but left in PROJECT status because a check stopped the confirmation (see the status).${client} If a journal already books it, delete the row after the owner approves (delete_transaction(${apiId})${where}). Otherwise run reconcile_bank_transactions mode 'inter_account_dry_run'; a rerun of the import skips this row.`
+    : `Transaction ${apiId} was created but left in PROJECT status. Rerunning the import will skip it via wise_id dedup.${client} Confirm it with confirm_transaction(${apiId})${where} against the target bank account, or after the owner approves delete_transaction(${apiId}) and rerun.`;
 }
 
 /** The fee dimension when it is given or unambiguous, else undefined (the
@@ -2003,7 +2005,7 @@ async function runWiseImport(
                   `(${typeof baseAmount === "number" ? baseAmount.toFixed(2) : "missing"}) is not the reviewed ` +
                   `${command.fx.eur_amount.toFixed(2)} EUR (${command.booked_amount} ${command.booked_currency} at ECB rate ${command.fx.rate}). ` +
                   `Rerunning the import will skip it via wise_id dedup. Check its rate in e-arveldaja, then confirm it against the fee account ` +
-                  `with confirm_transaction(${apiId}) using its base amount, or delete_transaction(${apiId}) and rerun the import preview.`,
+                  `with confirm_transaction(${apiId})${textForProfile(" on the standard or full profile")} using its base amount, or after the owner approves delete_transaction(${apiId}) and rerun the import preview.`,
                 );
               }
               distribution = (distribution ?? []).map(entry => ({ ...entry, amount: roundMoney(baseAmount) }));

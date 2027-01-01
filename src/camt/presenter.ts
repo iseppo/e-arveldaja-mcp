@@ -1223,6 +1223,10 @@ export function renderCamtImportCompact(input: CamtCompactInput): CamtImportComp
     ? `CAMT dry run would create ${data.createdCount} bank transaction(s), skip ${data.projection.skipped.length}, flag ${possibleDuplicateCount} possible duplicate(s), and report ${data.errorCount} error(s).`
     : `CAMT import created ${data.createdCount} bank transaction(s), skipped ${data.projection.skipped.length}, flagged ${possibleDuplicateCount} possible duplicate(s), and reported ${data.errorCount} error(s).`) +
     provisionalDayClause(meta, dryRun) +
+    (dryRun && !zeroWrite && possibleDuplicateCount > 0
+      ? ` Approval creates the possible duplicates too. Before approval, compare the pairs${data.planHandle !== undefined ? " (get_execution_plan_page, section 'reviews')" : ""}; ` +
+        "after execute, remove a proven duplicate with cleanup_camt_possible_duplicate once the owner approves."
+      : "") +
     (heldCount ? ` ${heldCount} skipped ${heldCount === 1 ? "row needs" : "rows need"} review. Verify each match with the owner before treating it as booked.` : "") +
     (cleanFilePlan ? " After explicit approval, use mode='execute' with plan_handle, the same file_path or file_ref, statement_period or date_from/date_to, and options." : "");
 

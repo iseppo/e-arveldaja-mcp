@@ -419,7 +419,7 @@ function renderVerify(result: VerifyDocumentResult) {
         : result.bookingItemsRequired && !result.dimensionChoiceRequired?.length
         ? "This supplier has no booked purchase to copy from: repeat mode='verify' with the same arguments plus full explicit items (accounts, dimensions, VAT settings)."
         : result.bookingItemsRequired
-        ? "Review the decision notes and dimension_choice_required, use list_account_dimensions or the UI to choose active dimensions on the affected accounts, then repeat mode='verify' with full explicit items (accounts, selected dimensions, VAT settings)."
+        ? "Review the decision notes and dimension_choice_required, use " + textForProfile("the e-arveldaja UI", "list_account_dimensions or the UI") + " to choose active dimensions on the affected accounts, then repeat mode='verify' with full explicit items (accounts, selected dimensions, VAT settings)."
         : result.itemTitleRequired
         ? "The suggested item title comes from the supplier's previous invoice and carries a date or period, or names goods this document does not print (item_title_required_reason): call mode='verify' again with the same arguments plus item_title, a title for this document (the goods or service and their date or period as this document prints them)."
         : "The verified reading holds on the codes above; nothing can be created on this path. Book the document with mode='prepare' instead.",

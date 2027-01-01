@@ -535,7 +535,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
               bank_account_name: tx.bank_account_name,
               suggested_action: "reimport_duplicate",
               confidence: 95,
-              reason: `Bank reference ${safeRef} already booked as journal #${match.journal_id} near ${tx.date} in ${bankTitle} — safe to delete this PROJECT row.`,
+              reason: `Bank reference ${safeRef} already booked as journal #${match.journal_id} near ${tx.date} in ${bankTitle} — safe to delete this PROJECT row once the owner approves.`,
               duplicate_journal_id: match.journal_id,
               duplicate_journal_ids: dupJournalIds,
             });
@@ -635,7 +635,7 @@ export function registerAnalyzeUnconfirmedTools(server: McpServer, api: ApiConte
               ...base,
               suggested_action: "likely_duplicate",
               confidence: 70,
-              reason: `Own-account transfer ${bankTitle} <-> "${targetTitle}" is already booked as journal #${resolution.journal_id} (within ${UNCONFIRMED_DUPLICATE_WINDOW_DAYS} day). Do not confirm; this PROJECT row is likely the mirror leg — delete it after verifying.`,
+              reason: `Own-account transfer ${bankTitle} <-> "${targetTitle}" is already booked as journal #${resolution.journal_id} (within ${UNCONFIRMED_DUPLICATE_WINDOW_DAYS} day). Do not confirm; this PROJECT row is likely the mirror leg — verify it, and delete it only after the owner approves.`,
               duplicate_journal_id: resolution.journal_id,
               duplicate_journal_ids: [resolution.journal_id],
             };

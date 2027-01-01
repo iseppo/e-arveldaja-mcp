@@ -500,6 +500,10 @@ describe("reconcile_transactions", () => {
           approval_required: false,
         },
       });
+      // The one row was skipped: said once, and no plan is offered for approval.
+      const { why } = payload.workflow!.recommended_next_action as { why: string };
+      expect(why).toContain("1 skipped row stays unconfirmed; review it first.");
+      expect(why).not.toMatch(/Blocked by|approve it/);
     });
 
     it("executes exact-match confirmation only in execute_auto_confirm mode", async () => {
@@ -551,6 +555,27 @@ describe("reconcile_transactions", () => {
       expect(payload.mode).toBe("inter_account_dry_run");
       expect(payload.result.mode).toBe("DRY_RUN");
       expect(payload.result.matched_pairs).toBe(1);
+      expect(payload.workflow!.summary).not.toContain("not in this plan");
+    });
+
+    it("the approval card counts the rows held out of the inter-account plan", async () => {
+      const { handler } = setupInterAccountTool({
+        transactions: [
+          { id: 4, status: "PROJECT", is_deleted: false, type: "C", amount: 500, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432" },
+          camtSigned({ id: 5, status: "PROJECT", is_deleted: false, type: "D", description: "[e-arveldaja-mcp:camt dir=CRDT sig=abc123abc123abcd]", amount: 500, date: "2026-03-20", accounts_dimensions_id: 200, bank_account_no: "EE123456789012345678" }),
+          // A tampered marker holds this row whatever it is.
+          { id: 6, status: "PROJECT", is_deleted: false, type: "C", description: "[e-arveldaja-mcp:camt dir=DBIT sig=0000000000000000]", amount: 70, date: "2026-03-20", accounts_dimensions_id: 100, bank_account_no: "EE987654321098765432" },
+        ],
+        bankAccounts: [
+          { id: 1, account_name_est: "LHV", account_no: "EE123456789012345678", iban_code: "EE123456789012345678", accounts_dimensions_id: 100 },
+          { id: 2, account_name_est: "SEB", account_no: "EE987654321098765432", iban_code: "EE987654321098765432", accounts_dimensions_id: 200 },
+        ],
+        toolName: "reconcile_bank_transactions",
+      });
+      const payload = parseToolPayload<ReconcileBankTransactionsPayload<ReconInterAccountPayload>>((await handler({ mode: "inter_account_dry_run" })).content[0]!.text);
+      expect(payload.result).toMatchObject({ matched_pairs: 1, needs_review_ambiguous_refless: 1 });
+      expect(payload.workflow!.approval_previews).toHaveLength(1);
+      expect(payload.workflow!.approval_previews[0]!.summary).toContain("1 held for review; not in this plan.");
     });
 
     it("exposes an approval action after inter-account transfer dry run", async () => {

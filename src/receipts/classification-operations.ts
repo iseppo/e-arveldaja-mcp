@@ -63,6 +63,7 @@ import {
 // that interpolates untrusted text must wrap that span itself.
 import { canonicalBusinessText } from "../mcp-json.js";
 import { applyPurchaseVatDefaults, fillArticleAccount, getPurchaseArticlesWithVat } from "../tools/purchase-vat-defaults.js";
+import { NEEDS_STANDARD_PROFILE, textForProfile } from "../tool-profile.js";
 import { validateItemDimensions } from "../account-validation.js";
 import {
   type TransactionClassificationCategory,
@@ -464,7 +465,7 @@ function partitionByLedgerContext(
         ...base,
         journal_ids: hits[0]!.journal_ids,
         strength: "reference",
-        next_action: `verify that journal ${hits[0]!.journal_ids.join(", ")} books this movement, then delete_transaction ${transaction.id} (the PROJECT row) after explicit owner approval`,
+        next_action: `verify that journal ${hits[0]!.journal_ids.join(", ")} books this movement, then ${textForProfile(`delete PROJECT transaction ${transaction.id} in the e-arveldaja UI`, `delete_transaction ${transaction.id} (the PROJECT row)`)} after explicit owner approval`,
       });
       continue;
     }
@@ -730,7 +731,7 @@ function historyAccountBindingRefusal(accountId: number, transaction: Transactio
   // Share capital and retained earnings/result are never booked automatically from history (equity guards).
   if (retainedEarningsAccounts(accounts).has(accountId) || shareCapitalAccountsTouched([{ accounts_id: accountId, type: "C", amount: 0 }], accounts).length > 0) {
     return `Account ${accountId} is a protected equity account (share capital or retained earnings); a bank row is never booked there automatically. ` +
-      "Confirm it with confirm_transaction, which applies the equity guards and needs the owner's confirmation.";
+      `Confirm it with confirm_transaction, which applies the equity guards and needs the owner's confirmation.${textForProfile(` ${NEEDS_STANDARD_PROFILE}`)}`;
   }
   const account = accounts.find(candidate => candidate.id === accountId);
   const direction = trustedDirection(transaction);

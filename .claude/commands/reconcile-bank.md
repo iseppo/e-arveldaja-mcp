@@ -212,7 +212,7 @@ Capability condition for `guided`: inspect the connected MCP server's advertised
 `summary.next_action` is that ready-to-send execute call (`mode: "execute_auto_confirm"` with the `plan_handle` and the dry run's `min_confidence` / `block_on_duplicate` / `transaction_ids`); send its `args` unchanged, only after approval.
 <!-- E_ARVELDAJA_CAPABILITY_CONDITION_END:guided -->
 
-If execute returns `plan_drift`, `plan_handle_required`, or another `plan_*` error, nothing was confirmed: re-run the dry run to review a fresh plan and get a new handle, then ask for approval again.
+If execute returns a `plan_*` error, this call confirmed nothing; after `plan_handle_consumed` an earlier one may have: check the ledger. Re-run the dry run and ask for approval of the fresh plan.
 
 After execute, tell the owner which transactions were confirmed by an `auto_confirm_rule` (transaction and invoice IDs). Match each reviewed rule to its transaction ID and require a per-row `status: "confirmed"` before reporting success or learning a rule. Rule counts and warnings may include failed or unattempted rows. Keep missing results unresolved and exclude ledger issues from rule learning. If the owner says one is wrong, the undo is to invalidate that bank transaction (on the `standard` or `full` profile) and confirm it again against the right invoice or account.
 
