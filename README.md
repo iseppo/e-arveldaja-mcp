@@ -475,6 +475,8 @@ For now, this expects the normal transactions CSV export from Wise Transactions,
 
 Inter-account transfer reconciliation is conservative: if multiple candidate matches have the same top confidence, it reports the transfer as ambiguous and skips confirmation instead of guessing.
 
+One journal covers both bank rows of a transfer. Confirming the second row is therefore refused when a journal dated within one day already books the transfer, and the answer names that journal. If the statements show two separate transfers, say so and the row can be confirmed.
+
 ### Month-end close
 
 > "Run the month-end close checklist for February 2026"

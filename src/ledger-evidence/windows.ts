@@ -58,7 +58,7 @@ export const EVIDENCE_POLICIES = {
   },
   confirm_transaction_lane_b_gap: {
     value: 1, unit: "calendar_days",
-    question: "Around a bank row's date, where does confirm_transaction look for an existing own-transfer journal before warning?",
+    question: "Around a bank row's date, where does confirm_transaction look for an existing own-transfer journal that makes it refuse the confirm?",
   },
   wise_lane_b_gap: {
     value: 1, unit: "calendar_days",

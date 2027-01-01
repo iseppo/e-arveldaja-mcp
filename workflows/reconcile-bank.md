@@ -213,7 +213,7 @@ Ask for approval. If the user does not explicitly approve, stop — the plan han
 - After inter-account execute, inspect `summary.status`, `summary.blockers` and `summary.warnings`. Follow `summary.details` with `get_operation_result_page`, using its supplied arguments and every `next_cursor`, to inspect affected rows when details are available. A `partial` status or undeleted-mirror warning needs explicit follow-up; do not retry automatically, re-run the inter-account dry run for a fresh plan.
 <!-- E_ARVELDAJA_FEATURE_END:guided -->
 
-**WARNING:** Never confirm Wise-side transfers already confirmed via the other bank's import: they would be booked twice.
+**WARNING:** Never confirm Wise-side transfers already confirmed via the other bank's import: they would be booked twice. An inline confirm refused with `possible_duplicate_posting` means the transfer is booked: follow its `next_action`; the exception needs the owner's answer.
 
 ## Step 5: Unmatched transactions
 

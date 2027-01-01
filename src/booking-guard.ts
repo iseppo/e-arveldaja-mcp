@@ -329,7 +329,7 @@ export class BookingGuard {
    */
   static async load(
     api: ApiContext,
-    opts?: { ownDimensionIds?: Set<number>; reportOnly?: boolean },
+    opts?: { ownDimensionIds?: Set<number>; reportOnly?: boolean; range?: { start_date: string; end_date: string } },
   ): Promise<BookingGuard> {
     const ownDimensionIds = opts?.ownDimensionIds ?? new Set<number>();
     // Lane B (inter-account) needs postings to find the two bank legs, and it
@@ -340,7 +340,7 @@ export class BookingGuard {
     const needsPostings = ownDimensionIds.size > 0;
     const reportOnly = opts?.reportOnly === true;
     const journals = needsPostings
-      ? await api.journals.listAllWithPostings(undefined, { reportOnly })
+      ? await api.journals.listAllWithPostings(opts?.range, { reportOnly })
       : await api.journals.listAll({ reportOnly });
     return new BookingGuard(api, journals, ownDimensionIds);
   }

@@ -23,8 +23,11 @@ import {
   TransactionClientChangedError,
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
-import { feeDifferingTransferJournals, journalRegistersRowOn, nearbyTransferJournals } from "../../banking/reconciliation/inter-account-matcher.js";
+import {
+  feeDifferingTransferJournals, journalNamesAnotherRowOf, journalRegistersRowOn, journalsBookingTransfer, nearbyTransferJournals,
+} from "../../banking/reconciliation/inter-account-matcher.js";
 import { comparableTransactionAmount } from "../../banking/reconciliation/match-score.js";
+import { roundMoney } from "../../money.js";
 import { snapshotBankTransaction, TransactionMaterialDriftError } from "../../banking/transaction-material-snapshot.js";
 import { isStrictDate } from "../../strict-date.js";
 import { bankConfirmationPartial } from "../../banking/confirmation-outcome.js";
@@ -59,7 +62,10 @@ import { salaryPaymentEvidence } from "../../banking/salary-payment.js";
 import { payrollLinkFields } from "../../banking/payroll-link-status.js";
 import {
   annotateDistinctSourceReferences,
+  differentSourceReference,
+  duplicateScanRange,
   findDuplicateBankPostings,
+  journalSourceReferenceIdentity,
   resolveBankDimensionsSafe,
   formatDuplicatePostingWarnings,
   transactionSourceReferenceIdentity,
@@ -327,6 +333,24 @@ export function buildTransactionMetadataUpdate(
   }
 
   return { ok: true, payload, notes };
+}
+
+/** Refusal of a confirm whose own transfer `journalIds` already book: the transfer's second bank row. */
+function ownTransferAlreadyBooked(id: number, journalIds: readonly number[], directionProven: boolean, warnings: readonly string[]) {
+  const ids = journalIds.join(", ");
+  const unproven = directionProven ? "" : " The row does not prove whether money came in or went out: check that on the statement first. A transfer back is another transfer.";
+  return {
+    error: `This transfer between your own accounts is already booked (journal ${ids}). Nothing was confirmed.`,
+    category: "possible_duplicate_posting",
+    conflicting_journal_ids: journalIds,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    register_attempted: false, mutation_occurred: false, automatic_retry_forbidden: true,
+    next_action: `Journal ${ids} already moves this amount between the same two bank accounts. One journal covers both bank rows, so confirming transaction ${id} would book the transfer twice. ` +
+      `Compare the journal with both bank statements.${unproven} If it is the same transfer, leave transaction ${id} unconfirmed, or delete it after the owner approves. ` +
+      `If the statements show another transfer and the owner approves booking it separately, retry with acknowledged_duplicate_journal_ids: [${ids}].`,
+    owner_sentence_et: `See ülekanne sinu enda kontode vahel on juba kirjendatud (kanne ${ids}). Kui kinnitada ka see pangarida, läheb sama raha kirja kaks korda. ` +
+      "Kas see on sama ülekanne, mille rea võib kustutada, või on see väljavõtete järgi eraldi ülekanne?",
+  };
 }
 
 export function registerTransactionTools(server: McpServer, api: ApiContext, runtime?: RuntimeSafetyContext): void {
@@ -669,7 +693,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     "For invoice distributions, clients_id is auto-resolved from the invoice. " +
     "A transaction whose client differs from the linked invoice's client is refused " +
     "(linked_invoice_client_mismatch) because the journal takes its client from the transaction; " +
-    "approve the swap with reassign_client_to_invoice. After an invoice-linked confirm the resulting " +
+    "approve the swap with reassign_client_to_invoice. " +
+    "The second bank row of an own transfer that a journal already books is refused (possible_duplicate_posting). After an invoice-linked confirm the resulting " +
     "registration journal is re-read and checked against the invoice client and both postings.",
     {
     id: coerceId.describe("Transaction ID"),
@@ -688,7 +713,11 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       "is refused, because the journal's client comes from the transaction and the receivable/payable leg would land " +
       "in the payer's sub-ledger. bank_account_name (the real payer's name) is never changed."
     ),
-    block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found (default false: warn only)."),
+    block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the transfer's second row is refused, weaker matches warn)."),
+    acknowledged_duplicate_journal_ids: z.array(coerceId).min(1).optional().describe(
+      "Only after the refusal of a transfer's second row, and only when the owner compared every journal it lists with the bank statements and says this row is another transfer: " +
+      "those journal IDs, all of them. A journal found later refuses again.",
+    ),
     share_capital_change_confirmed: z.boolean().optional().describe(
       "Equity guard (as create_journal): a row to share capital (2900) or unpaid share capital (2950) is refused unless true. " +
       "Set true only after the owner confirmed the business-register change; works only with the equity_exception_handle from the refusal.",
@@ -702,7 +731,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     equity_exception_handle: z.string().optional().describe(
       "Single-use handle from an equity refusal of this exact transaction and distribution; pass it with the flag after the owner confirmed.",
     ),
-  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, camt_review_digest, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
+  }, { ...destructive, title: "Confirm Transaction" }, async ({ id, distributions, clients_id, replace_client, reassign_client_to_invoice, block_on_duplicate, acknowledged_duplicate_journal_ids, camt_review_digest, share_capital_change_confirmed, dividend_over_limit_acknowledged, equity_review_acknowledged, equity_exception_handle }) => {
     const dist = distributions ? parseTransactionDistributions(distributions) : undefined;
     if (camt_review_digest && (clients_id !== undefined || replace_client || reassign_client_to_invoice || !dist?.length)) {
       return toolError(new CamtReviewRequired(id));
@@ -716,8 +745,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     }
     // Inter-account duplicate guard: a distribution onto another OWN bank
     // dimension books a transfer journal touching both banks. If the mirror
-    // leg (or a manual journal) already booked it, confirming books it twice.
-    // Advisory by default. A manual CAMT retry requires a complete clean scan.
+    // leg (or a manual journal) already booked it, confirming books it twice:
+    // refused unless the owner named those journals as other transfers. Weaker
+    // evidence only warns. A manual CAMT retry requires a complete clean scan.
     const interAccountWarnings: string[] = [];
     const interAccountExtra: Record<string, unknown> = {};
     let camtScanSnapshot: ReturnType<typeof snapshotBankTransaction> | undefined;
@@ -728,6 +758,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     let conflictingJournalIds: number[] = [];
     // Journals that differ only as a fee can: a warning that a CAMT digest acknowledges (it is bound to them).
     let feeJournalIds: number[] = [];
+    // Journals that book this very transfer, released by acknowledged_duplicate_journal_ids.
+    let releasedJournalIds: number[] = [];
     const manualDuplicateAdvice = "Check the listed journals against both statements. Resolve any overlap manually in e-arveldaja. The CAMT review digest cannot override a duplicate.";
     const scanUnavailable = () => toolError({
       category: "duplicate_scan_unavailable", error: "Cannot rule out an existing inter-account booking.",
@@ -789,14 +821,15 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         const existingJournalIds: number[] = [];
         const suspects: DuplicatePostingSuspect[] = [];
         let nearbyJournalIds: number[] = [];
+        let bookedJournalIds: number[] = [];
+        let directionProven = true;
+        let needsCamtReview = false;
         try {
           // Inside the try: a failed read degrades this advisory to a warning
           // (the confirm below does its own required transaction read).
-          // A blocking check gates the confirm: read live, not a cached snapshot.
-          if (block_on_duplicate === true || camt_review_digest) {
-            api.transactions.invalidateListCache();
-            api.journals.invalidateListCache();
-          }
+          // The check gates the confirm: read live, not a cached snapshot, but only the days it compares.
+          api.transactions.invalidateListCache();
+          api.journals.invalidateListCache();
           const tx = await api.transactions.get(id);
           const source = camtBankMap.find(d => d.dimensionId === tx.accounts_dimensions_id);
           if (!source || (tx.bank_accounts_id != null && source.bankId !== tx.bank_accounts_id) ||
@@ -811,7 +844,10 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             }
             camtScanSnapshot = snapshotBankTransaction(tx);
           }
-          const guard = await BookingGuard.load(api, { ownDimensionIds });
+          const range = duplicateScanRange(tx.date);
+          let bankRowsRead: Promise<Transaction[]> | undefined;
+          const readBankRows = () => bankRowsRead ??= api.transactions.listAll(range);
+          const guard = await BookingGuard.load(api, { ownDimensionIds, range });
           for (const row of transferRows) {
             const resolution = guard.resolveInterAccount({
               sourceDim: tx.accounts_dimensions_id,
@@ -836,9 +872,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
                 date: tx.date,
               };
               const scan = await annotateDistinctSourceReferences(
-                await findDuplicateBankPostings(api, candidate),
+                await findDuplicateBankPostings(api, candidate, { windowOnly: true }),
                 () => transactionSourceReferenceIdentity(tx),
-                () => api.transactions.listAll(),
+                readBankRows,
               );
               if (!scan.scan_available) {
                 incomplete = true;
@@ -858,9 +894,28 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             dimensionId: tx.accounts_dimensions_id, targetDim: row.related_sub_id!, amountsEur: [comparableTransactionAmount(tx), row.amount],
             date: tx.date, direction: signedBankTransactionDirection(tx), maxGap: CONFIRM_TRANSACTION_LANE_B_GAP_DAYS,
           }, registersOwnRow));
+          // The confirm moves the distributed amount (a fee split off), or the row's whole amount is already moved.
+          const bookedCandidates = (booksOther: (journal: Journal) => boolean) => [...new Set(transferRows.map(row => row.related_sub_id!))].flatMap(targetDim => {
+            const amounts = transferRows.filter(row => row.related_sub_id === targetDim).map(row => row.amount);
+            return journalsBookingTransfer(guard.journals, tx, targetDim,
+              [...amounts, roundMoney(amounts.reduce((sum, amount) => sum + amount, 0)), comparableTransactionAmount(tx)], CONFIRM_TRANSACTION_LANE_B_GAP_DAYS, booksOther);
+          });
           // The bank rows are read only when a journal is in question.
-          if (feeCandidates(() => false).length + ownAmountCandidates(() => false).length > 0) {
-            const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, await api.transactions.listAll());
+          if (feeCandidates(() => false).length + ownAmountCandidates(() => false).length + bookedCandidates(() => false).length > 0) {
+            // A bank row can only show that a journal books another movement: unread rows release nothing.
+            const bankRows = await readBankRows().catch(() => {
+              incomplete = true;
+              interAccountWarnings.push("The bank rows could not be read, so the journals found may belong to other rows.");
+              return [];
+            });
+            const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, bankRows);
+            const namesAnotherRow = journalNamesAnotherRowOf(tx, bankRows);
+            const ownReference = transactionSourceReferenceIdentity(tx);
+            const otherWiseId = (journal: Journal) => differentSourceReference(ownReference, journalSourceReferenceIdentity(journal.document_number, tx.accounts_dimensions_id));
+            bookedJournalIds = [...new Set(bookedCandidates(journal => registersOwnRow(journal) || namesAnotherRow(journal) || otherWiseId(journal)))].sort((a, b) => a - b);
+            directionProven = bankTransactionDirection(tx) !== "unknown";
+            // Registration refuses such a row without a digest, and a digest never overrides a duplicate.
+            needsCamtReview = snapshotBankTransaction(tx).invalid.some(issue => issue.reason === "unverified_camt_marker");
             feeJournalIds = [...new Set(feeCandidates(registersOwnRow))].sort((a, b) => a - b);
             const listed = new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)]);
             nearbyJournalIds = [...new Set(ownAmountCandidates(registersOwnRow))].filter(id => !listed.has(id));
@@ -869,7 +924,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           incomplete = true;
           interAccountWarnings.push("Inter-account duplicate check unavailable: the transaction or journal snapshot could not be read.");
         }
-        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...nearbyJournalIds, ...(block_on_duplicate === true ? feeJournalIds : [])])];
+        conflictingJournalIds = [...new Set([...existingJournalIds, ...suspects.map(s => s.journal_id), ...nearbyJournalIds, ...bookedJournalIds, ...(block_on_duplicate === true ? feeJournalIds : [])])];
         if ((block_on_duplicate === true || camt_review_digest) && conflictingJournalIds.length > 0) {
           return toolError({
             error: "Possible duplicate inter-account booking",
@@ -878,10 +933,19 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             ...(existingJournalIds.length > 0 ? { existing_inter_account_journal_ids: existingJournalIds } : {}),
             next_action: camt_review_digest
               ? manualDuplicateAdvice
-              : `Verify journal(s) ${conflictingJournalIds.join(", ")} before confirming; if the transfer is already booked, delete this PROJECT row instead (after the owner approves). Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.`,
+              : `Verify journal(s) ${conflictingJournalIds.join(", ")} before confirming; if the transfer is already booked, delete this PROJECT row instead (after the owner approves). Keep it held while any of them may be the same movement. Retry without block_on_duplicate only when fresh evidence (source document, bank statement) shows every listed journal is a different movement and the owner explicitly approves the separate booking.` +
+                (bookedJournalIds.length > 0 ? ` Then also pass acknowledged_duplicate_journal_ids: [${bookedJournalIds.join(", ")}].` : ""),
           });
         }
         if (camt_review_digest && incomplete) return scanUnavailable();
+        if (bookedJournalIds.length > 0 && !needsCamtReview) {
+          const acknowledged = new Set(acknowledged_duplicate_journal_ids);
+          if (bookedJournalIds.some(journalId => !acknowledged.has(journalId))) {
+            return toolError(ownTransferAlreadyBooked(id, bookedJournalIds, directionProven, interAccountWarnings));
+          }
+          releasedJournalIds = bookedJournalIds;
+          interAccountExtra.acknowledged_duplicate_journal_ids = releasedJournalIds;
+        }
         if (existingJournalIds.length > 0) {
           interAccountExtra.existing_inter_account_journal_ids = existingJournalIds;
           interAccountWarnings.push(
@@ -1083,9 +1147,14 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         throw error;
       }
     };
-    const outcome = clients_id !== undefined || camt_review_digest
-      ? await api.transactions.withConfirmLock(id, clientWriteAndConfirm)
-      : await clientWriteAndConfirm();
+    const confirmRow = () => clients_id !== undefined || camt_review_digest
+      ? api.transactions.withConfirmLock(id, clientWriteAndConfirm)
+      : clientWriteAndConfirm();
+    // Both legs confirmed at the same time: the second one's check waits for the first one's journal.
+    // Any accounts row may be a bank (its only dimension is filled in by the check).
+    const outcome = dist?.some(d => d.related_table === "accounts")
+      ? await api.transactions.withConfirmLock("own_transfer", confirmRow)
+      : await confirmRow();
     if (!("confirmed" in outcome)) return outcome;
     const result = outcome.confirmed;
 
@@ -1137,6 +1206,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       details: {
         distributions: dist?.map(d => ({ related_table: d.related_table, related_id: d.related_id, related_sub_id: d.related_sub_id, amount: d.amount })),
         ...(camt_review_digest ? { camt_review_digest } : {}),
+        ...(releasedJournalIds.length > 0 ? { acknowledged_duplicate_journal_ids: releasedJournalIds } : {}),
         ...(clientsIdChanged ? { clients_id_before: clientsIdBefore ?? null, clients_id_after: clientsIdAfter } : {}),
         ...(ledgerCheck ? { ledger_check: ledgerCheck.ok ? "ok" : ledgerCheck.code } : {}),
         ...(equityExceptions.length > 0 ? { equity_exception: { categories: equityExceptions, acknowledged: true } } : {}),

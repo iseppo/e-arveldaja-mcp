@@ -4408,13 +4408,13 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
       return { journals, confirm };
     }
 
-    it("is only warned about by default: the transfer is then booked twice", async () => {
+    it("is refused without any flag, and nothing is registered", async () => {
       const { journals, confirm } = ledger();
       await confirm(31, 200);
-      const second = await confirm(41, 100);
-      expect(second.existing_inter_account_journal_ids).toEqual([931]);
-      expect(second.warnings?.join(" ")).toContain("Confirming may book the transfer twice");
-      // Two journals, each D SEB 500 / C LHV 500, for one movement.
+      expect(await confirm(41, 100)).toMatchObject({ category: "possible_duplicate_posting", conflicting_journal_ids: [931] });
+      expect(journals).toHaveLength(1);
+      // Another LHV payment is its own transfer: the journal registers row 31 of the same account.
+      await confirm(32, 200);
       expect(journals).toHaveLength(2);
     });
 
@@ -4540,9 +4540,9 @@ describe("confirm_transaction inter-account duplicate guard (MEDIUM-4)", () => {
     } finally { resolver.mockRestore(); }
   });
 
-  it("warns (Lane B, ±1 day) and still confirms by default", async () => {
+  it("warns (Lane B, ±1 day) and confirms once the owner named the journal as another transfer", async () => {
     const { api, handler } = interAccountHarness([bookedTransfer]);
-    const payload = parseMcpResponse(((await handler(args)) as { content: Array<{ text: string }> }).content[0]!.text) as any;
+    const payload = parseMcpResponse(((await handler({ ...args, acknowledged_duplicate_journal_ids: [9] })) as { content: Array<{ text: string }> }).content[0]!.text) as any;
     expect(api.transactions.confirm).toHaveBeenCalledTimes(1);
     expect(payload.existing_inter_account_journal_ids ?? payload.extra?.existing_inter_account_journal_ids).toEqual([9]);
     expect((payload.warnings as string[]).some(w => /inter-account journal/.test(w))).toBe(true);

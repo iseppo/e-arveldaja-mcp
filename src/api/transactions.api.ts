@@ -504,9 +504,11 @@ export class TransactionsApi extends BaseResource<Transaction> {
   /**
    * Run `run` under this transaction's confirm lock (re-entrant: confirm() inside it does not
    * wait again). confirm_transaction's replace_client holds it from the client write through
-   * registration and rollback (Astra full2 C1).
+   * registration and rollback (Astra full2 C1). `"own_transfer"` is the one lock of every confirm
+   * that may book an own transfer: taken before the row's own, so two legs confirmed at once
+   * cannot both pass the check for the other's journal.
    */
-  async withConfirmLock<T>(id: number, run: () => Promise<T>): Promise<T> {
+  async withConfirmLock<T>(id: number | "own_transfer", run: () => Promise<T>): Promise<T> {
     const lockKey = this.cacheKey(`${this.basePath}:${id}`);
     const held = heldConfirmLocks.getStore();
     if (held?.has(lockKey)) return run();

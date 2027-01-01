@@ -82,6 +82,11 @@ function shiftIsoDate(date: string, deltaDays: number): string {
   return `${y}-${m}-${d}`;
 }
 
+/** The dates the scan compares for an entry of `date`. */
+export function duplicateScanRange(date: string, windowDays: number = DUPLICATE_SCAN_WINDOW_DAYS): { start_date: string; end_date: string } {
+  return { start_date: shiftIsoDate(date, -windowDays), end_date: shiftIsoDate(date, windowDays) };
+}
+
 function utcDayDiff(a: string, b: string): number {
   return Math.round(Math.abs(toUtcDay(a) - toUtcDay(b)) / MS_PER_DAY);
 }
@@ -295,8 +300,8 @@ export function journalSourceReferenceIdentity(
  * sides carry (Wise on the same leg, or CAMT), and a different value in every
  * such namespace. Different namespaces are not comparable.
  */
-function differentSourceReference(left: SourceReferenceIdentity, right: SourceReferenceIdentity): boolean {
-  if (left.dimensionId !== right.dimensionId) return false;
+export function differentSourceReference(left: SourceReferenceIdentity | undefined, right: SourceReferenceIdentity | undefined): boolean {
+  if (!left || !right || left.dimensionId !== right.dimensionId) return false;
   const differs: boolean[] = [];
   if (left.wise && right.wise && left.wise.leg === right.wise.leg) differs.push(left.wise.id !== right.wise.id);
   if (left.camt && right.camt) differs.push(left.camt !== right.camt);
@@ -329,7 +334,7 @@ export async function annotateDistinctSourceReferences(
       } else {
         identity = journalSourceReferenceIdentity(suspect.document_number, suspect.dimension_id);
       }
-      return identity && differentSourceReference(candidateIdentity, identity)
+      return differentSourceReference(candidateIdentity, identity)
         ? { ...suspect, distinct_source_reference: true as const }
         : suspect;
     });
@@ -356,9 +361,8 @@ export async function findDuplicateBankPostings(
   try {
     // `windowOnly` is for a single entry: the matcher looks only inside this
     // window. A caller that checks several entries shares one whole list.
-    const window = { start_date: shiftIsoDate(candidate.date, -windowDays), end_date: shiftIsoDate(candidate.date, windowDays) };
     const journals = opts?.preloadedJournals ?? await (opts?.windowOnly && !opts.reportOnly
-      ? api.journals.listAllWithPostings(window)
+      ? api.journals.listAllWithPostings(duplicateScanRange(candidate.date, windowDays))
       : api.journals.listAllWithPostings(undefined, { reportOnly: opts?.reportOnly === true }));
     const suspects = findDuplicatePostingsInJournals(journals, candidate, opts);
     return { scan_available: true, window_days: windowDays, suspects };

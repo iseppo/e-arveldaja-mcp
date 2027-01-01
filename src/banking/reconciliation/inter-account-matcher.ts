@@ -525,17 +525,35 @@ export function journalNamesAnotherRowOf(tx: Transaction, transactions: readonly
 }
 
 /**
- * The live registered journals within the duplicate scan's 7 days that already
+ * The live registered journals within `maxGap` days (default: the duplicate scan's 7) that already
  * move this row's own amount on its own account, with the other own account
  * opposite (at another amount when the journal carries a fee), whatever their
  * label. `booksOther`: journals known to book another movement. Review only.
  */
 export function nearbyTransferJournals(
   journals: readonly Journal[], tx: Transaction, targetDim: number, amountEur: number, booksOther: (journal: Journal) => boolean,
+  maxGap = DUPLICATE_SCAN_WINDOW_DAYS,
 ): number[] {
   return journals.filter(journal => journal.id != null && !journal.is_deleted && journal.registered === true &&
     journalMovesTransfer(journal, tx, targetDim, amountEur) &&
-    Math.abs(toUtcDay(journal.effective_date) - toUtcDay(tx.date)) / 86_400_000 <= DUPLICATE_SCAN_WINDOW_DAYS && !booksOther(journal)).map(journal => journal.id!);
+    Math.abs(toUtcDay(journal.effective_date) - toUtcDay(tx.date)) / 86_400_000 <= maxGap && !booksOther(journal)).map(journal => journal.id!);
+}
+
+/**
+ * The journals that already book the transfer `tx` would book against
+ * `targetDim`: {@link nearbyTransferJournals} within `maxGap` days at one of
+ * `amountsEur`, moving the row's account the way the row does. A stored `D`
+ * counts as money in; a stored `C` without a signed marker proves nothing, so
+ * either way counts for it. Strong enough to refuse a confirm.
+ */
+export function journalsBookingTransfer(
+  journals: readonly Journal[], tx: Transaction, targetDim: number, amountsEur: readonly number[],
+  maxGap: number, booksOther: (journal: Journal) => boolean,
+): number[] {
+  const direction = bankTransactionDirection(tx);
+  const sameWay = journals.filter(journal => direction === "unknown" ||
+    (journalEurNetCents(journal, tx.accounts_dimensions_id) ?? 0) * (direction === "incoming" ? 1 : -1) > 0);
+  return [...new Set(amountsEur.flatMap(amount => nearbyTransferJournals(sameWay, tx, targetDim, amount, booksOther, maxGap)))];
 }
 
 /** One side of an own transfer, as {@link feeDifferingTransferJournals} looks for its booking. */
