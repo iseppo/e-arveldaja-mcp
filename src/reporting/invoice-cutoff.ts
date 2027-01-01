@@ -308,7 +308,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
       continue;
     }
     if (inv.cl_currencies_id !== "EUR") {
-      if (inv.journal_date > end) invoiceGaps.add("currency_review");
+      if (!inv.cl_currencies_id || inv.journal_date > end) invoiceGaps.add("currency_review");
       else p.foreign = true;
     }
     if (!isUnpaidPaymentStatus(inv.payment_status) && inv.payment_status !== "PAID" && inv.payment_status !== "PARTIALLY_PAID") {

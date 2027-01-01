@@ -323,6 +323,10 @@ describe("dated invoice control ledger", () => {
       expect(result.partners[0]).toMatchObject({ verified: false, ledger: 2 });
       expect(result.partners[0].gaps).toEqual(expect.arrayContaining(["manual_or_unmatched", "ledger_difference", "currency_review"]));
     });
+    it("holds a settled invoice whose currency is missing", () => {
+      const result = check(foreign(false, end), false, [], { cl_currencies_id: undefined });
+      expect(result.partners[0]).toMatchObject({ verified: false, closing: 0, gaps: ["currency_review"] });
+    });
     it("keeps the hold when the payment status contradicts a zero balance", () => {
       const result = check(foreign(false, end), false, [], { payment_status: "PARTIALLY_PAID" });
       expect(result.partners[0]).toMatchObject({ verified: false, closing: 0, gaps: ["status_not_explained", "currency_review"] });

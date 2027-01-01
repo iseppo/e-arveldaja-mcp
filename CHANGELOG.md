@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Paid foreign-currency invoices no longer block every month.** A customer or supplier was held for review forever after one invoice in another currency. Now the hold applies only while an invoice is open or something else about the balance is unexplained. Details: `currency_review` in the dated balances used by `aging`, `month_end` and `year_check`.
+- **Foreign-currency invoices whose euro balance is fully settled no longer block every month.** A customer or supplier was held for review forever after one invoice in another currency. Now the hold applies only while an invoice is open or something else about the balance is unexplained. Details: `currency_review` in the dated balances used by `aging`, `month_end` and `year_check`.
 
 ## [0.79.0] - 2027-01-01
 
