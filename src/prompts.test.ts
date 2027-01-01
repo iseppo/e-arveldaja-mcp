@@ -750,7 +750,9 @@ describe("registerPrompts", () => {
     expect(standardMonthEnd.match(/run_accounting_report/g)).toHaveLength(1);
     expect(standardMonthEnd).toContain('If the checklist needs more than 100 additional reads, use run_accounting_report with report="month_end"');
     expect(standardOverview).toContain("Call `compute_payables_aging` with `as_of_date`: the selected reporting date");
-    expect(standardOverview.match(/run_accounting_report/g)).toHaveLength(1);
+    // Once for a large control ledger and once for the manager's single month.
+    expect(standardOverview.match(/run_accounting_report/g)).toHaveLength(2);
+    for (const text of [standardOverview, overviewText]) expect(text).toContain('call `run_accounting_report` once with report="month_overview"');
     expect(standardOverview).toContain('If the single-call aging tool exceeds its detail budget, use run_accounting_report with report="aging"');
     expect(overviewText).toContain('run_accounting_report` with report="balance_sheet" and date_to:');
     expect(overviewText).toContain("date_from:");

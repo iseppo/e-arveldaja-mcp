@@ -385,6 +385,8 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." } satisfies OpenQuestion];
   const affecting = (area: Area) => questions.filter(q => q.affects.includes(area)).map(q => q.code);
   const settled = (area: Area): Status => month_open || affecting(area).length ? "provisional" : "ok";
+  /** Questions that no single month carries still apply to the comparison months. */
+  const allMonths = questions.some(q => q.code === "invalid_records" || q.code === "lists_unread");
   const openNote = month_open && { reason: "Kuu ei ole lõppenud, summad võivad muutuda." };
 
   const ledger = profitLoader(api, books);
@@ -393,7 +395,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     if ("reason" in value) return { month: m, status: "not_available" as Status, reason: value.reason as string };
     const figures = value as T;
     return {
-      month: m, status: (drafts || !loaded ? "provisional" : "ok") as Status, ...figures, ...(drafts && { drafts }),
+      month: m, status: (drafts || allMonths ? "provisional" : "ok") as Status, ...figures, ...(drafts && { drafts }),
       ...(m === ledger.first && { note: "Kirjendid algavad sellest kuust, seega võib see olla poolik." }),
       ...(current && !month_open && { change: Object.fromEntries(Object.keys(figures).map(key => [key, difference(current[key]!, figures[key]!)])) }),
     };
@@ -476,6 +478,6 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
       unusual_costs: "profit_and_loss of each compared month, line of the account",
     },
     ...(balance_progress && { balance_progress }),
-    ...(loaded?.warnings.length && { warnings: loaded.warnings }),
+    warnings: loaded?.warnings ?? [],
   };
 }

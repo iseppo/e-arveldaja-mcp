@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 312361,
-    "descriptionsBytes": 37843,
-    "inputSchemasBytes": 237536,
+    "toolsListBytes": 312459,
+    "descriptionsBytes": 37894,
+    "inputSchemasBytes": 237583,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21312
@@ -10997,7 +10997,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Accounting reports. year_check reviews cash, banks, duplicates, payees, cut-off, unpaid invoices, VAT, closing, documents, dividends, loans, equity, fixed assets, payroll, taxes, stock and purchase classification. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
+      "description": "Accounting reports. year_check reviews cash, banks, duplicates, payees, cut-off, unpaid invoices, VAT, closing, documents, dividends, loans, equity, fixed assets, payroll, taxes, stock and purchase classification. Use month_end for drafts, payroll remainders and possible double expense of dividend tax. month_overview summarises one month for the owner. missing_documents checks source evidence. receipt_client_alignment finds confirmed receipts credited to a different client than the invoice (default last 12 months). Compact by default.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -11631,7 +11631,7 @@
             "type": "number"
           },
           "balance_handle": {
-            "description": "aging or month_end only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required.",
+            "description": "aging, month_end or month_overview only. While balance_progress.status is pending, repeat the same report and date with balance_progress.balance_handle. Restart without it after edits or restart_required.",
             "format": "uuid",
             "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$",
             "type": "string"
@@ -11705,7 +11705,7 @@
             "type": "boolean"
           },
           "month": {
-            "description": "month_end only: month (YYYY-MM).",
+            "description": "month_end and month_overview: month (YYYY-MM).",
             "type": "string"
           },
           "offset": {
@@ -11722,6 +11722,7 @@
               "profit_and_loss",
               "aging",
               "month_end",
+              "month_overview",
               "missing_documents",
               "receipt_client_alignment",
               "year_check"

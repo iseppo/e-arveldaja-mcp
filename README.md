@@ -288,7 +288,7 @@ The server includes 17 built-in workflow prompts that any MCP client can discove
 | `month-end-close` | Blockers, missing docs, duplicates, trial balance, P&L, balance sheet |
 | `year-end-check` | Review a financial year, see up to ten questions and learn what evidence is missing |
 | `new-supplier` | Create supplier with Estonian business registry lookup |
-| `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables |
+| `company-overview` | Financial dashboard: balance sheet, P&L, receivables, payables. Also one month for the manager ("juhi kuuülevaade") |
 | `lightyear-booking` | Review and book trades, income and USD valuations from [Lightyear’s official MCP server](https://lightyear.com/docs/mcp/connect) or CSV |
 | `setup-credentials` | Verify and import API credentials from `apikey.txt` into `.env` storage |
 | `setup-e-arveldaja` | Explain how to configure API credentials when running in setup mode |
@@ -488,6 +488,18 @@ For more pages, repeat the month with `document_offset` set to `document_review.
 Open months and incomplete checks withhold the draft. Combine the page drafts only after checking coverage and all pages from the same source. Keep each document once and review uncertain links separately. The tool does not select recipients or send messages.
 
 For a month that is still open, overdue invoices are evaluated as of today (Estonian date). Invoices still payable by month-end are listed separately under `due_before_month_end_*`. For earlier months, the check reconstructs open amounts at the cutoff from the ledger and payment links. When that fails, current payment status can hide an invoice settled later. Leave the month open until the historical balance is verified. A purchase-only check cannot clear the whole month. Even when `summary.ready_to_close` is true for the core checks, review any warnings in `close_checklist` before closing.
+
+### Monthly overview for the manager
+
+Ask for example "Tee juhi kuuülevaade novembri kohta". One call, `{"report":"month_overview","month":"2026-11"}`, returns:
+
+- the result, compared with the previous month and the same month last year
+- money in and out, with own transfers and currency revaluation shown separately
+- invoices overdue at month-end, and which of them have been paid since
+- cost accounts well above their highest month of the past year
+- what may still change these figures, such as drafts and missing documents
+
+An amount that cannot be verified is null with a reason, never zero. When payments are still being checked, continue with `balance_handle` as in the month-end check. Nothing is changed in e-arveldaja.
 
 ### Year-end check
 

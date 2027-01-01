@@ -872,6 +872,8 @@ pipeline.
 
 - **Year-end check** — `year-end-check` calls `run_accounting_report` with `report: "year_check"` on the four named profiles. Keep `src/reporting/year-check/` pure apart from the GET-only loader. Use read-only stores, explicit dates, wrapped party names and the ledger fingerprint for paging. Show errors, gaps and deferred counts even when ten questions are shown. Only a matching owner-confirmed dated VAT setting counts as remembered. Never save historical inputs, suppress arithmetic differences or perform corrections from the report.
 
+- **Monthly overview**: `month_overview` (`src/reporting/month-overview.ts`) takes every figure from the function behind `profit_and_loss`, `balance_sheet` or `month_end`, over the one snapshot `loadMonthEndScan` returns as `source`. Unknown is null with a reason. The cost limits are in `UNUSUAL_COST`. Never return payroll recipients or journal titles. Names are wrapped in the façade only.
+
 ### D/C Balance Logic
 
 For annual report preparation start with `run_accounting_report`, `report: "year_check"`, `coverage: "complete"`, `annual_review: {}`. Keep the same confirmed period throughout. Use `coverage_handle` only for unchanged inputs, omit offset to advance reads, and start again after edits. Treat each source gap, draft and unresolved partner as independent evidence. A review checkpoint identifies changed checks, never authorises posting and does not store owner decisions. Compare approved prior figures and RIK rows in `generate_annual_report_data` using `worksheet` when available. Andmesild OK confirms a transfer only. Check the existing report in the reporting portal. Never submit twice or recreate native closings.
