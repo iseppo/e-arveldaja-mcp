@@ -1,5 +1,6 @@
 import { createConnectionScopedBundleStore } from "./connection-scoped-bundle-store.js";
 import { lookupEmtaKmkrCached, normalizeEstonianVatNumber, type EmtaKmkrDeps, type EmtaKmkrFailureCode, type EmtaKmkrOutcome, type EmtaKmkrRegistration } from "./emta-kmkr.js";
+import { isStrictDate } from "./strict-date.js";
 import { NEEDS_STANDARD_PROFILE, textForProfile } from "./tool-profile.js";
 import type { CompanyVatInfo } from "./types/api.js";
 
@@ -251,16 +252,17 @@ function lookupFailureReason(code: EmtaKmkrFailureCode): CompanyVatStatusUnknown
     : COMPANY_VAT_STATUS_LOOKUP_AMBIGUOUS;
 }
 
+/** Whether a stored or imported owner decision is usable: an empty or impossible start date would skip the historical purchase review. */
+export function isCompanyVatStatusRecord(record: { [K in keyof CompanyVatStatusRecord]?: unknown }): boolean {
+  return (COMPANY_VAT_STATUSES as readonly unknown[]).includes(record.status) &&
+    typeof record.effective_from === "string" && isStrictDate(record.effective_from) &&
+    (record.vat_number === undefined || record.vat_number === null || typeof record.vat_number === "string");
+}
+
 /** The owner decision of these records, or an invalid-record marker. */
 function ownerSetting(records: readonly LimitedVatStoreRecord[] | null): CompanyVatStatusRecord | "invalid" | undefined {
   const setting = records?.find((record): record is CompanyVatStatusRecord => record.kind === "status");
-  if (!setting) return undefined;
-  const storedNumber: unknown = setting.vat_number;
-  if (!(COMPANY_VAT_STATUSES as readonly string[]).includes(setting.status) || typeof setting.effective_from !== "string" ||
-      !(storedNumber === undefined || storedNumber === null || typeof storedNumber === "string")) {
-    return "invalid";
-  }
-  return setting;
+  return setting && !isCompanyVatStatusRecord(setting) ? "invalid" : setting;
 }
 
 /**
@@ -344,7 +346,8 @@ function storedLookup(records: readonly LimitedVatStoreRecord[] | null, vatNumbe
     return Object.hasOwn(CONTRADICTION_CODES, evidence.reason ?? "") && typeof evidence.detail === "string" ? record : undefined;
   }
   const registration = evidence?.kind === "success" ? evidence.registration as Partial<EmtaKmkrRegistration> | undefined : undefined;
-  if (!registration || registration.vat_number !== vatNumber || typeof registration.limited !== "boolean" || typeof registration.registered_on !== "string") return undefined;
+  if (!registration || registration.vat_number !== vatNumber || typeof registration.limited !== "boolean" ||
+    typeof registration.registered_on !== "string" || !isStrictDate(registration.registered_on)) return undefined;
   return record;
 }
 

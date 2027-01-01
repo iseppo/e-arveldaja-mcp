@@ -1460,7 +1460,8 @@ export function pickAutoBookingRule(
   return pick(rule => rule.category === undefined);
 }
 
-const savedRuleKey = (rule: { match: string; category?: string }) =>
+/** One rule per supplier match and category, whatever its file is called. */
+export const savedRuleKey = (rule: { match: string; category?: string }) =>
   `${normalizeAutoBookingRuleMatch(rule.match)}\n${(rule.category ?? "").trim().toLowerCase()}`;
 
 /** The files that hold the rule of `input`, when there are several: a save cannot know which one the owner means. */
@@ -2199,6 +2200,14 @@ export function inspectAutoBookingConcept(
     problems.push(...parsed.error.issues.map(issue => issue.message));
   }
   return { kind: "invalid", entry: { file, problem: problems.join("; "), ...(match !== undefined ? { match } : {}) } };
+}
+
+/** The readable auto-booking rules of `dir`, or of its not yet migrated `legacy` concepts: file → `savedRuleKey`. */
+export function autoBookingRuleKeys(dir: string, legacy?: ReadonlyMap<string, string>): Map<string, string> {
+  const files = legacy
+    ? [...legacy].filter(([file]) => file.startsWith(`${AUTO_BOOKING_SUBDIR}/`)).map(([file, content]) => ({ file, inspected: inspectAutoBookingConcept(file, content) }))
+    : inspectAutoBookingFolder(dir);
+  return new Map(files.flatMap(({ file, inspected }) => inspected.kind === "rule" ? [[file, savedRuleKey(inspected.rule)] as const] : []));
 }
 
 function inspectAutoBookingFolder(dir: string): Array<{ file: string; inspected: ReturnType<typeof inspectAutoBookingConcept> }> {

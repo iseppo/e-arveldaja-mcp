@@ -991,6 +991,87 @@ describe("accounting_data_transfer export → import", () => {
     }
   });
 
+  describe("an imported booking rule that this computer holds under another file name", () => {
+    const rule = (rate: string) => `---\ntype: SupplierBookingRule\nmatch: Prisma\npurchase_account_id: 5230\nvat_rate_dropdown: "${rate}"\n---\n`;
+    async function prepare(incoming: Record<string, string>, local: Record<string, string>) {
+      useMachine("a", "fp-a");
+      seedSource();
+      const out = await exportFrom(ACME);
+      const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
+      doc.files = Object.entries(incoming).map(([path, content]) => ({ path, kind: "rule", content }));
+      writeFileSync(out, JSON.stringify(doc));
+      useMachine("b", "fp-b");
+      saveAutoBookingRule({ match: "Zone Media", purchase_account_id: 5230, reason: "hosting" });
+      const dir = resolveActiveRulesBundle()!.dir;
+      for (const [path, content] of Object.entries(local)) writeFileSync(join(dir, path), content);
+      resetAccountingRulesCache();
+      return { out, dir };
+    }
+
+    it("is held with the difference, and replaces that file once the owner names it", async () => {
+      const { out, dir } = await prepare({ "auto-booking/prisma.md": rule("24") }, { "auto-booking/z-old.md": rule("-") });
+      const held = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path: out })).text);
+      expect(held.rule_files).toEqual([expect.objectContaining({
+        path: "auto-booking/prisma.md", local_file: "auto-booking/z-old.md", status: "differs", action: "held", hold: "rule_file_differs",
+      })]);
+      expect(held.rule_files[0]!.diff!.field_changes.map(change => change.field)).toEqual(["vat_rate_dropdown"]);
+      expect(held.will_write.rule_files).toEqual([]);
+
+      const approvedArgs = { file_path: out, apply_rule_files: ["auto-booking/prisma.md"] };
+      const approved = await dryRun(ACME, approvedArgs);
+      const plan = parseToolPayload<AccountingDataImportPreviewPayload>(approved.text);
+      expect(plan.will_write.rule_files).toEqual(["auto-booking/z-old.md"]);
+      const done = await approved.tool.call({ mode: "import", ...approvedArgs, execute: true, plan_handle: plan.plan_handle });
+      expect(done.result.isError).toBeFalsy();
+      expect(existsSync(join(dir, "auto-booking/prisma.md"))).toBe(false);
+      expect(readFileSync(join(dir, "auto-booking/z-old.md"), "utf8")).toContain("\"24\"");
+    });
+
+    it("is not imported again when it is the same, and a renamed copy saved after the preview voids the approval", async () => {
+      const same = await prepare({ "auto-booking/prisma.md": rule("-") }, { "auto-booking/z-old.md": rule("-") });
+      expect(parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path: same.out })).text).rule_files)
+        .toEqual([{ path: "auto-booking/prisma.md", local_file: "auto-booking/z-old.md", status: "identical", action: "none" }]);
+
+      rmSync(join(same.dir, "auto-booking/z-old.md"));
+      const { tool, text } = await dryRun(ACME, { file_path: same.out });
+      const fresh = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+      expect(fresh.held).toEqual([]);
+      writeFileSync(join(same.dir, "auto-booking/z-old.md"), rule("24"));
+      const late = await tool.call({ mode: "import", file_path: same.out, execute: true, plan_handle: fresh.plan_handle });
+      expect(late.text).toContain("plan_drift");
+      expect(existsSync(join(same.dir, "auto-booking/prisma.md"))).toBe(false);
+    });
+
+    it("is held without a write when several local files hold it", async () => {
+      const { out } = await prepare({ "auto-booking/prisma.md": rule("24") }, { "auto-booking/z-old.md": rule("-"), "auto-booking/z-older.md": rule("-") });
+      const { text } = await dryRun(ACME, { file_path: out, apply_rule_files: ["auto-booking/prisma.md"] });
+      const plan = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+      expect(plan.held).toEqual([{ path: "auto-booking/prisma.md", code: "rule_file_invalid" }]);
+      expect(plan.will_write.rule_files).toEqual([]);
+    });
+  });
+
+  it("writes no export that names no company", async () => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const out = join(work, "unnamed.json");
+    const { result, text } = await setup({ name: null }).call({ mode: "export", file_path: out });
+    expect(result.isError).toBe(true);
+    expect(text).toContain("company_not_identified");
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it.each(["", "2026-02-30", "01.04.2026", 7])("refuses an imported VAT status that starts on %j", async effective_from => {
+    useMachine("a", "fp-a");
+    seedSource();
+    const out = await exportFrom(ACME);
+    const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
+    doc.files.find(file => file.path === "limited-vat.json")!.content = JSON.stringify([{ ...limitedStatus, status: "full", effective_from }]);
+    writeFileSync(out, JSON.stringify(doc));
+    useMachine("b", "fp-b");
+    expect((await dryRun(ACME, { file_path: out })).text).toContain("import_file_invalid");
+  });
+
   it("carries the registry code resolved from a public register and its source in the header", async () => {
     useMachine("a", "fp-a");
     const fingerprint = "a".repeat(64);

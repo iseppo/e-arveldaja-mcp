@@ -392,6 +392,13 @@ describe("review fixes: the store as it is after the lookup (finding 3)", () => 
     expect(fake.queries()).toHaveLength(1);
   });
 
+  it.each(["", "2026-02-30"])("an owner status that starts on %j is unusable, so no purchase skips the historical review", async effective_from => {
+    limitedVatStore.upsert([{ ...ownerRecord("full", FULL_NUMBER), effective_from } as CompanyVatStatusRecord]);
+    const fake = fakeEmtaFetch(emtaAnswerHtml([FULL_ROW]));
+    await expect(isCompanyVatRegistered(api(FULL_NUMBER), { emta: { fetch: fake.impl }, purchaseDate: "2024-03-01" }))
+      .rejects.toMatchObject({ code: COMPANY_VAT_STATUS_UNKNOWN });
+  });
+
   it("a store that cannot be re-read after the lookup is unknown, never EMTA's full", async () => {
     const fake = answerAfter(emtaAnswerHtml([FULL_ROW]), () => {
       limitedVatStore.upsert([ownerRecord("none", null)]);
