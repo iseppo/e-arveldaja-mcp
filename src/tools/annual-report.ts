@@ -234,7 +234,7 @@ const yearShape = {
   period_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
     .describe("First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise"),
   period_end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
-    .describe("Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year"),
+    .describe("Last day (YYYY-MM-DD) of the financial year named by year. Required every year for a financial year not ending 31 December that e-arveldaja's own close titles do not show (e.g. closed by hand): otherwise January–December is used. Also when asked (financial_period_end_required)"),
 };
 
 const closeOptionsShape = {

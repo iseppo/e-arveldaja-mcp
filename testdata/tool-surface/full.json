@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 313374,
+    "toolsListBytes": 313650,
     "descriptionsBytes": 38033,
-    "inputSchemasBytes": 238359,
+    "inputSchemasBytes": 238635,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -5485,7 +5485,7 @@
             "type": "boolean"
           },
           "period_end": {
-            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Required every year for a financial year not ending 31 December that e-arveldaja's own close titles do not show (e.g. closed by hand): otherwise January–December is used. Also when asked (financial_period_end_required)",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
@@ -6302,7 +6302,7 @@
             "type": "boolean"
           },
           "period_end": {
-            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year",
+            "description": "Last day (YYYY-MM-DD) of the financial year named by year. Required every year for a financial year not ending 31 December that e-arveldaja's own close titles do not show (e.g. closed by hand): otherwise January–December is used. Also when asked (financial_period_end_required)",
             "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
             "type": "string"
           },
