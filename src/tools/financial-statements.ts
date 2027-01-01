@@ -17,7 +17,7 @@ import { loadCutoffBooks, reconstructInvoices, type BalanceRead, type BalancePro
 import { invalidMonthRecords, monthClose } from "../reporting/month-close.js";
 import { reviewDocuments, type DocumentReview, type DocumentReviewInput } from "../reporting/document-review.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
-import { loadJournalsWithOpeningBalance, openingFromApi } from "../opening-balance-journal.js";
+import { journalsWithoutPostingsWarnings, loadJournalsWithOpeningBalance, openingFromApi } from "../opening-balance-journal.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import type { ToolExposureConfig } from "../config.js";
 import { todayInTallinn } from "../local-date.js";
@@ -193,7 +193,7 @@ export async function computeTrialBalanceReport(
       credit: roundMoney(balances.totalCredit),
       difference: roundMoney(balances.totalDebit - balances.totalCredit),
     },
-    warnings: withOpeningBalanceJournalStatus([], opening, dateFrom, dateTo),
+    warnings: withOpeningBalanceJournalStatus(journalsWithoutPostingsWarnings(journals, dateFrom, dateTo), opening, dateFrom, dateTo),
   };
 }
 
@@ -223,7 +223,7 @@ export async function computeBalanceSheetReport(
   const currentYearPL = totalRevenue - totalExpenses;
   const totalEquityWithCurrentYearPL = totalEquity + currentYearPL;
 
-  const warnings: string[] = [];
+  const warnings = journalsWithoutPostingsWarnings(journals, undefined, date);
   if (!eurosWithinTolerance(totalRevenue, totalExpenses, 1)) {
     warnings.push(
       `Open P&L accounts show ${roundMoney(currentYearPL)} EUR net profit, summed over every period not yet closed into equity (not only the current financial year). ` +
@@ -299,7 +299,7 @@ export async function computeProfitAndLossReport(
   const totalRevenue = sumCategory(revenue, "C");
   const totalExpenses = sumCategory(expenses, "D");
 
-  const warnings: string[] = [];
+  const warnings = journalsWithoutPostingsWarnings(journals, dateFrom, dateTo);
   if (calculatedResult && Math.abs(calculatedResult.balance) >= 0.01) {
     warnings.push(
       `Account ${calculatedResultAccount} (${accountLabel(calculatedResult)}) balance ${calculatedResult.balance} EUR (${calculatedResult.balance_type}) excluded: ` +

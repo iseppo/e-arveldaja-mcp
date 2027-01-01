@@ -251,6 +251,31 @@ export function resolveResultEntries(
   return onDate;
 }
 
+/**
+ * 9000 ↔ 2970 journals on another day that may already be this year's entry 1,
+ * asked only when nothing is booked on the year's last day. Inside the year
+ * they count unless the year's own result stays open once they are registered
+ * (`openResult` = open P&L incl. 9000 at year-end): then they closed earlier
+ * years only. In the next year only one moving exactly this result counts.
+ */
+export function findMisplacedResultEntries(
+  allJournals: Journal[],
+  year: number,
+  period: FinancialPeriod,
+  nextPeriodEnd: string,
+  ids: FinancialPeriodAccounts,
+  netProfit: number,
+  openResult: number,
+): Journal[] {
+  const shaped = allJournals.filter((journal) => !journal.is_deleted && !isOpeningBalanceJournal(journal) &&
+    !isNumberedForOtherYear(journal, year) && isResultEntryShape(journal, ids));
+  const inPeriod = shaped.filter((journal) => journal.effective_date >= period.from && journal.effective_date < period.to);
+  const openAfterDrafts = roundMoney(openResult - netCredit(inPeriod.filter((journal) => !journal.registered), ids.currentYearProfit));
+  if (netCredit(inPeriod, ids.currentYearProfit) !== 0 && !eurosWithinTolerance(openAfterDrafts, netProfit, 0)) return inPeriod;
+  return Math.abs(netProfit) < 0.01 ? [] : shaped.filter((journal) => journal.effective_date > period.to && journal.effective_date < nextPeriodEnd &&
+    eurosWithinTolerance(netCredit([journal], ids.currentYearProfit), netProfit, 0));
+}
+
 // Net credit − debit on one account across the given journals' live postings.
 export function netCredit(journals: Journal[], accountId: number): number {
   let total = 0;

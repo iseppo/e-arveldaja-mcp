@@ -1461,6 +1461,17 @@ describe("buildAnnualReportData", () => {
     expect((await m20Prepare(baseJournals, FALLBACK)).execution_status.can_execute).toBe(true);
   });
 
+  it.each([3100, 2960, 2900])("prepare_year_end_close refuses account %i as the configured current-year profit account", async (id) => {
+    const rulesPath = join(mkdtempSync(join(tmpdir(), "earv-annual-rules-")), "accounting-rules.md");
+    writeFileSync(rulesPath, `# Accounting Rules\n\n## Annual Report\nCurrent year profit account: ${id}\n`, "utf-8");
+    process.env.EARVELDAJA_RULES_FILE = rulesPath;
+    resetAccountingRulesCache();
+    const result = await setupTool("prepare_year_end_close", { journals: baseJournals })({ year: 2025 });
+    const payload = parseToolPayload<{ error: string; details: string[] }>(result.content[0]!.text);
+    expect(payload.error).toBe("Account validation failed");
+    expect(payload.details.join(" ")).toContain(`Current year profit account ${id}`);
+  });
+
   it("prepare_year_end_close honors the configured current-year profit account", async () => {
     const dir = mkdtempSync(join(tmpdir(), "earv-annual-rules-"));
     const rulesPath = join(dir, "accounting-rules.md");
@@ -2088,12 +2099,43 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     expect(withTransfer.blocked_entries.some((entry: { resolution: string }) => entry.resolution === "correct_result_entry")).toBe(false);
   });
 
-  it("does not mistake look-alikes for the result entry (wrong date, extra account)", async () => {
-    const wrongDate = handResult({ id: 3201, effective_date: "2025-12-30" });
+  it.each([["2025-12-30", true], ["2025-12-30", false], ["2026-01-05", true]])(
+    "never proposes the result twice when a hand-numbered entry is dated %s (registered %s)", async (effective_date, registered) => {
+      const payload = await prepare([...profitYear(), handResult({ id: 3201, effective_date, registered, document_number: "MAN-1" })]);
+      expect(docNumbers(payload)).toEqual([]);
+      expect(payload.close_status).toMatchObject({ status: "partially_closed", result_entry: "mismatch" });
+      expect(payload.blocked_entries.map((entry: { document_number: string }) => entry.document_number)).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+      expect(payload.warnings.join(" ")).toContain("Journal 3201");
+      expect(payload.execution_status.can_execute).toBe(false);
+    });
+
+  it("still proposes the close beside an in-year entry that closed an earlier year, or one reversed in the year", async () => {
+    const earlier = makeJournal("2024-06-01", [makePosting(1020, "D", 30), makePosting(3100, "C", 30)], { id: 3210 });
+    const catchUp = makeJournal("2025-02-01", [makePosting(9000, "D", 30), makePosting(2970, "C", 30)], { id: 3211 });
+    expect(docNumbers(await prepare([earlier, ...profitYear(), catchUp]))).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+    const mistake = handResult({ id: 3212, effective_date: "2025-12-01" });
+    const reversal = makeJournal("2025-12-02", [makePosting(2970, "D", 50), makePosting(9000, "C", 50)], { id: 3213 });
+    expect(docNumbers(await prepare([...profitYear(), mistake, reversal]))).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+  });
+
+  it("proposes nothing bookable while a registered journal has no posting rows", async () => {
+    const empty = makeJournal("2025-03-01", [{ ...makePosting(1020, "D", 5), is_deleted: true }], { id: 3220 });
+    const payload = await prepare([...profitYear(), empty]);
+    expect(payload.warnings.join(" ")).toContain("Registered journal(s) 3220 have no posting rows");
+    expect(payload.proposed_journal_entries.every((entry: { auto_executable: boolean }) => !entry.auto_executable)).toBe(true);
+    expect(payload.execution_status.can_execute).toBe(false);
+    const report = await buildAnnualReportData(createApi([...profitYear(), empty]), 2025, undefined, undefined,
+      { allocation: { dividends: 0, reserve: 0 } });
+    expect(report.balance_scope).toBe("journal_api_visible_entries_only");
+    expect((report.cash_flow_statement as { status: string }).status).toBe("requires_review");
+    expect((report.worksheet as { allocation_draft: { proposal_et: string | null } }).allocation_draft.proposal_et).toBeNull();
+  });
+
+  it("does not mistake look-alikes for the result entry (extra account)", async () => {
     const extraAccount = makeJournal("2025-12-31", [
       makePosting(9000, "D", 50), makePosting(2970, "C", 40), makePosting(1020, "C", 10),
     ], { id: 3202 });
-    const payload = await prepare([...profitYear(), wrongDate, extraAccount]);
+    const payload = await prepare([...profitYear(), extraAccount]);
     expect(payload.existing_year_end_close_journals).toEqual([]);
     expect(docNumbers(payload)).toContain("YEC-RESULT-2025");
   });

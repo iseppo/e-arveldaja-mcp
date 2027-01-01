@@ -29,7 +29,7 @@ import {
   saveAnnualReportAccountRule, describeAccountingRuleScope,
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
-import { resolveRestrictedReserveAccounts } from "../account-resolution.js";
+import { resolveRestrictedReserveAccounts, resolveShareCapitalAccount } from "../account-resolution.js";
 import { accountLabel, englishName, rowEnglishName } from "../account-names.js";
 import { classifyLiabilitySection, isCurrentAssetAccount, isNonCurrentAssetAccount, type LiabilityClass } from "../reporting/balance-sheet-sections.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
@@ -37,11 +37,12 @@ import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCit
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord, StoredExecutionPlan } from "../plan-store.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
-import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
+import { isOpeningBalanceJournal, journalsWithoutPostings, journalsWithoutPostingsWarnings, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { calculateAnnualCashFlow, isAdditionalOperatingBalance, isCashFlowCashAccount, isLiabilityWorkingCapitalAccount } from "../reporting/annual-cash-flow.js";
 import { loadCashFlowEvidence } from "../reporting/cash-flow-evidence.js";
 import {
   findExistingCloseJournals,
+  findMisplacedResultEntries,
   isCloseResultEntry,
   netCredit,
   resolveCloseAccounts as resolveChartCloseAccounts,
@@ -747,6 +748,18 @@ async function analyzeYearEndClose(
     { id: ids.retainedEarnings, label: "Retained earnings account" },
     ...(reserveAmount > 0 ? [{ id: ids.reserve, label: "Reserve capital account" }] : []),
   ]);
+  // A saved rule or a custom chart selects an account; it never establishes its role.
+  const typeOf = (id: number) => accounts.find((account) => account.id === id)?.account_type_est;
+  const wrongRole = (id: number, label: string, types: string[]) => {
+    const type = typeOf(id);
+    if (type !== undefined && !types.includes(type)) accountErrors.push(`${label} ${id} is ${type}, but the closing entries need an account of type ${types.join("/")}. Nothing was written.`);
+  };
+  wrongRole(ids.calculatedResult, "Calculated result account", ["Tulud", "Kulud"]);
+  wrongRole(ids.currentYearProfit, "Current year profit account", ["Omakapital"]);
+  wrongRole(ids.retainedEarnings, "Retained earnings account", ["Omakapital"]);
+  if ([ids.retainedEarnings, resolveShareCapitalAccount(accounts), ...resolveRestrictedReserveAccounts(accounts)].includes(ids.currentYearProfit)) {
+    accountErrors.push(`Current year profit account ${ids.currentYearProfit} is the company's retained earnings, share capital or reserve account. Correct the accounting rule "Current year profit account". Nothing was written.`);
+  }
   if (reserveAmount > 0) {
     const reserve = accounts.find((account) => account.id === ids.reserve);
     // The caller's override selects a target; it never establishes its role.
@@ -794,7 +807,10 @@ async function analyzeYearEndClose(
   // is not a close — and entry B must never be derived from it.
   // A YEC-RESULT-YYYY moved to another day is still this year's entry 1
   // (measured against 2970 like the others), but never a correct one.
-  const resultJournals = [...resolveResultEntries(allJournals, year, period, ids, netProfit, existing), ...existing.misdatedResult];
+  const numberedOrOnDate = [...resolveResultEntries(allJournals, year, period, ids, netProfit, existing), ...existing.misdatedResult];
+  const misplacedResult = numberedOrOnDate.length > 0 ? []
+    : findMisplacedResultEntries(allJournals, year, period, nextPeriodEnd, ids, netProfit, openProfitAndLoss);
+  const resultJournals = [...numberedOrOnDate, ...misplacedResult];
   const resultEntryBooked = resultJournals.length > 0;
   const bookedResult = netCredit(resultJournals, ids.currentYearProfit);
   // A YEC-RESULT-YYYY found by number alone must still post only 9000 ↔ 2970;
@@ -803,11 +819,17 @@ async function analyzeYearEndClose(
   // A misdated entry is a mismatch too, but its amount warning is suppressed
   // when only the date is wrong: the date warning below names the problem.
   const resultAmountOrShapeWrong = !eurosWithinTolerance(bookedResult, netProfit, 0) || malformedResultJournals.length > 0;
-  const resultEntryMismatch = resultEntryBooked && (resultAmountOrShapeWrong || existing.misdatedResult.length > 0);
+  const resultEntryMismatch = resultEntryBooked && (resultAmountOrShapeWrong || existing.misdatedResult.length > 0 || misplacedResult.length > 0);
   for (const journal of existing.misdatedResult) {
     const reason = `Journal ${journal.id} carries ${yearEndResultDocumentNumber(year)} but is dated ${journal.effective_date} instead of ${to}.`;
     blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
     warnings.push(`${reason} Re-date it to ${to} (or delete it) and run prepare_year_end_close again.`);
+  }
+  for (const journal of misplacedResult) {
+    const reason = `Journal ${journal.id} dated ${journal.effective_date} already moves ${netCredit([journal], ids.currentYearProfit)} EUR from ${ids.calculatedResult} to ${ids.currentYearProfit}. ` +
+      `It may be the ${year} result entry, so no second one is proposed.`;
+    blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
+    warnings.push(`${reason} Check which year it closes. If it is the ${year} entry, re-date it to ${to}; then run prepare_year_end_close again.`);
   }
   // What entry A put (or will put) on 2970 is what entry B must move on.
   const expectedTransfer = resultEntryBooked ? bookedResult : netProfit;
@@ -976,6 +998,13 @@ async function analyzeYearEndClose(
     transferProposal.warnings = [
       `Not booked by execute_year_end_close unless allow_additional_transfer=true: a smaller ${year} transfer already exists on ${onTransferDate}; only the remainder is proposed.`,
     ];
+  }
+  const emptyJournalWarnings = journalsWithoutPostingsWarnings(allJournals, undefined, to);
+  warnings.push(...emptyJournalWarnings);
+  for (const proposal of emptyJournalWarnings.length > 0 ? [resultProposal, transferProposal] : []) {
+    if (!proposal) continue;
+    proposal.auto_executable = false;
+    blockedEntries.push({ document_number: proposal.document_number, reason: emptyJournalWarnings[0]!, resolution: "manual_review" });
   }
   const accrualReview = buildAccrualReview(yearEndBalances, accountsById, unresolvedItems);
 
@@ -1391,7 +1420,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   const cashAccountIds = new Set(accounts.filter(isCashFlowCashAccount).map(account => account.id));
   const currentYearProfitAccountId = closeAccounts.currentYearProfit;
   const calculatedResultAccountId = closeAccounts.calculatedResult;
-  const warnings: string[] = [];
+  const emptyJournals = journalsWithoutPostings(allJournals, undefined, to);
+  const warnings = journalsWithoutPostingsWarnings(allJournals, undefined, to);
   const unresolved = buildUnresolvedItems(from, to, allJournals, allTransactions, allSales, allPurchases);
   const earlierUnresolved = buildUnresolvedItems("0001-01-01", priorTo, allJournals, allTransactions, allSales, allPurchases);
   const emtaFindings = detectEmtaCitDoubleExpense({
@@ -1921,7 +1951,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     period,
     opening_balance_status: opening === null ? "not_present" : openingBalanceApiIncomplete ? "incomplete" : "complete",
     opening_balance_source: opening?.source ?? null,
-    balance_scope: openingBalanceApiIncomplete
+    balance_scope: openingBalanceApiIncomplete || emptyJournals.length > 0
       ? "journal_api_visible_entries_only"
       : "complete_balance",
     framework: {

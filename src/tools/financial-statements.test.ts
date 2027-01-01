@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice } from "../types/api.js";
 import type { ApiContext } from "./crud-tools.js";
-import { computeAllBalances, gatherMonthEndScan, loadMonthEndScan, monthEndSummary, monthEndWarnings, registerFinancialStatementTools, type MonthEndChecklistExtras } from "./financial-statements.js";
+import { computeAllBalances, computeBalanceSheetReport, computeProfitAndLossReport, computeTrialBalanceReport, gatherMonthEndScan, loadMonthEndScan, monthEndSummary, monthEndWarnings, registerFinancialStatementTools, type MonthEndChecklistExtras } from "./financial-statements.js";
 import { parseMcpResponse, parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { makeAccount, makePosting, makeJournal } from "../__fixtures__/accounting.js";
 import { clearRuntimeCaches } from "../cache-control.js";
@@ -415,6 +415,16 @@ describe("opening balance folding", () => {
     expect(payload.warnings).not.toEqual(
       expect.arrayContaining([expect.stringContaining("Opening balances are not captured")]),
     );
+  });
+
+  it("names a registered journal without posting rows in every statement", async () => {
+    const journals = [makeJournal("2026-01-10", [{ ...makePosting(1020, "D", 5), is_deleted: true }], { id: 77 })];
+    const api = { readonly: { getAccounts: async () => [] }, journals: { listAllWithPostings: async () => journals } } as unknown as ApiContext;
+    for (const report of [await computeTrialBalanceReport(api), await computeBalanceSheetReport(api, "2026-12-31"),
+      await computeProfitAndLossReport(api, "2026-01-01", "2026-12-31")]) {
+      expect(report.warnings.join(" ")).toContain("Registered journal(s) 77 have no posting rows");
+    }
+    expect((await computeProfitAndLossReport(api, "2026-02-01", "2026-12-31")).warnings).toEqual([]);
   });
 
   it("leaves compute_balance_sheet unchanged without API INITIAL", async () => {

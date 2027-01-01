@@ -142,6 +142,7 @@ export function calculateAnnualCashFlow(input: Input) {
     }
     baseRaw+=sum(combine(slices));
     if (!cashPs.length) {
+      if(!ps.length) issues.push({journal_id:j.id??null,reason:"registered_journal_without_postings"});
       if(Math.abs(ps.reduce((s,p)=>s+signed(p),0))>0.000001) issues.push({journal_id:j.id??null,reason:"unbalanced_noncash_journal"});
       else adjust(j,slices,"non_cash","noncash_journal_bridge");
       continue;
