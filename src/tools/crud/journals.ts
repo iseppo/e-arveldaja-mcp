@@ -489,7 +489,8 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
       const isSourceRefShaped = /^[A-Za-z][\w-]*:/.test(params.document_number ?? "");
       if (params.document_number && isSourceRefShaped) {
         try {
-          const existingJournals = await api.journals.listAll();
+          // Advisory only, after the write: an incremental refresh is enough.
+          const existingJournals = await api.journals.listAll({ reportOnly: true });
           const priorLive = existingJournals.find(j =>
             j.is_deleted !== true &&
             j.id !== result.created_object_id &&

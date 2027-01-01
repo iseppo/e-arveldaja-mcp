@@ -15,7 +15,7 @@ import { todayInTallinn } from "../local-date.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import type { YearLedger } from "./year-check/types.js";
 import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
-import { detailEvidence, recallDetail, rememberDetail } from "./verified-details.js";
+import { detailEvidence, paymentEvidence, paymentKey, recallDetail, rememberDetail } from "./verified-details.js";
 import { getBundleRecordIdentity } from "../accounting-rules.js";
 import { balanceBatch, balanceSession, offerDocumentSnapshot, pauseBalance, storeDetail, waitForBalance, type BalanceRead } from "./cutoff-session.js";
 export type { BalanceRead, BalanceProgress } from "./cutoff-session.js";
@@ -140,10 +140,10 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
   const candidates = offsetCandidates(journals, [...(sales ?? []), ...(purchases ?? [])]).filter(inv => inv.settlements == null);
   const total = need.length + candidates.length;
   const identity = getBundleRecordIdentity().stableIdentity;
-  const registrations = indexBy(journals.filter(j => j.registered && !j.is_deleted && j.operation_type === "TRANSACTION"), j => j.operations_id);
+  const ofPayment = paymentEvidence(identity, journals);
   const settlements = indexBy(journals.filter(j => j.registered && !j.is_deleted && j.operation_type === "SETTLEMENT"), j => j.clients_id ?? undefined);
   const sources = [
-    ...need.map(tx => ({ key: "payment/" + tx.id, evidence: detailEvidence(identity, tx, registrations.get(tx.id!)) })),
+    ...need.map(tx => ({ key: paymentKey(tx), evidence: ofPayment(tx) })),
     ...candidates.map(inv => ({ key: ("sale_invoice_type" in inv ? "sale/" : "purchase/") + inv.id,
       evidence: detailEvidence(identity, inv, settlements.get(inv.clients_id)) })),
   ];

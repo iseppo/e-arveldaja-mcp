@@ -197,6 +197,15 @@ describe("findDuplicatePostingsInJournals", () => {
 });
 
 describe("findDuplicateBankPostings", () => {
+  it("reads only the matching window before a write, and the reusable whole list for a preview", async () => {
+    const listAllWithPostings = vi.fn().mockResolvedValue([]);
+    const api = { journals: { listAllWithPostings } };
+    await findDuplicateBankPostings(api, { ...baseCandidate, date: "2026-03-01" }, { windowDays: 3 });
+    expect(listAllWithPostings).toHaveBeenLastCalledWith({ start_date: "2026-02-26", end_date: "2026-03-04" });
+    await findDuplicateBankPostings(api, baseCandidate, { reportOnly: true });
+    expect(listAllWithPostings).toHaveBeenLastCalledWith(undefined, { reportOnly: true });
+  });
+
   it("degrades gracefully (does not throw) when listAllWithPostings rejects, e.g. past the 200-page cap", async () => {
     const api = {
       journals: {

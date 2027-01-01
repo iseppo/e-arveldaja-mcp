@@ -20,6 +20,7 @@ import { wrapMissingDocuments } from "../tools/document-audit.js";
 import { documentPageSchema } from "../tools/financial-statements.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { isInterimBalanceRead } from "../reporting/cutoff-session.js";
+import { isYearCheckPage } from "../reporting/year-check/loader.js";
 import { forgetVerifiedDetails } from "../reporting/verified-details.js";
 import type {
   AccountingReportResult,
@@ -368,7 +369,8 @@ export function registerRunAccountingReportTool(
       // refreshing one company's report must not drop the other companies' caches.
       // A continuation that only reports progress keeps the lists it has just
       // read. The one that finishes the check refreshes them and compares.
-      const refresh = args.fresh || args.coverage === "complete" || (balanceRead && !isInterimBalanceRead(args.balance_handle));
+      const refresh = args.fresh || (args.coverage === "complete" &&
+        !isYearCheckPage({ coverage: args.coverage, coverageHandle: args.coverage_handle, readPage: !!evidence || args.offset !== undefined })) || (balanceRead && !isInterimBalanceRead(args.balance_handle));
       if (args.fresh) forgetVerifiedDetails();
       const activeConnectionIndex = refresh ? options.getActiveConnectionIndex?.() : undefined;
       const cacheClear = refresh

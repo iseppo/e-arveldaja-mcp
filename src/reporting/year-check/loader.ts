@@ -10,10 +10,11 @@ import { isSetupModeError } from "../../server/setup-mode.js";
 import { isStrictDate } from "../../strict-date.js";
 import { readStatementBalances } from "../../statement-balance-store.js";
 import type { ApiContext } from "../../tools/crud-tools.js";
-import type { Account, Journal } from "../../types/api.js";
+import type { Account, Journal, Transaction } from "../../types/api.js";
 import { resolveCloseAccounts } from "../../year-end-closing-journal.js";
 import { detailGetLimit, fingerprint, purchaseDetailLimit, runYearCheck, unavailable, type YearCheckResult } from "./report.js";
 import { attachAnnualReview, type AnnualReviewInput } from "../annual-review.js";
+import { paymentEvidence, paymentKey, recallDetail, rememberDetail } from "../verified-details.js";
 import { annualInvoiceBalances, matchingControlTransactions, mergeControlTransaction, offsetCandidates, verifiedOffsets } from "../invoice-cutoff.js";
 import { detailCounts, mergeJournal, mergePurchase, purchaseWindows, updateStatus,
   type DetailCoverage, type DetailFailure, type DetailRows, type ReadSession } from "./detail-coverage.js";
@@ -115,6 +116,20 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
     for (const row of purchaseOffsets) Object.assign(row, session.purchases.loaded.get(row.id!));
   }
   const tx = matchingControlTransactions(data.accounts, data.journals, data.sales, data.purchases, data.transactions ?? [], true);
+  // Month-end and aging verify the same payments in the same way.
+  const evidence = paymentEvidence(getBundleRecordIdentity().stableIdentity, data.journals);
+  const proofs = new Map(complete ? tx.map(t => [t.id!, evidence(t)] as const) : []);
+  for (const t of proofs.size ? tx : []) {
+    if (t.items?.length || session.transactions.loaded.has(t.id!)) continue;
+    const items = recallDetail<NonNullable<Transaction["items"]>>(api.transactions, paymentKey(t), proofs.get(t.id!));
+    if (!items) continue;
+    const value = { ...t, items };
+    const bytes = Buffer.byteLength(JSON.stringify(value));
+    if (session.bytes + bytes > maxSessionBytes) break;
+    session.bytes += bytes;
+    session.transactions.loaded.set(t.id!, value);
+    session.transactions.failed.delete(t.id!);
+  }
   const missingTx = tx.filter(t => !t.items?.length && !session.transactions.loaded.has(t.id!));
   if (saleOffsets.length) {
     // Reserve room for transactions so repeated invoice failures cannot
@@ -143,7 +158,11 @@ async function supplement(api: ApiContext, data: YearLedger, coverage: DetailCov
   if (data.transactions) {
     await fetchBatch(session, session.transactions, missingTx, reads,
       !complete || page || limited ? 0 : reads?.per_source_limit ?? detailGetLimit,
-      id => api.transactions.get(id), (header, detail) => mergeControlTransaction(header, detail) ?? "mismatch");
+      id => api.transactions.get(id), (header, detail) => {
+        const match = mergeControlTransaction(header, detail);
+        if (match) rememberDetail(api.transactions, paymentKey(header), proofs.get(header.id!), match.items);
+        return match ?? "mismatch";
+      });
     coverage.sources.transactions = detailCounts(tx, session.transactions, t => !!t.items?.length);
     data.transactions = data.transactions.map(t => session.transactions.loaded.get(t.id!) ?? t);
   }
@@ -202,6 +221,10 @@ function ledgerGap(accounts: Account[], journals: Journal[]): string | undefined
 }
 
 /** The shared reader fills in missing postings only when the list omits them. */
+export function isYearCheckPage(input: { coverage?: string; coverageHandle?: string; readPage?: boolean }): boolean {
+  return !!(input.coverage === "complete" && input.coverageHandle && input.readPage);
+}
+
 export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, enableSales: boolean,
   date?: string): Promise<YearCheckResult> {
   const asOf = date ?? todayInTallinn();
@@ -209,11 +232,18 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
   const complete = input.coverage === "complete";
   const coverage: DetailCoverage = { mode: complete ? "complete" : "sample", status: "incomplete", sources: {} };
   let journalGap: string | undefined;
+  // A page shows a check that is already under way and cannot complete it, so
+  // an incremental refresh is enough there. Every other call reads full lists:
+  // a changed attachment may not be returned by modified_since.
+  const pageOnly = isYearCheckPage(input);
+  if (complete && !pageOnly) {
+    api.journals.invalidateListCache?.();
+    api.transactions.invalidateListCache?.();
+  }
+  const list = complete ? [{ reportOnly: true }] : [];
   const [accounts, rows, dimensions, clients, info, sales, purchases, transactions, banks] = await Promise.all([
     read(() => api.readonly.getAccounts()),
-    // As in document-audit, use the regular list. A changed attachment may
-    // not be returned by an incremental modified_since refresh.
-    complete ? read(() => api.journals.listAll()) : read(() => api.journals.listAllWithPostings(undefined, { maxDetailReads: detailGetLimit })
+    complete ? read(() => api.journals.listAll(...list)) : read(() => api.journals.listAllWithPostings(undefined, { maxDetailReads: detailGetLimit })
       .catch(error => {
         if (error instanceof JournalDetailLimitError) {
           journalGap = `Kanderidade lugemiseks kuluks ${error.needed} lisapäringut. Piir on ${error.limit}.`;
@@ -222,7 +252,7 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
       })),
     read(() => api.readonly.getAccountDimensions()), read(() => api.clients.listAll()),
     read(() => api.readonly.getInvoiceInfo()), enableSales ? read(() => api.saleInvoices.listAll()) : null,
-    read(() => api.purchaseInvoices.listAll()), read(() => api.transactions.listAll()),
+    read(() => api.purchaseInvoices.listAll()), read(() => api.transactions.listAll(...list)),
     read(() => api.readonly.getBankAccounts()),
   ]);
   const chart = ordered(accounts);
@@ -260,7 +290,7 @@ export async function loadYearCheck(api: ApiContext, input: YearCheckOptions, en
   const source = complete ? fingerprint({ company: getBundleRecordIdentity().stableIdentity, info, asOf, year,
     period: input.period, approved: input.approved, assetThreshold: input.assetThreshold, vatHistory: input.vatHistory,
     saved, statements, statementGap, chart, all, enableSales, profitAccountRule, profitRuleGap, ...lists }) : "";
-  const page = !!(complete && input.coverageHandle && input.readPage);
+  const page = pageOnly;
   const session = input.coverageHandle ? sessions.get(input.coverageHandle) : startSession(source);
   const now = performance.now();
   if (!session || session.expires <= now || session.fingerprint !== source) {

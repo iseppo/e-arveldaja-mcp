@@ -296,6 +296,35 @@ describe("run_accounting_report façade", () => {
         expect(last.value.balance_progress).toBeUndefined();
       } finally { await s.close(); }
     });
+    it("uses the verified payments in the year check and reads its pages without new full lists", async () => {
+      const s = await connect();
+      try {
+        await s.finish(may);
+        const args = { report: "year_check", year: 2022, coverage: "complete" };
+        const first = await s.call(args);
+        expect(first.details).toEqual([]);
+        expect(first.lists).toBeGreaterThanOrEqual(3);
+        const { coverage_handle } = first.value.coverage;
+        const page = await s.call({ ...args, coverage_handle, offset: 0 });
+        expect(page).toMatchObject({ lists: 0, details: [] });
+        expect(page.value.coverage.status).toBe(first.value.coverage.status);
+        // Continuing without a page is a real pass over the lists again.
+        expect((await s.call({ ...args, coverage_handle })).lists).toBeGreaterThanOrEqual(3);
+      } finally { await s.close(); }
+    });
+    it("shares payments verified by the year check with month_end, and never one confirmed anew", async () => {
+      const s = await connect();
+      try {
+        const args = { report: "year_check", year: 2022, coverage: "complete" };
+        let step = await s.call(args);
+        for (let n = 0; n < 5 && step.details.length; n++) {
+          step = await s.call({ ...args, coverage_handle: step.value.coverage.coverage_handle });
+        }
+        const at = s.lists["/journals"].findIndex(j => j.id === s.headers[9].id + 1000);
+        s.lists["/journals"][at] = s.payment(s.headers[9]);
+        expect(await s.finish(may)).toMatchObject({ total: 1, details: ["/transactions/" + s.headers[9].id] });
+      } finally { await s.close(); }
+    });
     it("does not finish a check when a row changed while it was in progress", async () => {
       const s = await connect();
       try {

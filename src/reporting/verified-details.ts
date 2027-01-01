@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
 import type { ApiContext } from "../tools/crud/shared.js";
-import type { Journal } from "../types/api.js";
+import type { Journal, Transaction } from "../types/api.js";
 
 // Verified payment allocations and settlement links, kept between reports so
 // that the next month does not read every payment again. Lists never carry
@@ -28,6 +28,19 @@ export function detailEvidence(identity: string, row: object, journals: readonly
   for (const text of journals.map(j => canonicalPlanJson(j)).sort()) hash.update("\n" + text);
   return hash.digest("hex");
 }
+
+/** Evidence of a payment's allocations: its own row and its registration journals. */
+export function paymentEvidence(identity: string, journals: readonly Journal[]): (tx: Transaction) => string | undefined {
+  const registrations = new Map<number, Journal[]>();
+  for (const j of journals) {
+    if (!j.registered || j.is_deleted || j.operation_type !== "TRANSACTION" || j.operations_id == null) continue;
+    const rows = registrations.get(j.operations_id);
+    if (rows) rows.push(j); else registrations.set(j.operations_id, [j]);
+  }
+  return tx => detailEvidence(identity, tx, registrations.get(tx.id!));
+}
+
+export const paymentKey = (tx: Transaction) => "payment/" + tx.id;
 
 export function recallDetail<T>(connection: ApiContext["transactions"], key: string, evidence: string | undefined): T | undefined {
   const row = evidence && memories.get(connection)?.rows.get(key);

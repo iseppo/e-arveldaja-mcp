@@ -239,21 +239,21 @@ describe("month-end document review", () => {
   });
 
   it("collects one line per missing source across pages, refuses changed evidence or a different company", () => {
-    const purchases = Array.from({ length: 22 }, (_,i) => purchase(600 + i));
+    const purchases = Array.from({ length: 62 }, (_,i) => purchase(600 + i));
     const first = review({ purchases });
     const source = first.source;
     const offset = first.next_offset;
     const second = review({ purchases: [...purchases].reverse(), source, offset });
     const third = review({ purchases, source, offset: second.next_offset });
-    expect(first.next_offset).toBe(10);
-    expect(second.next_offset).toBe(20);
+    expect(first.next_offset).toBe(30);
+    expect(second.next_offset).toBe(60);
     expect(third.next_offset).toBeUndefined();
     const lines = [first, second, third].flatMap(p => p.request_draft!.text.split("\n").slice(1));
-    expect(lines).toHaveLength(22);
-    expect(new Set(lines).size).toBe(22);
+    expect(lines).toHaveLength(62);
+    expect(new Set(lines).size).toBe(62);
     const restart = { complete: false, restart_required: true, request_draft: null, items: [] };
     expect(review({ purchases, offset })).toMatchObject(restart);
-    expect(review({ purchases, offset: 11, source })).toMatchObject(restart);
+    expect(review({ purchases, offset: 31, source })).toMatchObject(restart);
     expect(review({ purchases, offset, source, enableSales: true })).toMatchObject(restart);
     expect(review({ purchases: [purchase(600, { clients_id: 999 }), ...purchases.slice(1)], offset, source })).toMatchObject(restart);
     const identity = vi.spyOn(rules, "getBundleRecordIdentity").mockReturnValue({ stableIdentity: "second", acceptedIdentities: [], connectionCount: 2 });

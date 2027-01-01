@@ -837,7 +837,7 @@ export function registerFinancialStatementTools(
     async ({ date_from, date_to, fresh }) => {
       const dateError = validateOptionalStrictDateRange("date_from", date_from, "date_to", date_to);
       if (dateError) return toolError({ error: dateError, category: "invalid_date" });
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
+      const cacheClear = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const report = await computeTrialBalanceReport(api, date_from, date_to);
 
       return {
@@ -867,7 +867,7 @@ export function registerFinancialStatementTools(
     async ({ date_to, fresh }) => {
       const dateError = validateOptionalStrictDate("date_to", date_to);
       if (dateError) return toolError({ error: dateError, category: "invalid_date" });
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
+      const cacheClear = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const report = await computeBalanceSheetReport(api, date_to);
 
       return {
@@ -900,7 +900,7 @@ export function registerFinancialStatementTools(
     async ({ date_from, date_to, fresh }) => {
       const dateError = validateOptionalStrictDateRange("date_from", date_from, "date_to", date_to);
       if (dateError) return toolError({ error: dateError, category: "invalid_date" });
-      const cacheClear = fresh ? clearRuntimeCaches() : undefined;
+      const cacheClear = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const report = await computeProfitAndLossReport(api, date_from, date_to);
 
       return {
