@@ -176,6 +176,26 @@ describe("a transfer booked elsewhere while the approved plan runs", () => {
     expect([out, inn].map(id => w.ledger.transactions.get(id)!.status)).toEqual(["PROJECT", "CONFIRMED"]);
   });
 
+  it("the check under the lock reads the journals again only for the first transfer of the run", async () => {
+    const w = setup();
+    for (const [date, amount] of [[DAY, 500], [addDays(DAY, 1), 700]] as const) {
+      await w.row(LHV_A, LHV_B, -amount, { date });
+      await w.row(LHV_B, LHV_A, amount, { date });
+    }
+    const dry = await w.dry();
+    expect(dry.matched_pairs).toBe(2);
+    const ranged: string[] = [];
+    const get = w.ledger.client.get.bind(w.ledger.client);
+    w.ledger.client.get = ((path: string, params?: Record<string, string | number>) => {
+      if (path === "/journals" && params?.start_date) ranged.push(String(params.start_date));
+      return get(path, params);
+    }) as typeof w.ledger.client.get;
+    await w.world.recon({ execute: true, plan_handle: dry.plan_handle });
+    expect(w.booked(LHV_A, LHV_B)).toEqual([-1200, 1200]);
+    // Before each delete, before the second confirm, and once under the lock of the first.
+    expect(ranged).toHaveLength(4);
+  });
+
   it("the plan and the manual confirm started together book the transfer once", async () => {
     const { w, inn, plan_handle } = await pairPlan();
     await Promise.all([w.world.recon({ execute: true, plan_handle }), w.confirmTool(inn, LHV_A, 500)]);
