@@ -1,7 +1,8 @@
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "fs";
 import { rm } from "fs/promises";
 import { join } from "path";
 import { tmpdir } from "os";
+import { pathToFileURL } from "url";
 import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport, getDefaultEnvironment } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -11,9 +12,11 @@ import { parseMcpResponse } from "../__fixtures__/mcp-response.js";
 const RUN_LIVE_INTEGRATION = process.env.EARVELDAJA_INTEGRATION_TEST === "true";
 const DIST_ENTRYPOINT = join(process.cwd(), "dist", "index.js");
 const WITH_AUDIT_ROOT = join(process.cwd(), "src", "__integration__", "with-audit-root.mjs");
+const OFFLINE_FETCH = pathToFileURL(join(process.cwd(), "src", "__integration__", "offline-fetch.mjs")).href;
 // The built server does not inherit Vitest's module mocks. Its cwd must match
 // the per-file temporary root used by the in-process audit writer.
 const TEST_CWD = tmpdir();
+const OFFLINE_FETCH_LOG = join(TEST_CWD, "offline-requests.log");
 const TEST_AUDIT_CONNECTION = "integration-session-log-test";
 const TEST_AUDIT_LABEL = "Integration Session Label";
 
@@ -38,12 +41,13 @@ function buildTransportEnv(
   };
 }
 
-function createTransport(options: { env?: Record<string, string>; cwd?: string; credentialsCwd?: string }): StdioClientTransport {
+function createTransport(options: { env?: Record<string, string>; cwd?: string; credentialsCwd?: string; liveApi?: boolean }): StdioClientTransport {
+  const entrypoint = options.credentialsCwd ? [WITH_AUDIT_ROOT, options.credentialsCwd] : [DIST_ENTRYPOINT];
   return new StdioClientTransport({
     command: "node",
-    args: options.credentialsCwd ? [WITH_AUDIT_ROOT, options.credentialsCwd] : [DIST_ENTRYPOINT],
+    args: options.liveApi ? entrypoint : ["--import", OFFLINE_FETCH, ...entrypoint],
     cwd: options.cwd ?? TEST_CWD,
-    env: options.env ?? buildTransportEnv(),
+    env: { ...(options.env ?? buildTransportEnv()), ...(options.liveApi ? {} : { OFFLINE_FETCH_LOG }) },
   });
 }
 
@@ -246,6 +250,8 @@ describe("MCP Server Integration", () => {
     expect(text).not.toContain("2026-03-25 23:30:00");
     expect(text).toContain("#101");
     expect(text).not.toContain("#102");
+    // The hidden company-name lookup went to the offline answer, and nothing else was sent.
+    expect(readFileSync(OFFLINE_FETCH_LOG, "utf8")).toBe("GET https://demo-rmp-api.rik.ee/v1/invoice_info\n");
   });
 
   it("get_session_log reads by audit-log label and explicit raw connection selector", async () => {
@@ -583,7 +589,7 @@ describe.skipIf(!RUN_LIVE_INTEGRATION)("Live API MCP Integration", () => {
   let transport: StdioClientTransport;
 
   beforeAll(async () => {
-    transport = createTransport({ credentialsCwd: process.cwd() });
+    transport = createTransport({ credentialsCwd: process.cwd(), liveApi: true });
     client = new Client({ name: "integration-test-live", version: "1.0.0" });
     await client.connect(transport);
   });
