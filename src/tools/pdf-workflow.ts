@@ -938,8 +938,9 @@ export function registerCreatePurchaseInvoiceFromPdfTool(server: McpServer, api:
       // the EARLIEST moment (before this receipt becomes a fresh invoice), so no
       // cleanup is ever needed. Runs BEFORE any invoice/document mutation.
       // EUR figure: the actual settled EUR gross when known, else the nominal
-      // gross only for an EUR-native invoice — never a guessed conversion.
-      const grossAmountEur = currencyCode === "EUR" ? totalsPreview.gross : params.base_gross_price;
+      // gross only for an EUR-native invoice, or the gross at the invoice's own
+      // rate (the one that is booked) — never a guessed conversion.
+      const grossAmountEur = currencyCode === "EUR" ? totalsPreview.gross : params.base_gross_price ?? totalsPreview.base?.gross;
       // Uncached: a bank posting booked elsewhere within the 120 s journal
       // cache window must still be seen (block_on_duplicate gates the write).
       api.journals.invalidateListCache();
