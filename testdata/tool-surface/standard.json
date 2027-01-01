@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 269183,
-    "descriptionsBytes": 32491,
-    "inputSchemasBytes": 204383,
+    "toolsListBytes": 269441,
+    "descriptionsBytes": 32684,
+    "inputSchemasBytes": 204448,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -1580,7 +1580,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a bank transaction by providing distribution rows. If the transaction has no clients_id (common for CAMT imports), pass clients_id — otherwise the API rejects with 'buyer or supplier is missing'. A clients_id that differs from the client already on the transaction is refused unless replace_client is true. For invoice distributions, clients_id is auto-resolved from the invoice. A transaction whose client differs from the linked invoice's client is refused (linked_invoice_client_mismatch) because the journal takes its client from the transaction; approve the swap with reassign_client_to_invoice. The second bank row of an own transfer that a journal already books is refused (possible_duplicate_posting). After an invoice-linked confirm the resulting registration journal is re-read and checked against the invoice client and both postings.",
+      "description": "Confirm a bank transaction by providing distribution rows. If the transaction has no clients_id (common for CAMT imports), pass clients_id — otherwise the API rejects with 'buyer or supplier is missing'. A clients_id that differs from the client already on the transaction is refused unless replace_client is true. For invoice distributions, clients_id is auto-resolved from the invoice. A transaction whose client differs from the linked invoice's client is refused (linked_invoice_client_mismatch) because the journal takes its client from the transaction; approve the swap with reassign_client_to_invoice. The second bank row of an own transfer is refused (possible_duplicate_posting) when a journal up to 3 days away books the same amount; 4-7 days away, or a fee or exchange-rate difference, only warns after booking: use reconcile_inter_account_transfers or block_on_duplicate: true to check those first. After an invoice-linked confirm the resulting registration journal is re-read and checked against the invoice client and both postings.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1599,7 +1599,7 @@
             "type": "array"
           },
           "block_on_duplicate": {
-            "description": "Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the transfer's second row is refused, weaker matches warn).",
+            "description": "Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the same amount within 3 days is refused; a journal 4-7 days away or a fee or exchange-rate difference warns after booking).",
             "type": "boolean"
           },
           "camt_review_digest": {

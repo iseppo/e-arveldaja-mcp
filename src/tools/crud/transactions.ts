@@ -24,7 +24,7 @@ import {
 } from "../../api/transactions.api.js";
 import { BookingGuard } from "../../booking-guard.js";
 import {
-  exchangeDifferingTransferJournals, feeDifferingTransferJournals, journalNamesAnotherRowOf, journalRegistersRowOn, journalsBookingTransfer,
+  exchangeDifferingTransferJournals, feeDifferingTransferJournals, journalNamesAnotherRowOf, journalRegistersForeignRow, journalRegistersRowOn, journalsBookingTransfer,
   journalsClaimingTransferReference, nearbyTransferJournals,
 } from "../../banking/reconciliation/inter-account-matcher.js";
 import { comparableTransactionAmount } from "../../banking/reconciliation/match-score.js";
@@ -700,7 +700,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     "A transaction whose client differs from the linked invoice's client is refused " +
     "(linked_invoice_client_mismatch) because the journal takes its client from the transaction; " +
     "approve the swap with reassign_client_to_invoice. " +
-    "The second bank row of an own transfer that a journal already books is refused (possible_duplicate_posting). After an invoice-linked confirm the resulting " +
+    "The second bank row of an own transfer is refused (possible_duplicate_posting) when a journal up to 3 days away books the same amount; " +
+    "4-7 days away, or a fee or exchange-rate difference, only warns after booking: use reconcile_inter_account_transfers or block_on_duplicate: true to check those first. After an invoice-linked confirm the resulting " +
     "registration journal is re-read and checked against the invoice client and both postings.",
     {
     id: coerceId.describe("Transaction ID"),
@@ -719,7 +720,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       "is refused, because the journal's client comes from the transaction and the receivable/payable leg would land " +
       "in the payer's sub-ledger. bank_account_name (the real payer's name) is never changed."
     ),
-    block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the transfer's second row is refused, weaker matches warn)."),
+    block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the same amount within 3 days is refused; a journal 4-7 days away or a fee or exchange-rate difference warns after booking)."),
     acknowledged_duplicate_journal_ids: z.array(coerceId).min(1).optional().describe(
       "Only after the refusal of a transfer's second row, and only when the owner compared every journal it lists with the bank statements and says this row is another transfer: " +
       "those journal IDs, all of them. A journal found later refuses again.",
@@ -844,6 +845,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
         let directionProven = true;
         let needsCamtReview = false;
         let readFailed = false;
+        let exchangeUnresolved = false;
         try {
           // The check gates the confirm: read live, not a cached snapshot, but only the days it compares.
           // No read below is an unfiltered report read, so none of them uses the saved lists kept for reports.
@@ -930,6 +932,8 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             // A bank row can only show that a journal books another movement: unread rows release nothing.
             const bankRows = await readBankRows().catch(() => {
               incomplete = true;
+              // Only the unread rows could show that one side was in another currency.
+              exchangeUnresolved = exchangeCandidates(() => true, () => false).length > 0;
               interAccountWarnings.push("The bank rows could not be read, so the journals found may belong to other rows.");
               return [];
             });
@@ -944,9 +948,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             feeJournalIds = [...new Set(feeCandidates(registersOwnRow))].sort((a, b) => a - b);
             const listed = new Set([...existingJournalIds, ...suspects.map(s => s.journal_id)]);
             nearbyJournalIds = [...new Set(ownAmountCandidates(registersOwnRow))].filter(id => !listed.has(id));
-            const inForeignCurrency = (journal: Journal) => journal.operation_type === "TRANSACTION" &&
-              (bankRows.find(row => row.id === journal.operations_id)?.cl_currencies_id ?? "EUR").toUpperCase() !== "EUR";
-            exchangeJournalIds = [...new Set(exchangeCandidates(inForeignCurrency, registersOwnRow))]
+            exchangeJournalIds = [...new Set(exchangeCandidates(journalRegistersForeignRow(bankRows), registersOwnRow))]
               .filter(id => !listed.has(id) && !bookedJournalIds.includes(id) && !feeJournalIds.includes(id));
           }
         } catch {
@@ -967,6 +969,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           });
         }
         if (camt_review_digest ? incomplete : readFailed && !needsCamtReview) return scanUnavailable();
+        if (block_on_duplicate === true && exchangeUnresolved) return scanUnavailable();
         if (bookedJournalIds.length > 0 && !needsCamtReview) {
           const acknowledged = new Set(acknowledged_duplicate_journal_ids);
           if (bookedJournalIds.some(journalId => !acknowledged.has(journalId))) {

@@ -307,6 +307,17 @@ describe("one side in another currency", () => {
     expect(answer.exchange_differing_journal_ids).toEqual(first.exchange_differing_journal_ids);
   });
 
+  it("block_on_duplicate books nothing when the bank rows that could show the other currency cannot be read", async () => {
+    const w = world();
+    await w.confirm(await w.row(WISE, 100, DAY, { usdRate: 1.0821 }), [{ dim: LHV, amount: 92.41 }]);
+    const eur = await w.row(LHV, -92.45);
+    w.ledger.faults.push({ method: "GET", path: "/transactions", status: "timeout" });
+    expect(await w.confirm(eur, [{ dim: WISE, amount: 92.45 }], { block_on_duplicate: true }))
+      .toMatchObject({ category: "duplicate_scan_unavailable", mutation_occurred: false });
+    expect(w.status(eur)).toBe("PROJECT");
+    expect((await w.confirm(eur, [{ dim: WISE, amount: 92.45 }], { block_on_duplicate: true })).category).toBe("possible_duplicate_posting");
+  });
+
   it("block_on_duplicate refuses it, as every weaker match", async () => {
     const { w, usd, eur, journal } = await usdLeg(1.0821);
     expect(await w.confirm(usd, [{ dim: LHV, amount: eur }], { block_on_duplicate: true }))
