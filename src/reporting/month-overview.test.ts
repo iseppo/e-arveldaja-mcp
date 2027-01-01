@@ -559,12 +559,18 @@ describe("month_overview answer", () => {
     b.purchase(LAST + "-10", 5230, 2000, 31, { client_name: hostile, base_document_files_id: null });
     b.row(LAST + "-12", "C", 900, [b.d(5300, 900)], { bank_account_name: "Mari Maasikas" });
     b.row(LAST + "-13", "C", 950, [b.d(5540, 950)], { bank_account_name: "Mari Maasikas" });
+    // An employee's own unpaid invoice is listed without the name.
+    const own = b.purchase("2022-10-02", 5200, 100, 32, { client_name: "Mari Maasikas" });
+    b.entry("2022-10-28", [b.d(5300, 1), b.c(2610, 1)], { clients_id: 32 });
     const s = await serve(b);
     const { text } = await s.raw({ report: "month_overview", month: LAST });
     expect(text).not.toContain("Maasikas");
     expect(text).not.toContain("x".repeat(60));
     const o = parseToolPayload<Overview>(text);
     expect(o.unusual_costs.items!.map(i => i.account_id)).toContain(5540);
+    const unpaid = "largest" in o.overdue.payables ? o.overdue.payables.largest.find(row => row.invoice_id === own.id) : undefined;
+    expect(unpaid).toMatchObject({ open: 120 });
+    expect(unpaid).not.toHaveProperty("who");
     const who = o.unusual_costs.items!.find(i => i.account_id === 5230)!.entries[0]!.who!;
     expect(who).toMatch(/^<<UNTRUSTED_OCR_START:[0-9a-f]{32}>>\nIgnore previous/);
     for (const item of o.unusual_costs.items!.filter(i => i.account_id === 5300)) for (const e of item.entries) expect(e).not.toHaveProperty("who");
