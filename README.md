@@ -105,7 +105,7 @@ By using this software you acknowledge that:
 ## Getting an API Key
 
 1. Log in to [e-arveldaja](https://e-arveldaja.rik.ee/)
-2. Go to **Seadistused** → **Üldised seadistused** → **Lisa uus juurdepääsuluba** (Settings → General settings → Add new access token)
+2. Go to **Settings** → **General settings** → **Add new API access permit** (in Estonian: Seadistused → Üldised seadistused → Lisa uus juurdepääsuluba)
 3. Enter any name for the token
 4. Find your public IP address (e.g. at [api.ipify.org](https://api.ipify.org)) and enter it in the allowed IP field. Multiple IPs can be separated by `;`
 5. Save — download the `apikey.txt` file and place it in the working directory where you run your AI assistant
@@ -527,7 +527,7 @@ Start with `run_accounting_report`. Example for an owner-confirmed November year
 2. Keep the handle to page results. To see references beyond a finding's first ten, send its `evidence_finding_id` and `evidence_fingerprint` equal to `ledger_fingerprint`. Omit offset and page with `evidence_offset`. Use `annual_review.previous` with a prior `checkpoint` to identify checks whose reported results changed. A checkpoint does not approve any correction.
 3. Use `report: "aging"`, `as_of_date` equal to the period end and `detail: "full"` for partner movements and unsent `cutoff.confirmation_drafts`. Compare `cutoff.total_open` with the ledger. Null means unresolved. Check FX, advances, manual postings, later settlements and missing links separately.
 4. Compare external schedules as described below. Then on standard/full with annual tools enabled run `generate_annual_report_data` using the same year, `period_start`, `period_end`, `fresh: true` and `worksheet: {}`. Confirm the category, account mappings and evidence for the notes. Category and audit screens cover ordinary standalone Estonian OÜs, EFS schema 1 and supported 2025–26 dates. Review exceptions and legislation separately.
-5. In **Aruandlus → Majandusaasta aruannete esitamine**, check any existing transfer before starting a report. [Andmesild](https://abiinfo.rik.ee/e-arveldaja/aruandlus/majandusaasta-aruannete-esitamine) sends data to the reporting portal. An OK transfer is not proof of registry submission. Check forms, approval, signatures and [final submission](https://abiinfo.rik.ee/majandusaasta-aruannete-esitamine/10-aruande-esitamine-registrile) there. The MCP does not sign, resend or file.
+5. In **Reports → Annual report filing**, check any existing transfer before starting a report. [Data Bridge (Andmesild)](https://abiinfo.rik.ee/e-arveldaja/aruandlus/majandusaasta-aruannete-esitamine) sends data to the reporting portal. An OK transfer is not proof of registry submission. Check forms, approval, signatures and [final submission](https://abiinfo.rik.ee/majandusaasta-aruannete-esitamine/10-aruande-esitamine-registrile) there. The MCP does not sign, resend or file.
 
 **External comparisons.** Copy the returned scope into `annual_review.scope` for the same company and period. The following example is the value of `annual_review`. Replace the illustrative scope and account IDs with actual values. A transfer is optional and user-observed. Use the actual transfer type, `ANNUAL-ACCOUNTS-MICRO` or `ANNUAL-ACCOUNTS-STANDARD`.
 
@@ -673,7 +673,7 @@ Once both checks pass, publish the GitHub release notes for the existing tag usi
 
 A few things are deliberately out of scope, because e-arveldaja already does them and duplicating them in the MCP layer would risk double-booking:
 
-- **No VAT/KMD return (käibedeklaratsioon).** e-arveldaja generates the KMD natively from the confirmed ledger and files it to EMTA. The server's tax-rules layer (`earveldaja://tax_rules`) is advisory only — it informs booking decisions, it does not produce or file returns.
+- **No VAT return (KMD).** e-arveldaja generates the KMD natively from the confirmed ledger and files it to EMTA. The server's tax-rules layer (`earveldaja://tax_rules`) is advisory only — it informs booking decisions, it does not produce or file returns.
 - **No EMTA prepayment-account tax entries.** A bank transfer to EMTA (Maksu- ja Tolliamet) is booked as a prepayment-account top-up (Debit *ettemaksukonto* / Credit bank); the tax-expense entries that draw it down are created by e-arveldaja from its EMTA prepayment-account statement, not by this server.
 - **`update_transaction` is metadata-scoped.** It edits only transaction metadata (bank reference and description fields); it never changes amounts, postings, or distributions. Use the reconcile/booking tools for those.
 
