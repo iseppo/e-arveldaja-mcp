@@ -81,7 +81,7 @@ describe("bank account binding refusal", () => {
     expect(refusal).toMatchObject({ code: "account_not_bank_bindable", account_number: "2610" });
     expect(refusal.journal_recipe).toBeUndefined();
     expect(refusal.next_action).toContain("Do not book it straight to 2610");
-    expect(refusal.next_action).toContain("\"Märgi makstuks\"");
+    expect(refusal.next_action).toContain("\"Mark as paid\" („Märgi makstuks”)");
     expect(refusal.next_action).not.toContain("create_journal");
     // Paired: another refused account keeps the recipe.
     expect(accountBindingRefusal(refused("5230"), refundRow)!.journal_recipe).toBeDefined();

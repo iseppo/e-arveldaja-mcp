@@ -165,8 +165,8 @@ function refusal(input: {
     owner_sentence_et: guidance.owner_sentence_et,
     next_action: "This is a salary payment: do not book it straight to the payroll liability " + input.account + " and do not delete the bank row. " +
       "The public API cannot link a payment to the payroll calculation, so ask the owner to do it in e-arveldaja: " +
-      "Personal → Väljamaksete arvestus, open the calculation and link the bank payment (it then shows under „Tasumised”), or, when the money went " +
-      "through another route (e.g. Wise money booked to 1360 aruandev isik), press „Tühista väljamakse kanded”, tick \"Märgi makstuks\" with the paying " +
+      "Personnel → Salary calculation (Estonian: Personal → Väljamaksete arvestus), open the calculation and link the bank payment (it then shows under \"Receipts\", „Tasumised”), or, when the money went " +
+      "through another route (e.g. Wise money booked to 1360), press \"Void compensation entries\" („Tühista väljamakse kanded”), tick \"Mark as paid\" („Märgi makstuks”) with the paying " +
       "account and date, and re-confirm. " + PAYROLL_OTHER_MONTH_ROUTE_EN + " A duplicate CAMT row is removed only with cleanup_camt_possible_duplicate; any other correction is made in " +
       "the e-arveldaja UI. Do not retry this write.",
   };

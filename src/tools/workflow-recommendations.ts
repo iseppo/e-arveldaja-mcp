@@ -524,7 +524,7 @@ function ledgerReview(goal: string, hasTool: PromptToolAvailability): WorkflowGu
     }];
     return {
       id: "payroll-review", prompt: "classify-unmatched", title: "Check salary payments",
-      summary: "Verify existing links in payroll_links of the bank list or in transaction items (salary_payments). A row not named in payroll_links was not checked. Show owner_sentence_et when present. Verify amount or history hints with the owner. Keep salary drafts for linking in Personal → Väljamaksete arvestus. Never post or delete them.",
+      summary: "Verify existing links in payroll_links of the bank list or in transaction items (salary_payments). A row not named in payroll_links was not checked. Show owner_sentence_et when present. Verify amount or history hints with the owner. Keep salary drafts for linking in Personnel → Salary calculation (Personal → Väljamaksete arvestus). Never post or delete them.",
       when_to_use: ["salary payments and remainders"], required_inputs: [],
       primary_tools: next_actions.map(action => action.tool), next_actions,
       risk_policy: { default_mode: "read_only", interrupt_when: ["unclear payee or payment purpose"] }, keywords: [],

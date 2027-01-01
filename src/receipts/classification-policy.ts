@@ -213,7 +213,7 @@ function buildForcedCategorySuggestion(
   const reasonParts = [
     "Transfer to EMTA — book to the EMTA prepayment account (ettemaksukonto). " +
       "The tax-expense entries that draw it down are created separately in e-arveldaja " +
-      "from the EMTA prepayment-account statement (Aruandlus → EMTA ettemaksukonto kanded). " +
+      "from the EMTA prepayment-account statement (Reports → MTA prepayment account entries; Estonian: Aruandlus → EMTA ettemaksukonto kanded). " +
       "Do not create a purchase invoice for this payment.",
   ];
   if (!account) {

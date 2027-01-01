@@ -14,7 +14,7 @@ When checking external schedules, copy annual_review.scope into annual_review.sc
 
 Review open_balances and use report="aging" with the same as_of_date and full detail for partner movements. Explain unlinked payments, subsequent collections, advances and unknown differences. Confirmation drafts are unsent.
 
-For e-arveldaja, check **Aruandlus → Majandusaasta aruannete esitamine** before proposing any action. Compare the company's existing Andmesild row using annual_review.andmesild (from, to, type, transferred_on, status) with the same scope. OK means data were transferred. Continue in the reporting portal to check the forms, signatures and registry status. Never infer final submission from transfer or closing entries. Do not start a duplicate report. e-arveldaja handles its own closing entries.
+For e-arveldaja, check **Reports → Annual report filing** (Estonian: Aruandlus → Majandusaasta aruannete esitamine) before proposing any action. Compare the company's existing Andmesild row using annual_review.andmesild (from, to, type, transferred_on, status) with the same scope. OK means data were transferred. Continue in the reporting portal to check the forms, signatures and registry status. Never infer final submission from transfer or closing entries. Do not start a duplicate report. e-arveldaja handles its own closing entries.
 
 Use coverage_summary to separate read_status from check_counts. Report gap_checks and pending_checks even if the read completed. Give next_evidence for each open check and followup_until if followup_open. For a large complete read with enough time per call, coverage_batch_size 200 instead of 100 reduces repeated list reads. Keep the same size across calls. The total limit is 400 detail requests per call.
 

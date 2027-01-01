@@ -7,7 +7,7 @@ import type { Transaction } from "./types/api.js";
 function payrollHint(row: Partial<Transaction>, direction: unknown): { payroll_hint?: string } {
   if (row.is_deleted) return {};
   if (row.status === "PROJECT" && direction !== "incoming" && salaryPaymentEvidence(row).explicitSalary) {
-    return { payroll_hint: "Check payee and calculation. For salary keep the draft and link in Personal → Väljamaksete arvestus. Never delete or post salary directly to the liability." };
+    return { payroll_hint: "Check payee and calculation. For salary keep the draft and link in Personnel → Salary calculation (Personal → Väljamaksete arvestus). Never delete or post salary directly to the liability." };
   }
   return {};
 }

@@ -46,7 +46,7 @@ describe("payroll payment guidance", () => {
     expect(route.owner_sentence_et).toContain("kontole 2521, mitte 2520");
     expect(route.owner_sentence_et).not.toContain("broneeri");
     expect(route.next_action).toContain("Do not book it straight to 2610");
-    expect(route.next_action).toContain("\"Märgi makstuks\"");
+    expect(route.next_action).toContain("\"Mark as paid\" („Märgi makstuks”)");
     expect(route.next_action).toContain("2521");
     expect(route.next_action).toContain("nothing is held or written");
     // Third route (owner run 2026-12-20): a payment in another month than the payout.
@@ -66,7 +66,7 @@ describe("payroll payment guidance", () => {
   it("gives a Wise row the same guidance", () => {
     const wise = { ...row(), description: "WISE:TRANSFER-2552083977 Palk [source_direction=OUT]", bank_ref_number: null };
     const route = payrollRemainderRoutes({ transactions: [wise], journals: payroll, accounts }).get(14000010)!;
-    expect(route.next_action).toContain("1360 aruandev isik");
+    expect(route.next_action).toContain("booked to 1360");
     expect(route).not.toHaveProperty("journal_recipe");
   });
 
@@ -87,10 +87,10 @@ describe("payroll payment guidance", () => {
     expect(route).toMatchObject({ basis: "amount_equals_open_balance", account_number: "2610" });
     expect(route.owner_sentence_et).toBe(AMOUNT_ONLY_ET);
     expect(route.owner_sentence_et).not.toContain("See on palgamakse");
-    expect(route.owner_sentence_et).not.toContain("Märgi makstuks");
+    expect(route.owner_sentence_et).not.toMatch(/Märgi makstuks|Mark as paid/);
     expect(route.next_action).toMatch(/^Only the amount matches/);
     expect(route.next_action).toContain("Otherwise continue matching the payment");
-    expect(route.next_action).not.toContain("Märgi makstuks");
+    expect(route.next_action).not.toMatch(/Märgi makstuks|Mark as paid/);
   });
 
   it("advance_or_other suppresses: the owner's answer drops the amount route and defeats payroll wording", () => {

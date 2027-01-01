@@ -462,7 +462,7 @@ export function buildClassificationReviewGuidance(params: {
   switch (params.category) {
     case "tax_payments":
       return {
-        recommendation: "Recommendation: do not create a purchase invoice for this. A transfer to EMTA tops up the EMTA prepayment account (ettemaksukonto) — book the payment to the EMTA prepayment account (debit prepayment account / credit bank). The actual tax expenses (VAT, payroll taxes, income tax, etc.) are created by e-arveldaja itself from the prepayment-account statement (Aruandlus → EMTA ettemaksukonto kanded).",
+        recommendation: "Recommendation: do not create a purchase invoice for this. A transfer to EMTA tops up the EMTA prepayment account (ettemaksukonto) — book the payment to the EMTA prepayment account (debit prepayment account / credit bank). The actual tax expenses (VAT, payroll taxes, income tax, etc.) are created by e-arveldaja itself from the prepayment-account statement (Reports → MTA prepayment account entries; Estonian: Aruandlus → EMTA ettemaksukonto kanded).",
         compliance_basis: [
           BASIS_RPS_DOCUMENT,
           BASIS_RPS_SUBSTANCE,
@@ -476,7 +476,7 @@ export function buildClassificationReviewGuidance(params: {
       return {
         recommendation: "Recommendation: do not create a purchase invoice for this. Salaries, payroll taxes and payments to employees must be booked from the payroll or wage source documents. " +
           "Do not book a salary payment straight to the payroll liability (standard 2610), neither as a journal D 2610 / C bank nor by confirming the bank row to 2610: e-arveldaja's payroll calculation then stays unpaid (tasumata) and the withheld income tax stays on 2521 instead of 2520, which breaks the TSD. " +
-          "The public API has no payroll endpoints, so the owner links the bank payment to the payroll calculation in e-arveldaja (Personal → Väljamaksete arvestus), or, when the money went through another route, presses „Tühista väljamakse kanded” on the calculation, ticks \"Märgi makstuks\" with the paying account and date and re-confirms. " +
+          "The public API has no payroll endpoints, so the owner links the bank payment to the payroll calculation in e-arveldaja (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus), or, when the money went through another route, presses \"Void compensation entries\" („Tühista väljamakse kanded”) on the calculation, ticks \"Mark as paid\" („Märgi makstuks”) with the paying account and date and re-confirms. " +
           PAYROLL_OTHER_MONTH_ROUTE_EN + " " +
           "The month-end report and analyze_unconfirmed_transactions add payroll_guidance only to an unconfirmed row that is not incoming and that the registered open balance of the payroll liability covers: " +
           "definite when the row names payroll in its text or reference or carries the owner's Wise \"salary\" answer, conditional (check the payee and the calculation first) when only the amount equals the open balance. " +

@@ -587,7 +587,7 @@ function payrollHistoryGuidance(accountNumber: string): { owner_sentence_et: str
       `(Personal → Väljamaksete arvestus); ära kirjenda seda otse kontole ${accountNumber}. Kui see on muu makse, vali konto makse sisu järgi.`,
     next_action: `Earlier bank rows of this counterparty were booked to the payroll liability ${accountNumber}, but nothing in this row says it is salary: ` +
       "the history is evidence only. Ask the owner what this payment is. If it is salary, keep the draft and ask the owner to link it to the payroll " +
-      `calculation in e-arveldaja (Personal → Väljamaksete arvestus); do not confirm it to ${accountNumber}, do not book a journal for it and do not delete the row. ` +
+      `calculation in e-arveldaja (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus); do not confirm it to ${accountNumber}, do not book a journal for it and do not delete the row. ` +
       "Otherwise choose the account from the payment's substance. This is a hint only: nothing is held or written.",
   };
 }
@@ -738,7 +738,7 @@ function historyAccountBindingRefusal(accountId: number, transaction: Transactio
   if (isPayrollLiabilityAccount(resolvePayrollLiability(accounts), String(accountId))) {
     // Payroll movements are settled in e-arveldaja's payroll calculation: never a journal-and-delete recipe (B4).
     return `Account ${accountId} is the payroll liability; a bank row is never booked there from history, and no journal or deletion is proposed for it. ` +
-      "Payroll movements are settled in e-arveldaja's payroll calculation (Personal → Väljamaksete arvestus): check the payment with the owner.";
+      "Payroll movements are settled in e-arveldaja's payroll calculation (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus): check the payment with the owner.";
   }
   const bindable = direction === "incoming"
     ? account?.transaction_in_bindable === true || (account?.transaction_in_user_bindable === true && account.transaction_in_user_bindable_set === true)

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- **Instructions in English now use e-arveldaja's own English names.** Before, English answers sent you to Estonian menus such as "Personal → Väljamaksete arvestus", even if you use e-arveldaja in English. Now you see "Personnel → Salary calculation" first, with the Estonian name in brackets. The README, this changelog and the English web pages use the English names too.
+
+  Details: menu, button and account names were read from the live English interface (e-Financials) on 2027-01-01. Workflow prompts, payroll payment guidance, chart-of-accounts errors and the API access hint changed. Messages in Estonian are unchanged. "0% / pöördKM" is Estonian in both interfaces; the English name of „Lisa käsitsi” could not be checked.
+
 ## [0.82.0] - 2027-01-01
 
 - **Ask for a monthly overview for the manager.** Say for example "Prepare a manager's monthly overview for November". You get the month's result, money in and out, overdue invoices and unusually high costs in one answer. The result and the money in and out are compared with the previous month and the same month last year. Overdue invoices are not. It also says what may still change these figures, such as drafts, missing documents, a bank account that suddenly has no entries, or a bank account below zero in the books. When a customer or supplier balance cannot be verified, it names up to three of them to start with. An amount that could not be checked is shown as unknown with the reason, never as zero. Nothing is changed in e-arveldaja.

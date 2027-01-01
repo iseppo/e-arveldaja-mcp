@@ -304,7 +304,7 @@ export function buildTransactionMetadataUpdate(
         category: "salary_evidence_would_be_removed",
         error: "This bank row says it is a salary payment (the owner's answer or payroll wording); the change would remove that evidence.",
         next_action: "Keep the salary wording or answer in the description or reference. A salary payment is linked to the payroll calculation in " +
-          "e-arveldaja (Personal → Väljamaksete arvestus); if the row is not salary, correct it in the e-arveldaja UI.",
+          "e-arveldaja (Personnel → Salary calculation; Estonian: Personal → Väljamaksete arvestus); if the row is not salary, correct it in the e-arveldaja UI.",
       };
     }
   }
@@ -1243,7 +1243,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
             category: "transaction_not_confirmed",
             error: `Transaction ${id} is not confirmed (status PROJECT), so there is nothing to invalidate. Nothing was changed. ` +
               (salaryPaymentEvidence(fresh).explicitSalary
-                ? "It says it is a salary payment, so keep it: the owner links it to the payroll calculation in e-arveldaja (Personal → Väljamaksete " +
+                ? "It says it is a salary payment, so keep it: the owner links it to the payroll calculation in e-arveldaja (Personnel → Salary calculation; Estonian: Personal → Väljamaksete " +
                   "arvestus); a duplicate CAMT row is removed only with cleanup_camt_possible_duplicate, any other correction is made in the e-arveldaja UI."
                 : "To remove it, use delete_transaction directly (a row that may be a salary payment is kept by that tool)."),
           });

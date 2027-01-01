@@ -429,7 +429,7 @@ describe("astra r2: journal linkage, chart state and refusal wording", () => {
     const refused = payload(await h.call("delete_transaction", { id: 5 }));
     expect(refused).toMatchObject({ salary_evidence: ["payroll_guidance"], payroll_guidance_basis: "amount_equals_open_balance" });
     expect(String(refused.error)).toContain("may be a salary payment");
-    expect(String(refused.next_action)).not.toContain("Märgi makstuks");
+    expect(String(refused.next_action)).not.toMatch(/Märgi makstuks|Mark as paid/);
     expect(String(refused.owner_sentence_et)).toMatch(/^Summa kattub maksmata palgaga/);
     expect(String(refused.next_action)).toContain("another month than the payout");
     expect(h.writes).toEqual([]);
