@@ -2,12 +2,12 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 53466,
+    "toolsListBytes": 53514,
     "descriptionsBytes": 4881,
-    "inputSchemasBytes": 43953,
+    "inputSchemasBytes": 44001,
     "largestTool": {
       "name": "run_accounting_report",
-      "bytes": 12765
+      "bytes": 12813
     },
     "serverInstructionsBytes": 1159,
     "promptMetadataBytes": 8931,
@@ -1798,7 +1798,7 @@
             "type": "integer"
           },
           "fresh": {
-            "description": "Clear the active connection's cached API/reference data before computing (use after web UI changes).",
+            "description": "Clear the active connection's cached API/reference data before computing (use after web UI changes). Ignored with balance_handle or coverage_handle.",
             "type": "boolean"
           },
           "month": {

@@ -2,9 +2,9 @@
   "profile": "standard",
   "measurement": {
     "toolCount": 134,
-    "toolsListBytes": 268122,
+    "toolsListBytes": 268170,
     "descriptionsBytes": 32301,
-    "inputSchemasBytes": 203512,
+    "inputSchemasBytes": 203560,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21312
@@ -10402,7 +10402,7 @@
             "type": "integer"
           },
           "fresh": {
-            "description": "Clear the active connection's cached API/reference data before computing (use after web UI changes).",
+            "description": "Clear the active connection's cached API/reference data before computing (use after web UI changes). Ignored with balance_handle or coverage_handle.",
             "type": "boolean"
           },
           "month": {

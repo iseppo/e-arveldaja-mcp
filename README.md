@@ -483,7 +483,7 @@ Use `run_accounting_report` with `{"report":"month_end","month":"2026-02"}`. Fol
 
 The separate `missing_documents` report lists records without a direct file link. Month-end `document_review` also checks available links between purchases, outgoing payments and journals. An attachment can point to the wrong file. A missing link can mean the document is stored elsewhere. Check your archive before requesting anything.
 
-For more pages, repeat the month with `document_offset` set to `document_review.next_offset` and `document_source` set to `document_review.source`. Large checks can reuse verified payment details in memory for up to 30 minutes while the ledger lists still match. If balance checks resume, keep both document arguments and add the latest `balance_handle`. Discard old pages on `restart_required` or edits. Start again from page one without handles to refresh all details.
+For more pages, repeat the month with `document_offset` set to `document_review.next_offset` and `document_source` set to `document_review.source`. Large checks reuse verified payment details while the bank row and its entries are unchanged. If balance checks resume, keep both document arguments and add the latest `balance_handle`. Discard old pages on `restart_required` or edits. Start again from page one without handles to refresh the lists.
 
 Open months and incomplete checks withhold the draft. Combine the page drafts only after checking coverage and all pages from the same source. Keep each document once and review uncertain links separately. The tool does not select recipients or send messages.
 

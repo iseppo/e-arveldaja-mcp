@@ -308,7 +308,7 @@ export function registerRunAccountingReportTool(
       month: z.string().optional().describe("month_end only: month (YYYY-MM)."),
       ...documentPageSchema,
       detail: z.enum(["compact", "full"]).optional().describe("compact caps lists. year_check findings and month_end document review page in both modes."),
-      fresh: z.boolean().optional().describe("Clear the active connection's cached API/reference data before computing (use after web UI changes)."),
+      fresh: z.boolean().optional().describe("Clear the active connection's cached API/reference data before computing (use after web UI changes). Ignored with balance_handle or coverage_handle."),
     },
     { ...readOnly, title: "Run Accounting Report" },
     async (args: ReportArgs) => {

@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-- **Refreshing data no longer throws away verified payments.** `clear_cache` and `fresh: true` now only read the lists again, so the next month-end check stays fast. Changed payments are still read again. Details: to delete the saved payments and verify every one again, use `clear_cache` with `forget_verified_payments: true`. Repeating `fresh: true` while a check continues no longer reloads all lists for every step or findings page.
+- **Refreshing data no longer throws away verified payments.** `clear_cache` and `fresh: true` now only read the lists again, so the next month-end check stays fast. Changed payments are still read again. Details: to delete the saved payments and verify every one again, use `clear_cache` with `forget_verified_payments: true`. Repeating `fresh: true` while a check continues no longer reloads all lists for interim balance steps or findings pages.
 - **The annual report workflow no longer asks for an unneeded refresh.** The Lightyear workflow now names the right message when older activity is missing.
 
 ## [0.81.0] - 2027-01-01
