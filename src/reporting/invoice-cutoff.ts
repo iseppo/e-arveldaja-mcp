@@ -238,6 +238,7 @@ interface Party {
   id: number;
   ledger: number;
   unknownLedger: boolean;
+  foreign: boolean;
   gaps: Set<string>;
   subsequentGaps: Set<string>;
   prepaymentGaps: Set<string>;
@@ -269,7 +270,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
   }
   function party(id?: number | null, date?: string, prepayment = false): Party {
     const key = id && Number.isSafeInteger(id) && id > 0 ? id : 0;
-    if (!parties.has(key)) parties.set(key, { id: key, ledger: 0, unknownLedger: false,
+    if (!parties.has(key)) parties.set(key, { id: key, ledger: 0, unknownLedger: false, foreign: false,
       gaps: new Set(), subsequentGaps: new Set(), prepaymentGaps: new Set(), unlinked: [], prepayments: [], invoices: new Map() });
     const p = parties.get(key)!;
     if (!key) (prepayment ? p.prepaymentGaps : gaps(p, date)).add("missing_partner");
@@ -306,7 +307,10 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
       invoiceGaps.add("invoice_journal_unverified");
       continue;
     }
-    if (inv.cl_currencies_id !== "EUR") invoiceGaps.add("currency_review");
+    if (inv.cl_currencies_id !== "EUR") {
+      if (inv.journal_date > end) invoiceGaps.add("currency_review");
+      else p.foreign = true;
+    }
     if (!isUnpaidPaymentStatus(inv.payment_status) && inv.payment_status !== "PAID" && inv.payment_status !== "PARTIALLY_PAID") {
       invoiceGaps.add("unknown_payment_status");
     }
@@ -476,6 +480,9 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
     const totals = bridge([...p.invoices.values()].flat(), from, end);
     const difference = p.unknownLedger ? null : (p.ledger - exactCents(totals.closing)) / 100;
     if (difference !== 0) p.gaps.add("ledger_difference");
+    // An open foreign invoice needs its exchange rate reviewed. Once every
+    // invoice is at zero and nothing else is unexplained, no rate is at stake.
+    if (p.foreign && (p.gaps.size || rows.some(row => row.closing !== 0))) p.gaps.add("currency_review");
     const verified = !p.gaps.size;
     if (verified) for (const row of rows) {
       if (row.closing <= 0) continue;

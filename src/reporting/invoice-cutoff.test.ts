@@ -280,6 +280,54 @@ describe("dated invoice control ledger", () => {
     expect(reconstructInvoices(data, invoices, true, today, undefined, today)!.summary.total_open).toBeNull();
     expect(reconstructInvoices(books(), [sale(1, { transactions: [999] })], true, end, undefined, today)!.summary.total_open).toBeNull();
   });
+  describe("foreign-currency invoices", () => {
+    // USD 1100 booked at 1000 EUR, paid in EUR: 300 in December, 700 on `settled`.
+    const usd = { cl_currencies_id: "USD", gross_price: 1100, base_gross_price: 1000 };
+    function foreign(sales: boolean, settled: string) {
+      const data = books(sales);
+      data.transactions[1].date = data.journals[2].effective_date = settled;
+      return data;
+    }
+    const check = (data: ReturnType<typeof books>, sales: boolean, extra: (SaleInvoice | PurchaseInvoice)[] = [], patch = {}) =>
+      reconstructInvoices(data, [{ ...(sales ? sale() : purchase), ...usd, ...patch }, ...extra], sales, end, undefined, today)!;
+    it.each([true, false])("does not hold a partner whose invoices are all settled (sales %s)", sales => {
+      const result = check(foreign(sales, end), sales);
+      expect(result.partners[0]).toMatchObject({ verified: true, closing: 0, ledger: 0, gaps: [] });
+      expect(result.summary).toMatchObject({ total_open: 0, unresolved_partners: 0 });
+      expect(result.open).toEqual([]);
+    });
+    it.each([true, false])("holds a balance that was open at the cutoff and paid later (sales %s)", sales => {
+      const result = check(foreign(sales, later), sales);
+      expect(result.partners[0]).toMatchObject({ verified: false, closing: 700, gaps: ["currency_review"] });
+      expect(result.summary).toMatchObject({ total_open: null, unresolved_partners: 1 });
+    });
+    it("holds the partner while another of its invoices is open", () => {
+      const data = foreign(false, end);
+      data.journals.push(entry(102, 5100, ap, 50, "PURCHASE_INVOICE", 2));
+      const result = check(data, false, [{ ...purchase, id: 2, number: "O2", gross_price: 50, payment_status: "NOT_PAID" }]);
+      expect(result.partners[0]).toMatchObject({ verified: false, closing: 50, gaps: ["currency_review"] });
+    });
+    it("holds two foreign invoices whose balances only cancel each other out", () => {
+      const data = foreign(false, end);
+      data.transactions[1].amount = data.transactions[1].items![0].amount = 750;
+      data.journals[2] = entry(208, ap, 1020, 750, "TRANSACTION", 8, end);
+      data.journals.push(entry(102, 5100, ap, 50, "PURCHASE_INVOICE", 2));
+      const result = check(data, false, [{ ...purchase, ...usd, id: 2, number: "O2", gross_price: 55, base_gross_price: 50, payment_status: "NOT_PAID" }]);
+      expect(result.partners[0]).toMatchObject({ verified: false, closing: 0, ledger: 0 });
+      expect(result.partners[0].gaps).toEqual(expect.arrayContaining(["overpayment_or_reverse_balance", "currency_review"]));
+    });
+    it("keeps the hold when a manual entry moves the settled partner's ledger", () => {
+      const data = foreign(false, end);
+      data.journals.push(entry(300, 5100, ap, 2, "ENTRY", 0));
+      const result = check(data, false);
+      expect(result.partners[0]).toMatchObject({ verified: false, ledger: 2 });
+      expect(result.partners[0].gaps).toEqual(expect.arrayContaining(["manual_or_unmatched", "ledger_difference", "currency_review"]));
+    });
+    it("keeps the hold when the payment status contradicts a zero balance", () => {
+      const result = check(foreign(false, end), false, [], { payment_status: "PARTIALLY_PAID" });
+      expect(result.partners[0]).toMatchObject({ verified: false, closing: 0, gaps: ["status_not_explained", "currency_review"] });
+    });
+  });
   it("does not discard a proven allocation when only a later payment is ambiguous", () => {
     const data = books();
     data.transactions[1].items![0].amount = 600;
