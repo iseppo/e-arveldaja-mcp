@@ -2,12 +2,15 @@ import { z } from "zod";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
 import { addUtcDays } from "../date-utils.js";
 import { sandboxExternalText } from "../external-text-renderer.js";
-import { evidenceDigest, factsOf, openWrites } from "../lightyear/account-facts.js";
+import { evidenceDigest, factsOf, openWrites, type StartFact } from "../lightyear/account-facts.js";
+import { closedActivityDigest, closedAllocationIssue, closedLotsIssue, closedScopeIssue, closedTargetIssue, unrelatedInvestments } from "../lightyear/closed-period.js";
 import { closingSchema, compareClosing } from "../lightyear/closing-comparison.js";
-import { costBasisSchema, CostBasisError, holdingsFromLots, units, validateOpeningLots } from "../lightyear/cost-basis.js";
+import { costBasisSchema, CostBasisError, holdingsFromLots, lotsDigest, units, validateOpeningLots } from "../lightyear/cost-basis.js";
+import { periodAt, storedPeriods } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, reviewedLedgerDigest } from "../lightyear/coverage.js";
 import { parseLightyearDate } from "../lightyear/csv.js";
-import type { ActivityInput, LightyearActivity } from "../lightyear/mcp-activity.js";
+import { wholeReading, type ActivityInput, type LightyearActivity } from "../lightyear/mcp-activity.js";
+import { neutralTradePrefix } from "../lightyear/monthly-mixed.js";
 import { movements } from "../lightyear/movements.js";
 import { coveredAccounts } from "../lightyear/numbers.js";
 import { simulateLightyearBookings } from "../lightyear/rebuild.js";
@@ -28,6 +31,7 @@ export const simulateMonthSchema = costBasisSchema.pick({ as_of: true, method: t
     income_account: id, interest_account: id, fund_distribution_account: id, reward_account: id,
     tax_account: id.optional(), trade_fee_account: id, distribution_fee_account: id, gain_account: id, loss_account: id, fx_account: id,
   }).strict(),
+  unrelated_journal_ids: z.array(id).max(50).optional().describe("Independent bank transactions for other holdings on the same investment dimension after the reviewed opening, through this close. Give each journal ID once."),
   closing: closingSchema.optional(),
   page: id.optional(),
 }).strict();
@@ -35,6 +39,53 @@ export const simulateMonthSchema = costBasisSchema.pick({ as_of: true, method: t
 const PAGE = 8;
 type Reading = { activity: LightyearActivity; input: ActivityInput; activity_ref: string };
 export type LightyearMonthSimulationPayload = Awaited<ReturnType<typeof simulateMonth>>;
+
+/** Recheck the reviewed allocation and any later independent bank entries against the same ledger as this comparison. */
+function checkedAllocation(start: StartFact | undefined, { activity, input }: Reading, options: z.infer<typeof simulateMonthSchema>,
+  ledger: Journal[], { banks, chart, dimensions, coverage, scanAvailable }: Awaited<ReturnType<typeof openingCoverage>>) {
+  const { as_of, accounts, lots, method, reporting_method, unrelated_journal_ids: ids = [] } = options;
+  const review = start?.historical_review, closed = review?.closed_period;
+  if (!start || !review || !closed) {
+    if (ids.length) throw new CostBasisError("Use unrelated_journal_ids only with a reviewed shared investment balance.");
+    return;
+  }
+  if (!scanAvailable) throw new CostBasisError("Bank accounts are unavailable. Recheck them before comparing a reviewed opening.");
+  if (as_of < review.as_of || reporting_method !== review.reporting_method || accounts.investment_account !== review.investment_account ||
+      (accounts.investment_dimension_id ?? null) !== review.investment_dimension_id)
+    throw new CostBasisError("Use the investment account, dimension and reporting method of the reviewed opening, from that cutoff onwards.");
+  if (closedActivityDigest(activity, input, review.as_of, { readOnly: true }) !== closed.activity_sha256 ||
+      reviewedLedgerDigest(ledger, start, review.as_of, review) !== review.ledger_sha256)
+    throw new CostBasisError("Activity or journals through the reviewed opening changed. Repeat the historical review.");
+  const issue = closedAllocationIssue(start, ledger, banks);
+  if (issue) throw new CostBasisError(issue);
+  const opening = as_of === review.as_of;
+  const saved = factsOf("lots", start)[0], periods = storedPeriods();
+  const lotsIssue = closedLotsIssue(start, saved, ledger, { chart, banks, dimensions }, day => closedActivityDigest(activity, input, day, { readOnly: true }));
+  if (lotsIssue) throw new CostBasisError(lotsIssue);
+  if (periodAt(periods, review.as_of)?.method !== "fifo" ||
+      opening && (method !== "fifo" || lotsDigest(lots) !== closed.opening_lots_sha256 ||
+      options.usd_cents !== start.usd_cents || options.usd_carrying_eur_cents !== start.eur_cents))
+    throw new CostBasisError("Use the exact reviewed FIFO lots, USD and EUR carrying amount at the opening.");
+  const later = unrelatedInvestments({ ...review, scope: start, as_of: activity.period.to }, ledger, banks, ids, closed.unrelated_cents);
+  if (!later.ok) throw new CostBasisError(later.message);
+  const remaining = closed.unrelated_cents + later.cents;
+  if (!Number.isSafeInteger(remaining) ||
+      ledger.some(j => !j.is_deleted && ids.includes(j.id!) && j.effective_date.slice(0, 10) <= review.as_of) ||
+      coverage.groups.some(group => group.ids.some(id => ids.includes(id))))
+    throw new CostBasisError("Check the unrelated balance. Give only independent transactions after the reviewed opening.");
+  const unverified = !opening && (!saved || saved.as_of !== as_of ||
+    saved.method !== method || periodAt(periods, activity.period.from)?.method !== method || lotsDigest(lots) !== lotsDigest(saved.lots));
+  const first = activity.period.from.slice(0, 7) + "-01";
+  const verifiedPrefix = opening && as_of >= first && coverage.groups.some(group => group.monthly) &&
+    neutralTradePrefix(wholeReading(activity, input, first), as_of, activity.savingsInstruments(as_of));
+  return {
+    digest: review.ledger_sha256, successor: saved?.reviewed_lots_sha256, verifiedPrefix,
+    share: { opening_as_of: review.as_of, opening_unrelated_cents: closed.unrelated_cents, opening_unrelated_journal_ids: closed.unrelated_journal_ids,
+      later_unrelated_cents: later.cents, later_unrelated_journal_ids: ids, remaining_unrelated_cents: remaining,
+      ...(later.firstNegative && { first_negative_as_of: later.firstNegative.as_of, first_negative_unrelated_cents: later.firstNegative.cents }) },
+    issue: unverified ? "No verified successor lots at this date. Check the saved lots and ledger." : undefined,
+  };
+}
 
 /** Project the entire statement once. Actual ledger coverage is a separate column,
  * never a second set of inputs to the simulated USD pool or positions. */
@@ -56,7 +107,7 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
     for (const holding of holdings) units(holding.quantity);
   }
 
-  const [chart, dimensions] = await Promise.all([api.readonly.getAccounts(), api.readonly.getAccountDimensions()]);
+  const [chart, dimensions] = await Promise.all([api.readonly.getAccounts({ fresh: true }), api.readonly.getAccountDimensions({ fresh: true })]);
   const targets: Posting[] = [
     { accounts_id: accounts.broker_account, accounts_dimensions_id: accounts.broker_dimension_id, amount: 0, type: "D" },
     { accounts_id: accounts.investment_account, accounts_dimensions_id: accounts.investment_dimension_id, amount: 0, type: "C" },
@@ -74,13 +125,19 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
 
   const scope = { lightyear_account, broker_account: accounts.broker_account, broker_dimension_id: targets[0]!.accounts_dimensions_id ?? null };
   const resolved = { ...accounts, broker_dimension_id: scope.broker_dimension_id ?? undefined, investment_dimension_id: targets[1]!.accounts_dimensions_id ?? undefined };
-  const review = factsOf("start", scope)[0]?.historical_review;
+  const scopeIssue = closedScopeIssue(scope, evidence.account_digest);
+  if (scopeIssue) throw new CostBasisError(scopeIssue);
+  const start = factsOf("start", scope)[0], review = start?.historical_review;
+  const targetIssue = start && closedTargetIssue(start, chart, dimensions);
+  if (targetIssue) throw new CostBasisError(targetIssue);
   if (review && review.account_digest !== evidence.account_digest)
     throw new CostBasisError("Use the same Lightyear account as the reviewed opening.");
   const ledger = await api.journals.listAllWithPostings(undefined, { fresh: true });
-  const comparison = await openingCoverage(api, scope, rows, ledger, new Map(), { rows, from, through: to }, undefined, undefined, deps.ecb);
-  if (comparison.evidence.unread.length || comparison.coverage.issue || openWrites(ledger, coveredAccounts(chart)).open.length)
+  const comparison = await openingCoverage({ api, scope, rows, journals: ledger, reading: { rows, from, through: to },
+    chart, dimensions, fresh: true, ecb: deps.ecb });
+  if (comparison.evidence.unread.length || comparison.coverage.issue || comparison.coverage.accountConflict || openWrites(ledger, coveredAccounts(chart)).open.length)
     throw new CostBasisError("Ledger comparison incomplete. Resolve unreadable journals, unfinished writes and coverage issues first.");
+  const allocation = checkedAllocation(start, reading, { ...options, accounts: resolved }, ledger, comparison);
 
   const result = await simulateLightyearBookings({
     rows, period: { from, to }, accounts: resolved, lightyearAccount: lightyear_account, gainsRows: null,
@@ -89,15 +146,15 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
     opening_lots: { method, as_of, lots, reconciliation_id: "SIMULATION" },
     reporting_method, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
   });
-  return simulationPage(reading, { ...options, accounts: resolved }, { ...comparison, ledger }, result, api.journals.connectionFingerprint);
+  return simulationPage(reading, { ...options, accounts: resolved }, { ...comparison, ledger, allocation }, result, api.journals.connectionFingerprint);
 }
 
 function simulationPage({ activity, input, activity_ref }: Reading, options: z.infer<typeof simulateMonthSchema>,
-  comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[] }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
+  comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[]; allocation: ReturnType<typeof checkedAllocation> }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
   connection: string) {
   const { page = 1, as_of, method, reporting_method } = options;
   const { rows, evidence, period: { from, to } } = activity;
-  const { coverage, ledger } = comparison;
+  const { coverage, ledger, allocation } = comparison;
   const projected = new Map(result.journals.map(j => [j.document_number, j]));
   const drafts = new Set(comparison.evidence.journals.filter(j => !j.registered).map(j => j.id));
   const held = new Set(activity.perTradeHeld.map(m => m.reference));
@@ -108,7 +165,9 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
   const complete = !!closing && !result.reviews.length && !balance.open;
   const holdings = complete ? holdingsFromLots(closing) : [];
   const list = movements(rows, comparison.rates);
-  const { checks, reconciliation } = compareClosing({ activity, input, ledger, coverage, projected, movements: list,
+  const { checks, reconciliation, corrections } = compareClosing({ activity, input, ledger, coverage, projected, movements: list, allocation,
+    banks: comparison.scanAvailable ? comparison.banks : new Set<string>(), monthly: { account: options.lightyear_account, reporting_method, commands: result.trades.commands,
+      verifiedPrefix: allocation?.verifiedPrefix, complete: complete && to <= cutoff },
     accounts: options.accounts, provisional: to > cutoff, closing: options.closing, simulated: complete ? { holdings, pool: balance } : undefined });
   const items = list.map(({ reference, date, kind, transfer, is_cash_fund, part_of }, index) => {
     const state = coverage.of(part_of ?? reference);
@@ -119,7 +178,7 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
       date, reference: sandboxExternalText(reference), kind: transfer ?? (is_cash_fund ? "savings" : kind),
       settlement: held.has(reference) ? "held" : transfer || is_cash_fund ? "excluded" : "settled",
       ...(held.has(reference) && { complete_from: completeFrom(date) }),
-      coverage: state.state, entry_check: checks[index], ...(ids.length && { journal_ids: ids.slice(0, 10), journal_count: ids.length }),
+      coverage: state.state, ...checks[index]!, ...(ids.length && { journal_ids: ids.slice(0, 10), journal_count: ids.length }),
       ...(pending.length && { draft_journal_ids: pending.slice(0, 10), draft_count: pending.length }),
       ...(part_of && { part_of: sandboxExternalText(part_of) }),
       ...(journal && { simulated_postings: journal.postings, journal_free: journal.journal_free }),
@@ -133,10 +192,10 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
     status: "simulation_only" as const, from, to, as_of, method, reporting_method, activity_ref, reused_activity: !!activity.cached,
     reconciliation,
     comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined },
-      reviewedLedgerDigest(ledger, comparison.start, to, options.accounts), reconciliation, checks,
+      reviewedLedgerDigest(ledger, comparison.start, to, options.accounts), allocation, reconciliation, checks, corrections,
       [...brokerSnapshot(comparison.evidence)], result.journals, result.trades.cost_basis?.closing_sha256, balance.usd_cents, balance.eur_cents,
       items.map(item => [item.coverage, item.journal_ids, item.journal_count]), result.reviews.map(r => [r.reference, r.status])]),
-    note: "Replay includes booked and held rows. Booked includes drafts. Open means no verified link. Agreement assumes the supplied opening, method and fee policy before revaluation. Check transfers and grouped entries separately. Compare only pages with the same comparison_id. No booking or approval.",
+    note: "Replay includes booked and held rows. Booked includes drafts. Open means no verified link. Agreement assumes the supplied opening, method and fee policy before revaluation. Bank matches compare signed EUR amounts and dates only. Check unresolved transfers and grouped entries separately. Compare only pages with the same comparison_id. No booking or approval.",
     complete_through: cutoff, provisional: to > cutoff, page, pages, movement_count: items.length, movements: slice(items),
     review_count: result.reviews.length, warning_count: result.warnings.length,
     warnings: result.warnings.slice(0, 3).map(text => sandboxExternalText(text.slice(0, 240))),

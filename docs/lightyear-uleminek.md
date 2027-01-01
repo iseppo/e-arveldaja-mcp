@@ -10,6 +10,7 @@
 | Lõppenud kuu ostude ja müükide koondkanne kontrollitud algseisuga (FIFO või kaalutud keskmine) | Pole vaja, kui Lightyear on ühendatud ja MCP andmed on täielikud |
 | Ost varasema USD jäägi eest, müügist dollarite kontole jätmine või eraldi valuutavahetus | Pole vaja, kui Lightyear on ühendatud. Muidu konto väljavõte tänase päevani. |
 | Dividendid, intressid, fondide väljamaksed või üksikkanded | Ühendatud kontol pole vaja, muidu konto väljavõte |
+| Varem kirjendatud perioodi FIFO algseisu kontroll, kui viited korduvad või summad vajavad selgitust | Algne konto väljavõte (Account Statement) ning ühendatud konto täielik ajalugu. Kontrolliks on vaja ka ostupartii arvestust ja paranduste alusdokumente. |
 | Ühendus või osa andmeid puudub, tehinguliiki ei saa automaatselt töödelda | Konto väljavõte. Kui ka see tehingut ei selgita, jääb kanne kontrolli. |
 | Müügid, mille soetusmaksumus võetakse otse Lightyeari aruandest | Konto väljavõte ja sama konto ning perioodi kapitalitulu aruanne ettevõtte meetodiga (FIFO või kaalutud keskmine) |
 
@@ -29,6 +30,24 @@ Dollari sularahajääk ja dollarites rahaturufondi jääk moodustavad ühe summa
 **Enne kinnitamist** kontrolli ettevõtet, kontot, tehinguid, valuutavahetusi ja saldosid. MCP konto pikk tunnus erineb väljavõtte lühikoodist. Esimesel korral kinnita nende vastavus. Säilita koos kandega tehingute loend, koondkande arvutus ja algseisu kontroll. CSV-s ja ühendatud kontol saab sama tehing sama viite. Kui andmed muutuvad, vaata uus eelvaade üle.
 
 MCP ei edasta aruandefaile. Kui näed ainult PDF-valikut, kontrolli CSV võimalust teises rakenduses või küsi Lightyeari toest. Faililaiendi muutmine ei teisenda PDF-i CSV-ks.
+
+## Kuidas jätkata juba kirjendatud perioodi järel?
+
+> Võrdle eelmise kuu lõpus alles olnud FIFO ostupartiisid Lightyeari ja pearaamatuga. Näita eraldi tehinguid, mille viide kordub, ning kõiki summade erinevusi. Ära veel midagi salvesta.
+
+Kui algseisu tavakontrollis jäävad vanad ostud või müügid ebaselgeks, saab assistent võrrelda algset väljavõtet, ühendatud konto kogu ajalugu ja registreeritud kandeid. Vali päev, mille lõpuks on tehingud arveldatud ning dollarites raha, säästude ja nende euroväärtuse jääk on null. Kontroll hõlmab euro- ja dollaritehinguid.
+
+- Võrdle iga allesjäänud ostupartii viidet, kuupäeva, täpset kogust ja soetusmaksumust. Dollaritehingute puhul kontrolli ajaloolist euroväärtust ostude ja müükide arvestusest.
+- Võrdle iga sisse- ja väljamakse summat, suunda ja päeva pangakandega. Selgita kuupäeva erinevust algdokumendi abil. See kontroll toetab eurodes pangaülekandeid.
+- Võrdle iga seotud laekumise brutotulu, tasusid, kinnipeetud maksu ja laekunud summat. Kui tuluna kirjendati ainult netosumma ja väljavõttel on tasu, kontrolli selle alusdokumenti eraldi. Ilma kinnipeetud maksuta saab sellisel juhul võrrelda rahalaekumist. Eelvaade jätab tasu kirjendamise eraldi kontrollida.
+- Kontrolli paranduste alusdokumente. Kui ühe müügi soetusmaksumus on ühe euro võrra liiga suur ja teise oma sama palju liiga väike, vajavad selgitust mõlemad.
+- Kui samale investeerimiskontole on kirjendatud ka muude investeeringute tehinguid, kontrolli neid eraldi pangakannete järgi. Kui nende jääk läks vahepeal miinusesse, näitab eelvaade esimest sellist kuupäeva ja summat. Kontrolli põhjust enne algseisu kinnitamist.
+
+Esimese võrdluse saab teha omaniku kinnitusteta. Alles pärast alusdokumentide kontrolli ja omaniku otsust saab algseisu koos FIFO partiidega salvestada. Varasemad kirjendid jäävad alles. Edaspidi loe sama konto ajalugu uuesti algusest. Kui andmed on muutunud, korda kontrolli.
+
+Kui eelvaade või salvestatav ajalugu ületab mahupiiri, jääb algseis salvestamata. Võimaluse korral vali hilisem kuupäev, milleni on kõik tehingud kontrollitud. Ära jäta mahu vähendamiseks tehinguid ega tõendeid välja.
+
+Kuu lõpus võrdle iga tehingut ja registreeritud kannet. Kui pärast algseisu kuupäeva läheb muude investeeringute jääk miinusesse, näitab võrdlus pearaamatu summat muutmata kujul. Uus ost ei peida varasemat puudujääki. Ära koosta võrdluse põhjal automaatselt paranduskannet.
 
 ## Millal minna üle koondkandele?
 

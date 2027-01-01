@@ -35,20 +35,30 @@ export const costMethodPeriods = createConnectionScopedBundleStore<CostMethodPer
   keyOf: period => period.from ?? "", maxEntries: Number.MAX_SAFE_INTEGER, normalizeOwn: validateCostMethodPeriods,
 });
 
+function ordered(rows: readonly CostMethodPeriod[]) {
+  return rows.map(({ recorded_at: _written, ...period }) => period)
+    .sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
+}
+
 /** The stored periods in order, without the time they were written. */
 export function storedPeriods(): CostMethodPeriod[] {
   costMethodPeriods.reset();
-  return (costMethodPeriods.read() ?? []).map(({ recorded_at: _written, ...period }) => period)
-    .sort((a, b) => (a.from ?? "").localeCompare(b.from ?? ""));
+  return ordered(costMethodPeriods.read() ?? []);
+}
+
+export function periodRecords(periods: readonly CostMethodPeriod[], recorded_at: string, existing: readonly CostMethodPeriod[]) {
+  const stored = ordered(existing);
+  if (isDeepStrictEqual(stored, periods)) return;
+  const written = new Map(existing.map(period => [period.from, period.recorded_at]));
+  return validateCostMethodPeriods(periods.map(period => ({ ...period,
+    recorded_at: stored.some(old => isDeepStrictEqual(old, period)) ? written.get(period.from) ?? recorded_at : recorded_at })));
 }
 
 /** Under the company's history lock: the whole list in one write, so a failure keeps the previous one. Repeating it writes nothing. */
 export function savePeriods(periods: readonly CostMethodPeriod[], recorded_at: string): void {
-  const stored = storedPeriods();
-  if (isDeepStrictEqual(stored, periods)) return;
-  const written = new Map((costMethodPeriods.read() ?? []).map(period => [period.from, period.recorded_at]));
-  costMethodPeriods.replace(validateCostMethodPeriods(periods.map(period => ({ ...period,
-    recorded_at: stored.some(old => isDeepStrictEqual(old, period)) ? written.get(period.from) ?? recorded_at : recorded_at }))));
+  costMethodPeriods.reset();
+  const records = periodRecords(periods, recorded_at, costMethodPeriods.read() ?? []);
+  if (records) costMethodPeriods.replace(records);
 }
 
 /** The period containing a day. */

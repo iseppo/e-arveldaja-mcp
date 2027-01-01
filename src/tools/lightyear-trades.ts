@@ -20,7 +20,7 @@ import { toolError } from "../tool-error.js";
 import { ordersEvidence } from "../lightyear/coverage.js";
 import { changed, factsOf } from "../lightyear/account-facts.js";
 import {
-  costBasisArgument, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, methodChangeSchema, openingLots,
+  costBasisArgument, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, lotsDigest, methodChangeSchema, openingLots,
   type CostBasisInput, type CostMethod, type CostMethodChangeReview, type MethodChange, type ReportingMethod,
 } from "../lightyear/cost-basis.js";
 import { openingFromHistory, savedSaleSplitReview } from "../lightyear/cost-comparison.js";
@@ -178,10 +178,16 @@ function openingOf(run: Run, given: CostBasisInput | undefined,
     if (closingMethod !== baseline && (given.method_change || periodAt(storedPeriods(), dayAfter(as_of))?.method !== method))
       throw new CostBasisError("Use the method of the reviewed opening until an approved change at the start of a financial year.");
     let expected = as_of === review.as_of ? review.positions_sha256 : undefined;
+    let expectedLots = as_of === review.as_of ? review.closed_period?.opening_lots_sha256 : undefined;
     if (!expected && saved) {
       const positions = as_of === saved.as_of ? saved.lots : replayThrough(saved, as_of);
-      if (positions) expected = positionsDigest(positions, saved.method);
+      if (positions) {
+        expected = positionsDigest(positions, saved.method);
+        if (review.closed_period) expectedLots = lotsDigest(positions);
+      }
     }
+    if (review.closed_period && lotsDigest(lots) !== expectedLots)
+      throw new CostBasisError("Keep the original purchase references and order of all remaining lots from the reviewed close and booked trades. Omit cost_basis to carry them forward.");
     if (!baseline || positionsDigest(lots, baseline) !== expected)
       throw new CostBasisError(`The lots of ${as_of} must follow from the reviewed opening and booked orders. Omit cost_basis to carry them forward, or repeat the historical review after corrections. ${reviewedSplitRemedy}`);
   }
@@ -382,6 +388,10 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };
         }
         const projection = planWith(opening, period);
+        // The plan must cover activity outside the displayed window through the
+        // proposed reconciliation date, before its handle can be issued.
+        const { bindLots } = run;
+        if (bindLots && projection.facts) projection.facts = projection.facts.map(fact => fact.kind === "lots" ? bindLots(fact) : fact);
         if (run.start.historical_review && projection.planned.some(p => p.kind === "result" && p.row.type === "Sell" && p.row.status === "skipped"))
           projection.warnings.push(reviewedSplitRemedy);
         if (opening && !cost_basis?.complete_statement_confirmed) {
@@ -443,7 +453,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         const wrong = [...(projection.commands.some(command => command.pool !== undefined) ? validateAccounts(chart, [{ id: fxAccount, label: "FX account", rejectEquity: true }]) : []), ...await validateProjectedPostings(api, chart, projection.commands)];
         if (wrong.length) return { error: toolError({ error: "Account validation failed", details: wrong }) };
         if (month) {
-          const issue = groupMonth(projection, monthly_mixed, run, reporting_method);
+          const issue = groupMonth(projection, monthly_mixed, run, reporting_method, activity);
           if (issue) return { error: toolError({ error: issue, category: "lightyear_monthly_review", retry: "never", mutation_occurred: false, ...(projection.ownEntries ? { needs_decision: projection.ownEntries } : {}) }) };
         }
         if (activity && !month) {

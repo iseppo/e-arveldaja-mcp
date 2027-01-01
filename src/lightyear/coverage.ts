@@ -7,7 +7,9 @@ import { addUtcDays } from "../date-utils.js";
 import { isStrictDate } from "../strict-date.js";
 import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
+import { accountFacts, changed, evidenceDigest as sha, factsOf, isOfAccount, ledgerDigest, type AccountScope, type AnswerFact, type ClosedPeriodProof, type LotsFact, type StartFact, type ValuationFact } from "./account-facts.js";
+import { canonicalPlanJson, stripUndefinedDeep } from "../plan-canonicalization.js";
+import { bankEvidence, closedAccountsDigest, type ClosedAccounts } from "./closed-accounts.js";
 import { canonicalPoolPostings, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
 import { brokerReferences, factsShown, inOverlap, isReplacement, latestRows, neededFrom, type ListedMovement, type MovementList } from "./movement-list.js";
 import { isMovementKey, keyDay, memberHash } from "./movement-key.js";
@@ -84,6 +86,8 @@ export interface Coverage {
   notes: string[];
   /** Why an answer of this call cannot be right. */
   issue?: string;
+  /** A monthly journal names this broker target and a different Lightyear code. */
+  accountConflict?: string;
 }
 
 // An entry assigned to a later movement belongs to replay, even if it was backdated under its original id.
@@ -135,19 +139,29 @@ export function reviewedDocumentDigest(journal: Journal) {
 
 /** Recheck the documents used to resolve a historical conflict, including non-cash corrections. */
 export function reviewedLedgerDigest(journals: readonly Journal[], scope: AccountScope, day: string,
-  target: { investment_account: number; investment_dimension_id?: number | null }) {
+  target: { investment_account: number; investment_dimension_id?: number | null; closed_period?: ClosedPeriodProof; account_digest?: string; reporting_method?: string }) {
   const dimension = target.investment_dimension_id ?? null;
-  const documents: string[] = [];
+  const documents = new Set<Journal>(), children = new Map<number, Journal[]>();
   for (const j of journals) {
-    if (j.is_deleted || j.effective_date.slice(0, 10) > day) continue;
+    if (j.is_deleted) continue;
+    if (target.closed_period && j.parent_id) {
+      const adjustments = children.get(j.parent_id) ?? [];
+      adjustments.push(j);
+      children.set(j.parent_id, adjustments);
+    }
+    if (j.effective_date.slice(0, 10) > day) continue;
     const relevant = onBroker(j, scope) || j.postings?.some(p =>
       isPosting(p, target.investment_account, dimension) || isPosting(p, target.investment_account) ||
-      (j.operation_type === "INITIAL" && isPosting(p, scope.broker_account)));
-    if (!relevant) continue;
-    documents.push(reviewedDocumentDigest(j));
+      ((target.closed_period || j.operation_type === "INITIAL") && isPosting(p, scope.broker_account)));
+    if (relevant) documents.add(j);
   }
-  documents.sort();
-  return sha([scope.lightyear_account, scope.broker_account, scope.broker_dimension_id, day, target.investment_account, dimension, documents]);
+  // A later reversal can have only result postings. Include all active descendants,
+  // irrespective of listing order, without changing existing review fingerprints.
+  for (const journal of documents) for (const child of children.get(journal.id!) ?? []) documents.add(child);
+  const closed = target.closed_period;
+  return sha([scope.lightyear_account, scope.broker_account, scope.broker_dimension_id, day, target.investment_account, dimension,
+    [...documents].map(reviewedDocumentDigest).sort(), ...closed ? [target.account_digest, target.reporting_method, closed.activity_sha256, closed.allocation_sha256,
+      closed.opening_lots_sha256, closed.unrelated_cents, closed.unrelated_journal_ids] : []]);
 }
 export const brokerSnapshot = ({ journals, unread }: { journals: readonly Journal[]; unread: readonly Journal[] }) =>
   new Map([...journals.map(journal => [journal.id!, brokerDigest(journal)] as const), ...unread.map(journal => [journal.id!, ""] as const)]);
@@ -158,8 +172,34 @@ type Direct = Pick<Parameters<typeof coverageOf>[0], "journals" | "unread" | "sa
 export const journalWords = (journal: Journal) => ((journal.document_number ?? "") + " " + (journal.title ?? "")).toUpperCase().split(/[^A-Z0-9-]+/);
 export type Hints = (journal: Journal, direct: Direct) => boolean | Promise<boolean>;
 
+/** All saved opening and lot fields except the binding itself, plus the
+ * ledger and interpretation of its accounts through the reconciliation. */
+export function reviewedLotsDigest(start: StartFact, fact: LotsFact, journals: readonly Journal[], accounts: ClosedAccounts): string {
+  const { reviewed_lots_sha256: _old, ...bound } = fact;
+  const review = start.historical_review!;
+  const ledger = reviewedLedgerDigest(journals, start, fact.as_of, review);
+  const roles = closedAccountsDigest(start, review, fact.as_of, journals, accounts);
+  return sha(stripUndefinedDeep([start, bound, ledger, roles]));
+}
+
+/** Also runs under the journal creation lock. A later reconciliation can rely
+ * on investment-only entries that never appear in the broker snapshot. */
+async function changedClosedLots(api: ApiContext, start: StartFact, journals: readonly Journal[], accounts?: ClosedAccounts): Promise<boolean> {
+  const review = start.historical_review;
+  if (!review?.closed_period) return false;
+  const saved = factsOf("start", start)[0];
+  const lots = accountFacts.read()?.find((f): f is LotsFact => f.kind === "lots" && isOfAccount(f, start));
+  if (!saved || !lots || canonicalPlanJson(saved) !== canonicalPlanJson(start)) return true;
+  if (!accounts) {
+    const bank = await bankEvidence(api, true);
+    if (!bank.scanAvailable) return true;
+    accounts = { chart: await api.readonly.getAccounts({ fresh: true }), ...bank };
+  }
+  return lots.reviewed_lots_sha256 !== reviewedLotsDigest(start, lots, journals, accounts);
+}
+
 /** Select evidence once. A possible match can raise a question but is never a claim. `unread`: their postings could not be read. The list of e-arveldaja carries the postings, so a journal is seldom read alone. */
-export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: Pick<StartFact, "as_of" | "supporting" | "historical_review">, hints: Hints) {
+export async function brokerJournals(api: ApiContext, listed: readonly Journal[], scope: AccountScope, start: StartFact, hints: Hints, accounts?: ClosedAccounts) {
   const prior = new Set(start.supporting), possible = new Set<number>(), other: Journal[] = [];
   const journals: Journal[] = [], unread: Journal[] = [], drafts: Journal[] = [];
   const review = start.historical_review, checked = new Map<number, Journal>();
@@ -202,8 +242,9 @@ export async function brokerJournals(api: ApiContext, listed: readonly Journal[]
     }
   }
   const byId = (a: Journal, b: Journal) => a.id! - b.id!;
+  const verified = [...checked.values()];
   const reviewChanged = !!review && (checked.size !== listed.filter(j => !j.is_deleted).length ||
-    changed(review, reviewedLedgerDigest([...checked.values()], scope, review.as_of, review)));
+    changed(review, reviewedLedgerDigest(verified, scope, review.as_of, review)) || await changedClosedLots(api, start, verified, accounts));
   return { journals: journals.sort(byId), unread: unread.sort(byId), drafts: drafts.sort(byId), possible, brokerless, saved, reviewChanged };
 }
 
@@ -288,6 +329,7 @@ export function coverageOf(input: {
   const moves = new Map([...all].filter(([, row]) => row.kind !== "none")), hashes = new Map([...moves.keys()].map(key => [memberHash(key), key]));
   const firstUsd = start.usd_cents > 0 || start.eur_cents !== 0 ? since : [...moves.values()].reduce((first, row) => row.usd && row.date < first ? row.date : first, "9999-12-31");
   const notes: string[] = [], issues: string[] = [];
+  const otherMonths = new Map<string, number[]>();
 
   // 1. What an unchanged journal of these tools says itself.
   const claims = new Map<string, number[]>(), entries = new Map<number, Entry>(), byId = new Map(input.journals.map(journal => [journal.id!, journal])), ourKeys = new Map<number, string[]>();
@@ -367,6 +409,14 @@ export function coverageOf(input: {
   const classify = (journal: Journal): JournalState | Entry => {
     const id = journal.id!, date = journal.effective_date.slice(0, 10), original = input.brokerless?.get(id), claim = claimOf(original ?? numberOf(journal));
     const foreign = claim && claim.kind !== "movement" && claim.account.toUpperCase() !== scope.lightyear_account;
+    // The label may be mistyped. Exact membership on this physical broker
+    // target rules out another draft, but does not prove which account owns it.
+    if (foreign && claim.kind === "month" && onBroker(journal, scope)) {
+      for (const member of claim.members) {
+        const key = hashes.get(member);
+        if (key) push(otherMonths, key, id);
+      }
+    }
     const names = foreign ? [] : claim === undefined ? [...(brokerKeys.get(numberOf(journal).replace(/^LY:/, "")) ?? [])] : claim.kind === "movement" ? [claim.key] : claim.kind === "valuation" ? [VALUATION + claim.day] : claim.members.map(member => hashes.get(member));
     const last = claim === undefined ? date : claim.kind === "movement" ? keyDay(claim.key) : claim.kind === "valuation" ? claim.day : addUtcDays(addUtcDays(`${claim.month}-01`, 32).slice(0, 8) + "01", -1);
     if (!claim && date <= since) for (const word of journalWords(journal)) {
@@ -560,7 +610,9 @@ export function coverageOf(input: {
       if (valuation && !valuation.has_journal) return near_.length ? nearby() : { state: "booked", by: "tool", ids: [] };
       return near_.length ? nearby() : unread.length ? disputed(unread.map(journal => journal.id!), `Entry ${names(unread.map(journal => journal.id!))} may already book this row, but it could not be read. Repeat later.`) : { state: "open" };
     };
-    const state: State = list.get(key)?.parts.some(part => conflicting.has(part.rows[0]!.reference))
+    const aliases = otherMonths.get(key);
+    const state: State = aliases ? disputed(aliases, "A monthly journal on this broker account names a different Lightyear account. Check the statement code and dimension.", false)
+      : list.get(key)?.parts.some(part => conflicting.has(part.rows[0]!.reference))
       ? disputed([...tool, ...own], "The same broker reference identifies different movements. Check the original statement, correct the books and confirm a new start after them.")
       : displaced.has(key) && !own.length ? disputed(tool, "A movement disappeared and its time, amount or quantity may have changed. Check both versions, correct the entry and answer own_entries, or confirm a later start.")
       : (listed?.count ?? 1) > 1 && !own.length ? disputed(tool, "Lightyear shows two movements that cannot be told apart. Book them by hand and answer the question about that entry with own_entries.")
@@ -680,6 +732,7 @@ export function coverageOf(input: {
     return journal && numberOf(journal).startsWith("LY:MONTH:") ? journal : undefined;
   };
   return { journalStates, ledger, settledBy, sharedBankEntry, explainsCost, monthlyOf, unsettled, of: key => states.get(key) ?? { state: "open" }, version: reference => version({ reference }), checkpoints: approved, superseded, groups, movements: moves, answers, journals, notes, ...(issues.length ? { issue: issues.join(" ") } : {}),
+    ...(otherMonths.size && { accountConflict: `Monthly journal(s) ${names([...new Set([...otherMonths.values()].flat())])} on this broker target name another Lightyear account but include the same movements. Check the statement code and broker dimension before booking.` }),
     questions: first === undefined ? [] : [left > 0 ? { ...first, ask: `${first.ask} After these ${QUESTIONS_SHOWN} entries ${left} more wait for an answer. Give all answers so far each time.` } : first, ...rest] };
 }
 

@@ -18,6 +18,15 @@ export interface SavedLot { isin: string; reference: string; acquired_on: string
 /** A historical review must show and retain a link for every blocking journal. */
 export const MAX_BLOCKING_JOURNALS = 50;
 
+/** Evidence for the owner-reviewed cutoff, kept separately from movement coverage. */
+export interface ClosedPeriodProof {
+  activity_sha256: string;
+  allocation_sha256: string;
+  opening_lots_sha256: string;
+  unrelated_cents: number;
+  unrelated_journal_ids: number[];
+}
+
 /** The end of a day at which the owner has confirmed what Lightyear held. These tools never book a movement up to it. */
 export interface StartFact extends AccountScope {
   kind: "start"; as_of: string; usd_cents: number; eur_cents: number;
@@ -28,6 +37,7 @@ export interface StartFact extends AccountScope {
     review_id: string; as_of: string; investment_account: number; investment_dimension_id: number | null;
     account_digest: string; reporting_method: ReportingMethod;
     ledger_sha256: string; positions_sha256: string; split_decisions_sha256?: string;
+    closed_period?: ClosedPeriodProof;
     /** The owner's source links are audit evidence only, never movement coverage. */
     links: { journal_id: number; reference: string }[];
   };
@@ -44,7 +54,11 @@ export interface StartFact extends AccountScope {
   seen_from: string; before: string[]; versions?: string[];
 }
 /** The owner's confirmed positions at the end of a day, from the start on. */
-export interface LotsFact extends AccountScope { kind: "lots"; supporting?: [number, string][]; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; ledger_sha256?: string }
+export interface LotsFact extends AccountScope {
+  kind: "lots"; supporting?: [number, string][]; as_of: string; method: Method; reconciliation_id: string; lots: SavedLot[]; ledger_sha256?: string;
+  /** Full activity through this reconciliation and its binding to the original closed period. */
+  reviewed_activity_sha256?: string; reviewed_lots_sha256?: string;
+}
 /** Up to this day everything has been read, and nothing can appear any more. */
 export interface ReadingFact extends AccountScope { kind: "reading"; covered_through: string; movement_count?: number }
 /** A valuation of the USD that the owner approved, with a journal or without. */
@@ -91,6 +105,15 @@ export function isAccountFact(row: AccountFact): boolean {
       review.as_of !== row.as_of ||
       !cents(review.investment_account) || review.investment_account <= 0 ||
       (review.investment_dimension_id !== null && (!cents(review.investment_dimension_id) || review.investment_dimension_id <= 0))) return false;
+    const closed = review.closed_period;
+    if (closed !== undefined && (!closed || !digest(closed.activity_sha256) || !digest(closed.allocation_sha256) ||
+      !digest(closed.opening_lots_sha256) || !cents(closed.unrelated_cents) || closed.unrelated_cents < 0 ||
+      !Array.isArray(closed.unrelated_journal_ids) || closed.unrelated_journal_ids.some(id => !cents(id) || id <= 0) ||
+      new Set(closed.unrelated_journal_ids).size !== closed.unrelated_journal_ids.length ||
+      (!closed.unrelated_journal_ids.length && closed.unrelated_cents !== 0) ||
+      row.usd_cents !== 0 || row.eur_cents !== 0 || (row.residual_cents ?? 0) !== 0 ||
+      row.broker_account <= 0 || row.broker_account === review.investment_account ||
+      (row.broker_dimension_id !== null && row.broker_dimension_id <= 0))) return false;
   }
   switch (row.kind) {
     case "brokerless": return cents(row.id) && typeof row.number === "string" && isStrictDate(row.day);
@@ -100,7 +123,9 @@ export function isAccountFact(row: AccountFact): boolean {
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && (row.first_movement === undefined || isStrictDate(row.first_movement)) && keys(row.before) &&
       (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(Number.isSafeInteger))) &&
       (row.versions === undefined || (keys(row.versions) && row.versions.length === row.before.length));
-    case "lots": return (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(a => Array.isArray(a) && cents(a[0]) && typeof a[1] === "string"))) &&
+    case "lots": return (row.reviewed_lots_sha256 === undefined && row.reviewed_activity_sha256 === undefined ||
+        digest(row.reviewed_lots_sha256) && digest(row.reviewed_activity_sha256)) &&
+      (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(a => Array.isArray(a) && cents(a[0]) && typeof a[1] === "string"))) &&
       isStrictDate(row.as_of) && method(row.method) && typeof row.reconciliation_id === "string" && Array.isArray(row.lots) &&
       row.lots.every(lot => lot && typeof lot.isin === "string" && typeof lot.reference === "string" && isStrictDate(lot.acquired_on) && lot.acquired_on <= row.as_of &&
         typeof lot.quantity === "string" && /^\d{1,15}(\.\d{1,9})?$/.test(lot.quantity) && Number(lot.quantity) > 0 && cents(lot.carrying_cents) && lot.carrying_cents >= 0);
@@ -162,9 +187,13 @@ export function openWrites(journals: readonly Journal[], isCovered: IsCovered, g
   return { open: all.filter(write => !done.includes(write)), done };
 }
 // A zero-net month can disappear after renumbering. A copy can match income down to the cent.
-export function rememberBrokerless({ lightyear_account, broker_account, broker_dimension_id }: AccountScope, journal?: Journal) {
+export function brokerlessFact({ lightyear_account, broker_account, broker_dimension_id }: AccountScope, journal?: Journal): BrokerlessFact | undefined {
   if (journal?.id && journal.document_number && journal.postings?.length && (/^LY:IN-/.test(journal.document_number) || !journal.postings.some(p => isPosting(p, broker_account, broker_dimension_id))))
-    accountFacts.upsert([{ lightyear_account, broker_account, broker_dimension_id, kind: "brokerless", id: journal.id, number: String(journal.document_number).trim(), day: journal.effective_date.slice(0, 10) }]);
+    return { lightyear_account, broker_account, broker_dimension_id, kind: "brokerless", id: journal.id, number: String(journal.document_number).trim(), day: journal.effective_date.slice(0, 10) };
+}
+export function rememberBrokerless(scope: AccountScope, journal?: Journal) {
+  const fact = brokerlessFact(scope, journal);
+  if (fact) accountFacts.upsert([fact]);
 }
 export function removeFacts(facts: readonly AccountFact[], journals: readonly Journal[] = []) {
   for (const fact of facts) if (fact.kind === "unfinished")

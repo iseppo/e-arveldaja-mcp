@@ -21,6 +21,7 @@ import { isStrictDate } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
 import { addUtcDays } from "../date-utils.js";
 import { CostBasisError } from "../lightyear/cost-basis.js";
+import { closedActivityDigest } from "../lightyear/closed-period.js";
 import type { Coverage, GivenAnswer } from "../lightyear/coverage.js";
 import type { Replay } from "../lightyear/replay.js";
 import { LIGHTYEAR_MAX_CSV_SIZE, parseAccountStatement, parseLightyearDate, unknownLightyearTypes, type AccountStatementRow } from "../lightyear/csv.js";
@@ -119,8 +120,15 @@ export async function readSource(params: {
           rows = read(addUtcDays(since, 1));
           notes.push(`Something up to the start line cannot be read, so movements that appear late before it are not noticed: ${error.message}`);
         }
+        // The saved evidence, proposed lots and save guard share this one
+        // reading. Never reuse these digests across invocations.
+        const digests = new Map<string, string>();
         // A cached page may predate a correction seen later on the same UTC day.
         return { rows, from: activity.readFrom, through, observedOn: input.booked_through, readOn: today, accountDigest: activity.evidence.account_digest,
+          closedActivityDigest: asOf => {
+            if (!digests.has(asOf)) digests.set(asOf, closedActivityDigest(activity, input, asOf));
+            return digests.get(asOf)!;
+          },
           currentActivity: !activity.cached && activity.reconciled && activity.evidence.current_coverage };
       },
     };

@@ -11,6 +11,8 @@ import { isMovementKey, MONTH_NUMBER } from "./movement-key.js";
 const DIGEST = / #([0-9a-f]{12})$/;
 export const baseNumber = (number: string) => number.trim().replace(DIGEST, "");
 export const numberDigest = (number: string) => DIGEST.exec(number.trim())?.[1];
+/** Includes transfer references, which never identify a generated trade or income journal. */
+export const hasStatementPrefix = (number: string) => /^(?:LY:)?(?:OR|CN|IN|RW|DD|DT|WL)-/i.test(number);
 /** The old monthly number and broker references used by releases through 0.64. Lightyear prints ten letters and digits, often a digit first. */
 export const legacyNumber = (number: string) => MONTH_NUMBER.test(number) ||
   /^LY:(?:OR|CN|IN|RW|DD)-[A-Z][A-Z0-9]*$/.test(number) ||

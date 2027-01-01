@@ -4,7 +4,7 @@ import type { EcbRateDeps, FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isStrictDate } from "../strict-date.js";
 import type { Journal } from "../types/api.js";
 import type { AccountScope } from "./account-facts.js";
-import { CostBasisError, costBasisSchema, decimal, holdingsFromLots, holdingsSchema, openingLots, splitShape, units, validStatementOrder } from "./cost-basis.js";
+import { CostBasisError, costBasisSchema, decimal, holdingsFromLots, holdingsSchema, splitShape, units, validateOpeningLots, validStatementOrder } from "./cost-basis.js";
 import { costComparisonSchema, openingFromHistory, splitQuantity, withSplits } from "./cost-comparison.js";
 import { reviewedLedgerDigest } from "./coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
@@ -37,6 +37,10 @@ interface Context {
 }
 
 type Positions = z.infer<typeof historicalPositionsSchema>;
+type ReviewPositions = Omit<Positions, "cost_basis"> & {
+  cost_basis: Omit<Positions["cost_basis"], "balances_and_fees_reconciled" | "complete_statement_confirmed">;
+};
+class HistoricalPositionError extends CostBasisError {}
 export type HistoricalPositionsPreview = Pick<Positions, "splits" | "no_split_isins"> & {
   carrying_cents: number; holdings: number;
   next_opening?: { isin: string; first_day: string; closing_quantity: string; opening_quantity: string; carrying_cents: number }[];
@@ -78,35 +82,62 @@ function investmentLedger(input: Positions, { journals, scope, investments, as_o
   return { carrying, costs };
 }
 
+/** Both review paths check the same original shares and split dates. Only
+ * the source of the EUR purchase costs differs. */
+export function historicalOrders(input: ReviewPositions, { as_of, rows, scope, investments }: Context) {
+  const { investment_account, cost_basis, splits = [], no_split_isins = [] } = input;
+  if (as_of !== cost_basis.as_of || investment_account === scope.broker_account || !investments.has(investment_account))
+    throw new CostBasisError("Check the opening date and investment account.");
+  validateOpeningLots(cost_basis);
+  const { lots } = cost_basis;
+  const orders = rows.filter(r => (r.type === "Buy" || r.type === "Sell") && !isCashEquivalentTicker(r.ticker));
+  if (!orders.every(validStatementOrder) || new Set(orders.map(r => r.reference)).size !== orders.length)
+    throw new CostBasisError("Check duplicate or invalid securities orders in the opening statement.");
+  const traded = new Set(orders.map(r => r.isin)), next = dayAfter(as_of);
+  if (splits.some(s => !traded.has(s.isin) || !isStrictDate(s.first_day) || s.first_day > next ||
+      s.old_shares === s.new_shares || no_split_isins.includes(s.isin)) ||
+      new Set(splits.map(s => s.isin + s.first_day)).size !== splits.length ||
+      new Set(no_split_isins).size !== no_split_isins.length || no_split_isins.some(isin => !traded.has(isin)))
+    throw new CostBasisError(`Check positions.splits through ${next}. Give each confirmed ratio once and use no_split_isins only for other traded securities.`);
+  const throughClose = splits.filter(s => s.first_day <= as_of);
+  const following = new Map(splits.filter(s => s.first_day === next).map(s => [s.isin, s]));
+  if (!isWholeHistory(withSplits([...rows], throughClose)))
+    throw new CostBasisError("The complete history must support every sale. Check missing orders and positions.splits effective by the close.");
+  return { lots, orders, throughClose, following, next };
+}
+
+export function checkedOpening(input: ReviewPositions, history: ReturnType<typeof historicalOrders>, replayed: Positions["cost_basis"]["lots"]) {
+  const { holdings, splits = [], no_split_isins = [] } = input;
+  const { lots, following, next } = history;
+  const held = new Map(holdings.map(h => [h.isin, units(h.quantity)])), computed = holdingsFromLots(replayed);
+  if (held.size !== holdings.length || held.size !== computed.length ||
+      computed.some(h => held.get(h.isin) !== units(h.quantity)) || !samePositions(lots, replayed, "fifo"))
+    throw new CostBasisError("The broker quantities or reconciled FIFO lots disagree with the order history.");
+  // The statement and journals above describe the close. A split before the
+  // next session restates only surviving FIFO quantities, once, for approval.
+  if ([...following.keys()].some(isin => !held.has(isin)))
+    throw new HistoricalPositionError("A next-day split needs a verified holding at the preceding close.");
+  const opening = lots.map(lot => {
+    const split = following.get(lot.isin);
+    return split ? { ...lot, quantity: splitQuantity(lot.quantity, split) } : lot;
+  });
+  const next_opening = holdingsFromLots(opening).filter(h => following.has(h.isin)).map(({ isin, quantity, carrying_cents }) =>
+    ({ isin, first_day: next, closing_quantity: decimal(held.get(isin)!), opening_quantity: quantity, carrying_cents }));
+  return { opening, evidence: { holdings: held.size,
+    ...(splits.length && { splits }), ...(no_split_isins.length && { no_split_isins }), ...(next_opening.length && { next_opening }) } };
+}
+
 /** The caller already checked full history, first deposit, settled day, account and cash. */
 export async function checkHistoricalPositions(input: Positions, context: Context): Promise<Result> {
-  const { scope, investments, rows, as_of, ecb, frozen } = context;
-  const { investment_account, cost_basis, holdings, reporting_method, splits = [], no_split_isins = [] } = input;
-  if (as_of !== cost_basis.as_of || investment_account === scope.broker_account || !investments.has(investment_account))
-    return { ok: false, message: "Check the opening date and dedicated investment account." };
+  const { scope, rows, as_of, ecb, frozen } = context;
+  const { reporting_method, no_split_isins = [] } = input;
   const ledger = investmentLedger(input, context);
   if (!ledger) return { ok: false, message: "Use a dedicated investment account and dimension with registered individual trades. Check missing, mixed or unverifiable entries." };
   try {
-    const lots = openingLots(cost_basis).lots;
-    const orders = rows.filter(r => (r.type === "Buy" || r.type === "Sell") && !isCashEquivalentTicker(r.ticker));
-    if (!orders.every(validStatementOrder) || new Set(orders.map(r => r.reference)).size !== orders.length)
-      return { ok: false, message: "Check duplicate or invalid securities orders in the opening statement." };
-    const traded = new Set(orders.map(r => r.isin)), next = dayAfter(as_of);
-    if (splits.some(s => !traded.has(s.isin) || !isStrictDate(s.first_day) || s.first_day > next ||
-        s.old_shares === s.new_shares || no_split_isins.includes(s.isin)) ||
-        new Set(splits.map(s => s.isin + s.first_day)).size !== splits.length ||
-        new Set(no_split_isins).size !== no_split_isins.length || no_split_isins.some(isin => !traded.has(isin)))
-      return { ok: false, message: `Check positions.splits through ${next}. Give each confirmed ratio once and use no_split_isins only for other traded securities.` };
-    const throughClose = splits.filter(s => s.first_day <= as_of);
-    const following = new Map(splits.filter(s => s.first_day === next).map(s => [s.isin, s]));
-    if (!isWholeHistory(withSplits([...rows], throughClose)))
-      return { ok: false, message: "The complete history must support every sale. Check missing orders and positions.splits effective by the close." };
+    const history = historicalOrders(input, context), { orders, throughClose } = history;
     const replay = await openingFromHistory({ rows: [...rows], period: { from: HISTORY_FROM, to: as_of } }, [],
       { method: "fifo", reporting_method, splits: throughClose, no_split_isins }, ecb, frozen);
-    const held = new Map(holdings.map(h => [h.isin, units(h.quantity)]));
-    if (held.size !== holdings.length || held.size !== replay.holdings.length ||
-        replay.holdings.some(h => held.get(h.isin) !== units(h.quantity)) || !samePositions(lots, replay.lots, "fifo"))
-      return { ok: false, message: "The broker quantities or reconciled FIFO lots disagree with the order history." };
+    const { opening, evidence } = checkedOpening(input, history, replay.lots);
     const costs = new Map(replay.orderCosts.map(c => [c.reference, c.cents]));
     for (const row of orders) {
       const cents = costs.get(row.reference), cash = replay.orderBrokerCents.get(row.reference);
@@ -117,22 +148,11 @@ export async function checkHistoricalPositions(input: Positions, context: Contex
     }
     if (ledger.costs.size || moneyToSafeCents(replay.total_carrying_eur) !== ledger.carrying)
       return { ok: false, message: "Individual investment postings or their closing balance differ from FIFO. Compare each order and the fee policy." };
-    // The statement and journals above describe the close. A split before the
-    // next session restates only surviving FIFO quantities, once, for approval.
-    if ([...following.keys()].some(isin => !held.has(isin)))
-      return { ok: false, message: "A next-day split needs a verified holding at the preceding close." };
-    const opening = lots.map(lot => {
-      const split = following.get(lot.isin);
-      return split ? { ...lot, quantity: splitQuantity(lot.quantity, split) } : lot;
-    });
-    const next_opening = holdingsFromLots(opening).filter(h => following.has(h.isin)).map(({ isin, quantity, carrying_cents }) =>
-      ({ isin, first_day: next, closing_quantity: decimal(held.get(isin)!), opening_quantity: quantity, carrying_cents }));
     const ledger_sha256 = reviewedLedgerDigest(context.journals, scope, as_of, input);
     return { ok: true, lots: opening, fxOutcomes: replay.fxOutcomes,
-      evidence: { ledger_sha256, carrying_cents: ledger.carrying, holdings: held.size,
-        ...(splits.length && { splits }), ...(no_split_isins.length && { no_split_isins }), ...(next_opening.length && { next_opening }) } };
+      evidence: { ledger_sha256, carrying_cents: ledger.carrying, ...evidence } };
   } catch (error) {
     if (!(error instanceof CostBasisError)) throw error;
-    return { ok: false, message: "Cannot verify FIFO. Check lots, trade data and ECB rates. Use positions.splits for confirmed exact splits or positions.no_split_isins for an owner-verified price jump without a split." };
+    return { ok: false, message: error instanceof HistoricalPositionError ? error.message : "Cannot verify FIFO. Check lots, trade data and ECB rates. Use positions.splits for confirmed exact splits or positions.no_split_isins for an owner-verified price jump without a split." };
   }
 }

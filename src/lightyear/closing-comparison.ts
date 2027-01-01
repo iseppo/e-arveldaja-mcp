@@ -2,7 +2,8 @@ import type { z } from "zod";
 import { isStrictDate } from "../strict-date.js";
 import type { Journal } from "../types/api.js";
 import { CostBasisError, holdingsSchema, units, type holdingsFromLots } from "./cost-basis.js";
-import type { Coverage } from "./coverage.js";
+import { compareMonth, transferChecks, type MonthlyInput } from "./closing-entries.js";
+import { reviewedDocumentDigest, type Coverage } from "./coverage.js";
 import { moneyToSafeCents } from "./fx.js";
 import { compareHistoricalCash, historicalCloseSchema } from "./historical-close.js";
 import { balancedEuroPostings, canonicalPoolPostings, hasCorrectionMarker, isEurJournal, isPosting, samePostings } from "./journal-evidence.js";
@@ -60,9 +61,10 @@ function compareCash(activity: LightyearActivity, input: ActivityInput, closing:
 }
 
 /** Use every registered posting on both targets, including the opening and entries without a broker leg. */
-function registeredBooks(ledger: readonly Journal[], accounts: RebuildAccounts, from: string, to: string) {
+function registeredBooks(ledger: readonly Journal[], accounts: RebuildAccounts, from: string, to: string, coverage: Coverage) {
   const { broker_account: broker, broker_dimension_id: cashDim, investment_account: investment, investment_dimension_id: assetDim } = accounts;
   const byId = new Map<number, Journal>(), period = new Set<number>(), drafts = new Set<number>(), invalid: number[] = [];
+  const related = new Set(coverage.groups.flatMap(group => group.ids)), children = new Map<number, Journal[]>();
   let cash = 0, assets = 0, cashSeen = false, initial = false;
   for (const j of ledger) {
     if (j.is_deleted) continue;
@@ -71,6 +73,11 @@ function registeredBooks(ledger: readonly Journal[], accounts: RebuildAccounts, 
       throw new CostBasisError("Check missing or duplicate journal IDs, dates and postings.");
     byId.set(j.id, j);
     if (day > to) continue;
+    if (j.parent_id) {
+      const family = children.get(j.parent_id) ?? [];
+      family.push(j);
+      children.set(j.parent_id, family);
+    }
     if (j.operation_type === "INITIAL") {
       if (initial) throw new CostBasisError("Multiple active opening journals need review.");
       initial = true;
@@ -83,6 +90,7 @@ function registeredBooks(ledger: readonly Journal[], accounts: RebuildAccounts, 
     }
     const selected = lines.filter(p => isPosting(p, broker, cashDim) || isPosting(p, investment, assetDim));
     if (!selected.length) continue;
+    related.add(j.id);
     if (day >= from) period.add(j.id);
     if (j.registered === false) { drafts.add(j.id); continue; }
     if (j.registered !== true || !isEurJournal(j) || !balancedEuroPostings(j.postings)) { invalid.push(j.id); continue; }
@@ -93,7 +101,17 @@ function registeredBooks(ledger: readonly Journal[], accounts: RebuildAccounts, 
       if (!Number.isSafeInteger(cash) || !Number.isSafeInteger(assets)) throw new CostBasisError("Registered balances exceed exact EUR cents.");
     }
   }
-  return { byId, period, drafts, invalid, cash: cashSeen ? cash : undefined, assets };
+  // Follow links even when a correction touches only a fee or income account.
+  // Set iteration visits newly added descendants once, including in malformed cycles.
+  const corrected = new Set<number>(), corrections: string[] = [];
+  for (const id of related) for (const child of children.get(id) ?? []) {
+    corrected.add(id);
+    related.add(child.id!);
+    corrections.push(reviewedDocumentDigest(child));
+    if (child.effective_date.slice(0, 10) >= from) period.add(child.id!);
+    if (child.registered === false) drafts.add(child.id!);
+  }
+  return { byId, period, drafts, invalid, cash: cashSeen ? cash : undefined, assets, corrected, corrections: corrections.sort() };
 }
 
 function compareBalance(books: number | undefined, expected: number | undefined, invalid: number[]) {
@@ -108,36 +126,65 @@ interface Comparison {
   activity: LightyearActivity; input: ActivityInput; accounts: RebuildAccounts;
   ledger: readonly Journal[]; coverage: Coverage; movements: readonly Movement[];
   projected: ReadonlyMap<string, ProposedJournal>; provisional: boolean;
+  monthly: MonthlyInput; banks: ReadonlySet<string>;
+  allocation?: { issue?: string; share: { opening_as_of: string; opening_unrelated_cents: number; opening_unrelated_journal_ids: number[];
+    later_unrelated_cents: number; later_unrelated_journal_ids: number[]; remaining_unrelated_cents: number;
+    first_negative_as_of?: string; first_negative_unrelated_cents?: number } };
   simulated?: { holdings: Holdings; pool: HeldUsd };
   closing?: Closing;
 }
 
 /** Compare to the detached replay. Never infer costs from the very entries under review. */
-export function compareClosing({ activity, input, accounts, ledger, coverage, movements, projected, provisional, simulated, closing }: Comparison) {
+export function compareClosing({ activity, input, accounts, ledger, coverage, movements, projected, provisional, simulated, closing, monthly, banks, allocation }: Comparison) {
   const { from, to } = activity.period;
-  const books = registeredBooks(ledger, accounts, from, to);
-  const grouped = new Set(coverage.groups.filter(g => g.monthly || g.keys.length !== 1 || g.ids.length !== 1).flatMap(g => g.keys));
+  const books = registeredBooks(ledger, accounts, from, to, coverage);
+  const transferCheck = transferChecks(movements, books.byId.values(), accounts, banks, coverage, books.corrected);
+  const groups = new Map<string, ReturnType<typeof compareMonth>>();
+  for (const group of coverage.groups) if (group.monthly || group.keys.length !== 1 || group.ids.length !== 1) {
+    const result = compareMonth(group, activity, monthly);
+    for (const key of group.keys) groups.set(key, result);
+  }
   const counts = { matches: 0, draft: 0, open: 0, disputed: 0, grouped: 0, different: 0, unverified: 0, transfer: 0, not_required: 0 };
-  const check = ({ reference, part_of, is_cash_fund, transfer }: Movement): keyof typeof counts => {
+  type Check = { entry_check: keyof typeof counts; entry_reason?: string; monthly_check?: ReturnType<typeof compareMonth>; transfer_check?: ReturnType<typeof transferCheck> };
+  const check = (movement: Movement): Check => {
+    const { reference, part_of, is_cash_fund, transfer, incomeParts } = movement;
     const key = part_of ?? reference, state = coverage.of(key), proposed = projected.get("LY:" + key);
-    if (transfer) return "transfer";
-    if (part_of) return "not_required";
-    if (state.state === "disputed") return "disputed";
-    if (is_cash_fund || proposed?.journal_free) return state.state === "booked" ? "different" : "not_required";
-    if (!proposed) return "unverified";
-    if (state.state !== "booked") return "open";
+    if (transfer) {
+      const transfer_check = transferCheck(movement);
+      if (transfer_check.status === "matches") books.period.delete(transfer_check.journal_id);
+      return { entry_check: transfer_check.status === "matches" ? "matches" : "transfer", transfer_check };
+    }
+    if (part_of) return { entry_check: "not_required" };
+    if (state.state === "disputed") return { entry_check: "disputed" };
+    if (is_cash_fund || proposed?.journal_free) return { entry_check: state.state === "booked" ? "different" : "not_required" };
+    if (!proposed) return { entry_check: "unverified" };
+    if (state.state !== "booked") return { entry_check: "open" };
     for (const id of state.ids) books.period.delete(id);
-    if (grouped.has(key) || state.ids.length !== 1) return "grouped";
+    if (state.ids.some(id => books.corrected.has(id)))
+      return { entry_check: "different", entry_reason: "A linked correction or reversal needs review." };
+    if (state.ids.some(id => books.byId.get(id)?.registered === false)) {
+      for (const id of state.ids) if (books.byId.get(id)?.registered === false) books.drafts.add(id);
+      return { entry_check: "draft" };
+    }
+    const monthly_check = groups.get(key);
+    if (monthly_check) return { entry_check: monthly_check.status === "matches" ? "matches" :
+      monthly_check.status === "needs_review" ? "different" : "grouped", monthly_check };
+    if (state.ids.length !== 1) return { entry_check: "grouped" };
     const entry = books.byId.get(state.ids[0]!);
-    if (!entry || state.by !== "tool" || baseNumber(entry.document_number ?? "") !== proposed.document_number) return "unverified";
-    if (entry.registered === false) { books.drafts.add(entry.id!); return "draft"; }
+    if (!entry || state.by !== "tool" || baseNumber(entry.document_number ?? "") !== proposed.document_number) return { entry_check: "unverified" };
     if (entry.registered !== true || entry.operation_type !== "ENTRY" || hasCorrectionMarker(entry) ||
         entry.effective_date.slice(0, 10) !== proposed.date ||
         !isEurJournal(entry) || !balancedEuroPostings(entry.postings) ||
-        !samePostings(canonicalPoolPostings(entry.postings, entry), proposed.postings)) return "different";
-    return "matches";
+        !samePostings(canonicalPoolPostings(entry.postings, entry), proposed.postings)) return { entry_check: "different" };
+    if (incomeParts?.tax && incomeParts.fee && accounts.tax_account === accounts.distribution_fee_account)
+      return { entry_check: "unverified", entry_reason: "Withheld tax and fee share one account. Check the separate deductions." };
+    return { entry_check: "matches" };
   };
-  const checks = movements.map(movement => { const result = check(movement); counts[result]++; return result; });
+  const checks = movements.map(movement => { const result = check(movement); counts[result.entry_check]++; return result; });
+  const share = allocation?.share;
+  const overdrawn = !!share?.first_negative_as_of;
+  const adjusted = !!share && !allocation?.issue && !overdrawn;
+  if (adjusted) for (const id of share.later_unrelated_journal_ids) books.period.delete(id);
   const extras = [...books.period], drafts = [...books.drafts];
   const entries = {
     status: status(!extras.length && !drafts.length && !books.invalid.length && counts.matches + counts.not_required === movements.length),
@@ -150,9 +197,17 @@ export function compareClosing({ activity, input, accounts, ledger, coverage, mo
   const unavailable = unverified(ready ? "Supply the broker close in simulate_month.closing." : reason);
   const holdings = ready && closing ? compareHoldings(ready.holdings, closing) : unavailable;
   const cash = ready && closing ? compareCash(activity, input, closing, ready.pool) : unavailable;
+  // An overdrawn allocation cannot justify increasing the registered balance.
+  // Compare the raw cents and keep the deficit visible even if a later purchase offsets it.
+  const assets = books.assets - (adjusted ? share.remaining_unrelated_cents : 0);
+  if (!Number.isSafeInteger(assets)) throw new CostBasisError("The Lightyear investment balance exceeds exact EUR cents.");
   const investment_balance = {
     accounts_id: accounts.investment_account, accounts_dimensions_id: accounts.investment_dimension_id ?? null,
-    ...compareBalance(books.assets, ready ? ready.holdings.reduce((total, h) => total + h.carrying_cents, 0) : undefined, books.invalid),
+    ...(share && { ...share, raw_registered_cents: books.assets, adjustment_applied: adjusted }),
+    ...(allocation?.issue && !overdrawn ? unverified(allocation.issue)
+      : compareBalance(assets, ready ? ready.holdings.reduce((total, h) => total + h.carrying_cents, 0) : undefined, books.invalid)),
+    ...(overdrawn && { status: "needs_review" as const,
+      reason: "Disposals exceeded the other holdings. Check the first negative day. The comparison uses the unadjusted registered balance." }),
   };
   const broker_balance = {
     accounts_id: accounts.broker_account, accounts_dimensions_id: accounts.broker_dimension_id ?? null,
@@ -162,5 +217,5 @@ export function compareClosing({ activity, input, accounts, ledger, coverage, mo
   const checksMade = { entries, holdings, cash, investment_balance, broker_balance };
   const statuses = Object.values(checksMade).map(c => c.status);
   const overall: Status = statuses.includes("needs_review") ? "needs_review" : statuses.includes("unverified") ? "unverified" : "matches";
-  return { checks, reconciliation: { status: overall, ...checksMade } };
+  return { checks, corrections: books.corrections, reconciliation: { status: overall, ...checksMade } };
 }

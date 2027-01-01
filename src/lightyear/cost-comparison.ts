@@ -133,7 +133,7 @@ export function savedSaleSplitReview(rows: readonly AccountStatementRow[], openi
 }
 
 /** Lightyear shows splits nowhere. A sale beyond the holding or a price jump while shares are held is a question for the owner, never an answer. */
-function refuseUnexplainedSplit(rows: AccountStatementRow[], printed: ReadonlyMap<number, AccountStatementRow>, options: Pick<Options, "splits" | "no_split_isins">): void {
+export function refuseUnexplainedSplit(rows: AccountStatementRow[], printed: ReadonlyMap<number, AccountStatementRow>, options: Pick<Options, "splits" | "no_split_isins">): void {
   const last = new Map<string, { row: AccountStatementRow; held: bigint }>();
   const orders = rows.filter(row => (row.type === "Buy" || row.type === "Sell") && !skip.has(row.ticker) && validStatementOrder(row) && !options.no_split_isins?.includes(row.isin))
     .sort(byTime);

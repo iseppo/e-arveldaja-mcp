@@ -31,6 +31,40 @@ describe("reviewed opening evidence", () => {
   const ledger_sha256 = digest(receipt, adjustment);
   const historical_review = { ...investment, as_of: S, ledger_sha256, review_id: "a".repeat(64), positions_sha256: "b".repeat(64), links: [],
     account_digest: "c".repeat(64), reporting_method: "efs_fair_value" } satisfies StartFact["historical_review"];
+  const closed_period = { activity_sha256: "d".repeat(64), allocation_sha256: "e".repeat(64), opening_lots_sha256: "f".repeat(64),
+    unrelated_cents: 500, unrelated_journal_ids: [4] };
+  it("binds the reviewed allocation and active corrections including later indirect children", () => {
+    const target = { ...investment, closed_period };
+    const original = reviewedLedgerDigest([receipt, adjustment], SCOPE, S, target);
+    const child = journal(3, COVERED, "", { 8330: 1, 8335: -1 }, { parent_id: adjustment.id });
+    const nested = journal(4, COVERED, "", { 8330: -1, 8335: 1 }, { parent_id: child.id });
+    const first = reviewedLedgerDigest([receipt, adjustment, child], SCOPE, S, target);
+    expect(first).not.toBe(original);
+    expect(reviewedLedgerDigest([nested, receipt, adjustment, child], SCOPE, S, target)).not.toBe(first);
+    expect(reviewedLedgerDigest([{ ...nested, is_deleted: true }, receipt, adjustment, child], SCOPE, S, target)).toBe(first);
+    expect(reviewedLedgerDigest([receipt, adjustment, { ...child, parent_id: 999 }], SCOPE, S, target)).toBe(original);
+    for (const change of [{ allocation_sha256: "a".repeat(64) }, { activity_sha256: "a".repeat(64) }, { opening_lots_sha256: "a".repeat(64) },
+      { unrelated_cents: 501 }, { unrelated_journal_ids: [5] }]) {
+      expect(reviewedLedgerDigest([receipt, adjustment], SCOPE, S, { ...investment, closed_period: { ...closed_period, ...change } })).not.toBe(original);
+    }
+  });
+  it("rejects malformed or partial closed-period proof without changing legacy review acceptance", () => {
+    const reviewed = { ...historical_review, closed_period };
+    expect(isAccountFact({ ...start, historical_review: reviewed })).toBe(true);
+    for (const change of [{ usd_cents: 500 }, { eur_cents: 400 }, { usd_cents: 500, eur_cents: 400 }, { residual_cents: 50 }]) {
+      expect(isAccountFact({ ...start, ...change, historical_review: reviewed })).toBe(false);
+      expect(isAccountFact({ ...start, ...change, historical_review })).toBe(true);
+    }
+    for (const missing of Object.keys(closed_period)) {
+      const partial = { ...closed_period };
+      Reflect.deleteProperty(partial, missing);
+      expect(isAccountFact({ ...start, historical_review: { ...reviewed, closed_period: partial } })).toBe(false);
+    }
+    for (const change of [{ unrelated_cents: 1.5 }, { unrelated_cents: 2 ** 53 }, { unrelated_journal_ids: [] },
+      { unrelated_journal_ids: [1, 1] }, { unrelated_journal_ids: [0] }, { unrelated_journal_ids: [2 ** 53] }, { activity_sha256: "x".repeat(64) }]) {
+      expect(isAccountFact({ ...start, historical_review: { ...reviewed, closed_period: { ...closed_period, ...change } } })).toBe(false);
+    }
+  });
   it("binds the reference, parent and non-cash corrections through the cutoff", () => {
     expect(digest({ ...receipt, document_number: "IN-NEW" }, adjustment)).not.toBe(ledger_sha256);
     expect(digest({ ...receipt, parent_id: 3 }, adjustment)).not.toBe(ledger_sha256);

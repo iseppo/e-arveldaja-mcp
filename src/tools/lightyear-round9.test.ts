@@ -56,18 +56,19 @@ describe("review 9, first part", () => {
     const april = await book(rows, { ...APRIL, source }, ["trades"], march);
     expect(made(april), april.text).toHaveLength(2);
     expect(lines(made(april)[1])).toEqual({ 1550: 151, 1120: -151 });
-    expect(april.text).not.toContain("8960");
+    // Random handles and untrusted-text delimiters can contain the same four digits.
+    expect(april.text).not.toMatch(/"journal_id":8960\b/);
   });
   it.each(SOURCES)("2: an entry for a whole month, made by hand, is asked about (%s)", async source => {
     const rows = rowsOf([eurbuy("2026-03-10T09:00:00Z", 15100), eurbuy("2026-03-20T09:00:00Z", 17100)]);
     const after = await book(rows, { ...MARCH, source }, BOTH, start("fifo", 0, [hand("2026-03-31", { 1550: 322, 1120: -322 })]));
     expect(made(after), after.text).toEqual([]);
-    expect(after.text).toContain("8960");
+    expect(after.text).toMatch(/"journal_id":8960\b/);
   });
   it.each(SOURCES)("3: income that settles accrued interest is not booked again (%s)", async source => {
     const after = await book(rowsOf([interest("2026-03-10T09:00:00Z", 800, 2)]), { ...MARCH, source }, BOTH, start("fifo", 0, [hand("2026-03-12", { 1120: 8, 1390: -8 })]));
     expect(made(after), after.text).toEqual([]);
-    expect(after.text).toContain("8960");
+    expect(after.text).toMatch(/"journal_id":8960\b/);
   });
   it("4: what a file of that day could not show is named or booked after a change of source", async () => {
     const plain = movement({ id: 3, at: "2026-03-31T19:00:00Z", kind: "eurincome", usd: 322 }), fund = twinIncome(plain.at, "Distribution", "EUR", 3.22);

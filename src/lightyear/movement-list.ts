@@ -2,7 +2,7 @@ import { LIGHTYEAR_OVERLAP_DAYS, LIGHTYEAR_REPLACEMENT_DAYS } from "../ledger-ev
 import { createConnectionScopedBundleStore } from "../connection-scoped-bundle-store.js";
 import { addUtcDays } from "../date-utils.js";
 import { isStrictDate } from "../strict-date.js";
-import { accountFacts, factsOf, isOfAccount, type AccountScope } from "./account-facts.js";
+import { accountFacts, factsOf, isOfAccount, type AccountScope, type ReadingFact } from "./account-facts.js";
 import { isCashEquivalentTicker, lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { isMovementKey } from "./movement-key.js";
 import { completeThroughOf, SETTLES_WITHIN } from "./settlement.js";
@@ -124,6 +124,8 @@ export interface Reading {
   observedOn?: string; observedFrom?: string; undatedUntil?: string; currentActivity?: boolean; readOn?: string;
   /** MCP only. The selected listAccounts ID is distinct from the short statement code. */
   accountDigest?: string;
+  /** Recheck a closed period against the full source, outside the retained overlap. */
+  closedActivityDigest?: (asOf: string) => string;
 }
 /** The last complete day of a file: Lightyear shows a movement up to a week late, and only the owner knows when the file was made. */
 export function fileThrough(last: string, exported_on?: string): string {
@@ -264,7 +266,7 @@ export function coveredThrough(scope: AccountScope, since: string, list?: Moveme
   return saved.covered_through;
 }
 /** Months that lie wholly more than two weeks before the start are not needed. */
-export function saveMovements(scope: AccountScope, list: MovementList, since: string, covered_through: string): void {
+export function movementRecords(scope: AccountScope, list: MovementList, since: string, covered_through: string, existing: readonly MovementMonth[]) {
   const months = new Map<string, MovementMonth["movements"]>(), first = neededFrom(since);
   for (const [key, entry] of list) {
     // Keep the original month as the storage key even if a corrected sweep
@@ -275,10 +277,17 @@ export function saveMovements(scope: AccountScope, list: MovementList, since: st
     month[key] = { rows: entry.rows.map(pack), count: entry.count, observedOn: entry.observedOn, observedBy: entry.observedBy, undatedUntil: entry.undatedUntil, sinceReading: entry.sinceReading, pending: entry.pending, references: entry.references, last: entry.last?.map(pack), ...(entry.changed === undefined ? {} : { changed: entry.changed === "gone" ? entry.changed : entry.changed.map(pack) }) };
     months.set(day.slice(0, 7), month);
   }
-  const others = (movementStore.read() ?? []).filter(row => !isOfAccount(row, scope));
-  movementStore.replace([...others, ...[...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, movements]) => ({ ...scope, month, movements }))]);
+  const others = existing.filter(row => !isOfAccount(row, scope));
+  const records = [...others, ...[...months].sort(([a], [b]) => a.localeCompare(b)).map(([month, movements]) => ({ ...scope, month, movements }))];
+  const reading: ReadingFact = { ...scope, kind: "reading", covered_through, movement_count: [...months.values()].reduce((count, month) => count + Object.keys(month).length, 0) };
+  return { records, reading };
+}
+
+export function saveMovements(scope: AccountScope, list: MovementList, since: string, covered_through: string): void {
+  const { records, reading } = movementRecords(scope, list, since, covered_through, movementStore.read() ?? []);
+  movementStore.replace(records);
   // Last: without the movements the days are not known.
-  accountFacts.upsert([{ ...scope, kind: "reading", covered_through, movement_count: [...months.values()].reduce((count, month) => count + Object.keys(month).length, 0) }]);
+  accountFacts.upsert([reading]);
 }
 
 /** Why a reading that starts later is refused. */

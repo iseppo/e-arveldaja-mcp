@@ -1,13 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetBooks, freshBooks } from "../__fixtures__/lightyear-books.js";
-import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { BANK_JOURNAL, poolOpening, rateFetch, setupPoolTool, type PoolToolEnv } from "../__fixtures__/lightyear-pool-harness.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, type Twin } from "../__fixtures__/lightyear-twin.js";
-import { accountFacts } from "../lightyear/account-facts.js";
+import { accountFacts, factsOf, type StartFact } from "../lightyear/account-facts.js";
+import { bindClosedLots, closedActivityDigest } from "../lightyear/closed-period.js";
+import { lotsDigest } from "../lightyear/cost-basis.js";
+import { savePeriods } from "../lightyear/cost-method-periods.js";
+import { reviewedLedgerDigest } from "../lightyear/coverage.js";
+import { parseActivity, type ActivityInput } from "../lightyear/mcp-activity.js";
 import { monthReference } from "../lightyear/movement-key.js";
 import { withDigest } from "../lightyear/numbers.js";
+import { positionsDigest } from "../lightyear/positions.js";
 import type { Journal } from "../types/api.js";
-import type { LightyearMonthSimulationPayload } from "./lightyear-investments.js";
+import type { LightyearMonthSimulationPayload, LightyearTradesPayload } from "./lightyear-investments.js";
 
 const today = "2026-10-31", through = "2026-10-20", account_id = "acct-example", isin = "DE0007164600";
 const accounts = {
@@ -41,6 +47,12 @@ const args = {
   usd_cents: 12500, usd_carrying_eur_cents: 10000, closing,
   lots: [1000, 3000].map((carrying_cents, i) => ({ isin, reference: "A" + i, acquired_on: "2026-03-0" + (3 + i), quantity: "1", carrying_cents })),
 };
+// A reviewed cutoff requires zero USD in both cash and savings.
+const reviewedHistory = [...history, twinOrder("2026-03-07T10:00:00Z", "Sell", "ICSUSSDP", 25, 1),
+  twinConversion("2026-03-08T10:00:00Z", "USD", 125, 100)];
+const reviewedActivity = (period?: Twin[]) => activity(period, reviewedHistory);
+const reviewedArgs = { ...args, usd_cents: 0, usd_carrying_eur_cents: 0,
+  closing: { ...closing, cash: cash(469, 10), savings: closing.savings.slice(0, 1) } };
 const posted = (journal: Journal, reference: string) => ({
   ...journal, document_number: withDigest("LY:" + reference, journal.effective_date, journal.postings, () => true),
 });
@@ -48,10 +60,36 @@ const saleKey = "OR-20261006T100000-SELL-EUR-SAP-1";
 const firstSale = (cost = 10, date = "2026-10-06") => posted(hand(2, date, posting(1120, 59), posting(8335, 1), posting(1550, -cost), posting(8330, cost - 60)), saleKey);
 const opening = hand(1, "2026-03-31", posting(1120, 460), posting(1550, 40), posting(1020, -500));
 const receipt = posted(hand(3, "2026-10-07", posting(1120, 8), posting(8610, 2), posting(8320, -10)), "IN-20261007T100000-DIVIDEND-USD-AMD");
+const outside = { ...hand(4, "2026-03-10", posting(1550, 40), posting(1020, -40, 71)), operation_type: "TRANSACTION" };
+const disposal = { ...hand(5, "2026-10-12", posting(1550, -40), posting(1020, 44, 71), posting(8330, -4)), operation_type: "TRANSACTION" };
+const secondSale = twinOrder("2026-10-09T10:00:00Z", "Sell", "SAP", 1, 60, 1);
+const saleGroup = posted({ ...hand(2, "2026-10-31", posting(1120, 118), posting(8335, 2), posting(1550, -40), posting(8330, -80)),
+  title: "Lightyear 2026-10 trades (2) efs_fair_value 798c56f3b03b8959046c7548 (FIFO)" },
+  monthReference("TESTACCT1", "2026-10", [saleKey, "OR-20261009T100000-SELL-EUR-SAP-1"]));
 
-function summary(journals: Journal[] = [opening, firstSale(), receipt]) {
+async function reviewedOpening({ ledger, api }: Pick<PoolToolEnv<unknown>, "ledger" | "api">, input: ActivityInput = reviewedActivity(), asOf = args.as_of) {
+  const roles = { chart: await api.readonly.getAccounts(), dimensions: await api.readonly.getAccountDimensions(), banks: new Set(["1020/71"]) };
+  const start = poolOpening(0, 0, "1.25", asOf), parsed = parseActivity(input)!;
+  start.supporting = [1];
+  start.last_journal_id = 4;
+  const review: NonNullable<StartFact["historical_review"]> = {
+    account_digest: parsed.evidence.account_digest, review_id: "a".repeat(64), as_of: asOf, reporting_method: "efs_fair_value", links: [],
+    ledger_sha256: "", positions_sha256: positionsDigest(args.lots, "fifo"), investment_account: 1550, investment_dimension_id: null,
+    closed_period: { activity_sha256: closedActivityDigest(parsed, input, asOf), allocation_sha256: "c".repeat(64),
+      opening_lots_sha256: lotsDigest(args.lots), unrelated_cents: ledger.has(4) ? 4000 : 0, unrelated_journal_ids: ledger.has(4) ? [4] : [] },
+  };
+  review.ledger_sha256 = reviewedLedgerDigest([...ledger.values()], start, asOf, review);
+  start.historical_review = review;
+  accountFacts.upsert([start, bindClosedLots(start, { kind: "lots", lightyear_account: start.lightyear_account,
+    broker_account: start.broker_account, broker_dimension_id: null, as_of: asOf, method: "fifo", reconciliation_id: "OCT", lots: args.lots },
+    [...ledger.values()], review.closed_period!.activity_sha256, roles)]);
+  savePeriods([{ method: "fifo", from: null }], new Date().toISOString());
+  return roles;
+}
+
+function summary(journals: Journal[] = [opening, firstSale(), receipt], defaults = { simulate_month: args, mcp_activity: activity() }) {
   const tool = setupPoolTool<LightyearMonthSimulationPayload>("lightyear_portfolio_summary",
-    { file_path: undefined, simulate_month: args, mcp_activity: activity() }, { journals, fetch: rateFetch("1.25") });
+    { file_path: undefined, ...defaults }, { journals, fetch: rateFetch("1.25") });
   return { ...tool, async run(overrides: Record<string, unknown> = {}) {
     const before = tool.store.read();
     const { payload } = await tool.run(overrides);
@@ -61,6 +99,7 @@ function summary(journals: Journal[] = [opening, firstSale(), receipt]) {
     return payload;
   } };
 }
+const reviewedSummary = (journals: Journal[]) => summary(journals, { simulate_month: reviewedArgs, mcp_activity: reviewedActivity() });
 beforeEach(() => {
   freshBooks();
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -144,6 +183,112 @@ describe("Lightyear registered close comparison", () => {
     expect((await tool.run()).reconciliation).toMatchObject({ status: "needs_review", entries: { extra_count: 2 }, investment_balance: { difference_cents: 0 } });
   });
 
+  it("keeps the raw shared target visible and removes only explicit independent transactions after the reviewed opening", async () => {
+    const tool = reviewedSummary([opening, firstSale(), receipt, outside, disposal]);
+    const simulate_month = { ...reviewedArgs, unrelated_journal_ids: [5] };
+    expect(await tool.run({ simulate_month })).toMatchObject({ category: "lightyear_simulation_refused" });
+    await reviewedOpening(tool);
+    const before = await tool.run();
+    expect(before.reconciliation).toMatchObject({ status: "needs_review", entries: { extra_journal_ids: [5] },
+      investment_balance: { raw_registered_cents: 3000, opening_unrelated_cents: 4000, registered_cents: -1000, difference_cents: -4000 } });
+    const verified = await tool.run({ simulate_month, mcp_activity: { activity_ref: before.activity_ref } });
+    expect(verified.reconciliation).toMatchObject({ status: "matches", entries: { extra_count: 0 },
+      investment_balance: { raw_registered_cents: 3000, opening_unrelated_journal_ids: [4], later_unrelated_cents: -4000,
+        later_unrelated_journal_ids: [5], remaining_unrelated_cents: 0, adjustment_applied: true, registered_cents: 3000, difference_cents: 0 } });
+    expect(verified.comparison_id).not.toBe(before.comparison_id);
+    tool.ledger.get(5)!.title = "Revised sale";
+    expect((await tool.run({ simulate_month })).comparison_id).not.toBe(verified.comparison_id);
+    for (const unrelated_journal_ids of [[4], [5, 5], [2], [909]]) {
+      expect(await tool.run({ simulate_month: { ...simulate_month, unrelated_journal_ids } })).toMatchObject({ category: "lightyear_simulation_refused" });
+    }
+    for (const change of [{ registered: false }, { operation_type: "ENTRY" }, { effective_date: "2026-10-22" },
+      { postings: hand(5, disposal.effective_date, posting(1550, -40.01), posting(1020, 40, 71)).postings }]) {
+      tool.ledger.set(5, { ...disposal, ...change });
+      expect(await tool.run({ simulate_month })).toMatchObject({ category: "lightyear_simulation_refused" });
+    }
+  });
+
+  it("reports a one-cent over-disposal and never offsets it with a later purchase", async () => {
+    const sold = { ...hand(5, "2026-10-11", posting(1550, -40.01), posting(1020, 40.01, 71)), operation_type: "TRANSACTION" };
+    const bought = { ...hand(6, "2026-10-12", posting(1550, 0.01), posting(1020, -0.01, 71)), operation_type: "TRANSACTION" };
+    const tool = reviewedSummary([opening, firstSale(), receipt, outside, sold]);
+    await reviewedOpening(tool);
+    const check = (ids: number[]) => tool.run({ simulate_month: { ...reviewedArgs, unrelated_journal_ids: ids } });
+    const overdrawn = { status: "needs_review", adjustment_applied: false, first_negative_as_of: "2026-10-11", first_negative_unrelated_cents: -1 };
+    expect((await check([5])).reconciliation).toMatchObject({ status: "needs_review", cash: { status: "matches" },
+      investment_balance: { ...overdrawn, opening_unrelated_cents: 4000, opening_unrelated_journal_ids: [4],
+        later_unrelated_cents: -4001, later_unrelated_journal_ids: [5], remaining_unrelated_cents: -1,
+        raw_registered_cents: 2999, registered_cents: 2999, expected_cents: 3000, difference_cents: -1 } });
+    // Both the ledger and the request list the later purchase first.
+    tool.ledger.delete(5);
+    tool.ledger.set(6, bought);
+    tool.ledger.set(5, sold);
+    expect((await check([6, 5])).reconciliation).toMatchObject({ status: "needs_review",
+      investment_balance: { ...overdrawn, later_unrelated_cents: -4000, remaining_unrelated_cents: 0, difference_cents: 0 } });
+    tool.ledger.set(6, { ...bought, effective_date: sold.effective_date });
+    expect((await check([5, 6])).reconciliation).toMatchObject({ status: "matches",
+      investment_balance: { remaining_unrelated_cents: 0, adjustment_applied: true } });
+  });
+
+  it("refuses a stale reviewed cutoff, a new target or swapped opening costs with the same total", async () => {
+    const tool = reviewedSummary([opening, firstSale(), receipt, outside]);
+    await reviewedOpening(tool);
+    expect((await tool.run()).reconciliation.status).toBe("matches");
+    const swapped = args.lots.map((lot, i) => ({ ...lot, carrying_cents: args.lots[1 - i]!.carrying_cents }));
+    for (const change of [{ lots: swapped }, { usd_cents: 12501 }, { reporting_method: "efs_micro_abridged_cost" }, { method: "weighted_average" },
+      { lightyear_account: "OTHER" }, { accounts: { ...accounts, investment_account: 1390 } }]) {
+      expect(await tool.run({ simulate_month: { ...reviewedArgs, ...change } })).toMatchObject({ category: "lightyear_simulation_refused" });
+    }
+    const stale = activity([sale, income], [...reviewedHistory, twinDeposit("2026-04-04T10:00:00Z", 5)]);
+    expect(await tool.run({ mcp_activity: stale })).toMatchObject({ category: "lightyear_simulation_refused" });
+    tool.api.readonly.getBankAccounts.mockRejectedValueOnce(new Error("not available"));
+    expect(await tool.run()).toMatchObject({ category: "lightyear_simulation_refused" });
+    tool.ledger.get(4)!.title = "Changed";
+    expect(await tool.run()).toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+
+  it("rechecks bank and chart roles before applying the reviewed allocation in a simulation", async () => {
+    const tool = reviewedSummary([opening, firstSale(), receipt, outside]), api = tool.api.readonly;
+    const { chart, dimensions } = await reviewedOpening(tool);
+    api.getAccountDimensions.mockClear();
+    expect((await tool.run()).reconciliation.status).toBe("matches");
+    expect(api.getAccountDimensions.mock.calls).toEqual([[{ fresh: true }]]);
+    api.getAccountDimensions.mockResolvedValue([...dimensions, { id: 72, accounts_id: 1550 }]);
+    api.getBankAccounts.mockResolvedValueOnce([{ id: 1, accounts_dimensions_id: 71 }, { id: 2, accounts_dimensions_id: 72 }]);
+    expect(await tool.run()).toMatchObject({ category: "lightyear_simulation_refused" });
+    api.getAccounts.mockResolvedValue(chart.map((a: { id: number }) => a.id === 1020 ? { ...a, account_type_est: "Tulud" } : a));
+    expect(await tool.run()).toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+
+  it.each([true, false])("verifies saved lots, activity and the ledger at the successor date (shared balance %s)", async shared => {
+    const tool = reviewedSummary([opening, firstSale(), receipt, ...(shared ? [outside] : [])]);
+    const roles = await reviewedOpening(tool);
+    const simulate_month = { ...reviewedArgs, as_of: "2026-10-07", lots: args.lots.slice(1), usd_cents: 1000, usd_carrying_eur_cents: 800 };
+    const input = { ...reviewedActivity(), from: "2026-10-08" };
+    const run = (mcp_activity = input) => tool.run({ mcp_activity, simulate_month });
+    expect((await run()).reconciliation.investment_balance).toMatchObject({ status: "unverified", adjustment_applied: false,
+      raw_registered_cents: shared ? 7000 : 3000 });
+    const start = factsOf("start")[0]!, initial = factsOf("lots", start)[0]!;
+    accountFacts.upsert([{ ...initial, lots: initial.lots.map(lot => ({ ...lot, reference: "OLD" + lot.reference })) }]);
+    expect(await run()).toMatchObject({ category: "lightyear_simulation_refused" });
+    const next = { ...initial, as_of: simulate_month.as_of, lots: simulate_month.lots };
+    const bound = bindClosedLots(start, next, [...tool.ledger.values()], closedActivityDigest(parseActivity(input)!, input, next.as_of), roles);
+    accountFacts.upsert([bound]);
+    expect((await run()).reconciliation).toMatchObject({ status: "matches", investment_balance: { adjustment_applied: true, registered_cents: 3000 } });
+    const altered = twinOrder("2026-10-06T10:00:00Z", "Sell", "SAP", 1, 61, 2);
+    expect(await run({ ...reviewedActivity([altered, income]), from: input.from })).toMatchObject({ category: "lightyear_simulation_refused" });
+    accountFacts.upsert([{ ...bound, lots: bound.lots.map(lot => ({ ...lot, reference: "OLD" + lot.reference })) }]);
+    expect(await run()).toMatchObject({ category: "lightyear_simulation_refused" });
+    accountFacts.upsert([bound, { ...start, last_journal_id: 99 }]);
+    expect(await run()).toMatchObject({ category: "lightyear_simulation_refused" });
+    accountFacts.upsert([start]);
+    tool.api.readonly.getBankAccounts.mockRejectedValueOnce(new Error("not available"));
+    expect(await run()).toMatchObject({ category: "lightyear_simulation_refused" });
+    expect((await run()).reconciliation.status).toBe("matches");
+    tool.ledger.get(3)!.title = "Changed";
+    expect(await run()).toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+
   it("binds the comparison to investment-only evidence even when totals and movement statuses stay unchanged", async () => {
     const tool = summary();
     tool.ledger.set(10, hand(10, "2026-04-04", posting(1550, 1), posting(8330, -1)));
@@ -178,6 +323,191 @@ describe("Lightyear registered close comparison", () => {
   it("distinguishes a monthly aggregate from independent postings", async () => {
     const grouped = posted(firstSale(), monthReference("TESTACCT1", "2026-10", [saleKey]));
     expect((await summary([opening, grouped, receipt]).run()).reconciliation).toMatchObject({ status: "needs_review", entries: { grouped: 1 } });
+  });
+
+  it("verifies the monthly members, their individual FIFO costs, policy and both posting sides", async () => {
+    vi.setSystemTime(new Date("2026-11-08T12:00:00Z"));
+    const date = "2026-10-31", second = secondSale;
+    const reference = monthReference("TESTACCT1", "2026-10", [saleKey, "OR-20261009T100000-SELL-EUR-SAP-1"]);
+    // Recorded by book_lightyear_trades for FIFO 10 + 30 and 10.01 + 29.99. All four totals agree.
+    const group = saleGroup, title = group.title!;
+    const tool = summary([opening, group, receipt]);
+    const run = () => tool.run({ mcp_activity: { ...activity([sale, income, second]), through: date, booked_through: "2026-11-08" },
+      simulate_month: { ...args, closing: { ...closing, date, cash: cash(428, 110), holdings: [] } } });
+    const correct = await run();
+    expect(correct.reconciliation).toMatchObject({ status: "matches", entries: { matches: 3 } });
+    expect(correct.movements.filter(m => m.kind === "trade")).toMatchObject([1, 2].map(() => ({
+      entry_check: "matches", monthly_check: { status: "matches", journal_id: 2, member_count: 2 },
+    })));
+    tool.ledger.set(2, { ...group, title: title.replace("798c56f3b03b8959046c7548", "78b369fdd6a681425b300f0e") });
+    const offset = await run();
+    expect(offset.reconciliation).toMatchObject({ status: "needs_review", entries: { different: 2 },
+      investment_balance: { status: "matches" }, broker_balance: { status: "matches" } });
+    expect(offset.movements.find(m => m.kind === "trade")).toMatchObject({ monthly_check: { reason: expect.stringContaining("detail") } });
+    tool.ledger.set(2, posted({ ...hand(2, date, posting(1120, 118), posting(8335, 2.01), posting(1550, -40), posting(8330, -80.01)), title }, reference));
+    expect((await run()).reconciliation.entries.different).toBe(2);
+    tool.ledger.set(2, { ...group, title: title.replace("efs_fair_value", "efs_micro_abridged_cost") });
+    expect((await run()).reconciliation.status).toBe("needs_review");
+    tool.ledger.set(2, { ...group, title: undefined });
+    expect((await run()).reconciliation.entries.grouped).toBe(2);
+    tool.ledger.set(2, { ...group, registered: false });
+    expect((await run()).reconciliation.entries).toMatchObject({ draft: 2, draft_journal_ids: [2] });
+  });
+
+  it("recognises a reviewed mid-month opening only if all earlier orders are neutral savings sweeps", async () => {
+    vi.setSystemTime(new Date("2026-11-08T12:00:00Z"));
+    const date = "2026-10-31", as_of = "2026-10-04", earlier = "2026-10-02T10:00:00Z";
+    const tool = summary([opening, outside, saleGroup, receipt]);
+    const check = async (prefix: Twin[]) => {
+      const input = { ...reviewedActivity([...prefix, sale, income, secondSale]), from: "2026-10-05", through: date, booked_through: "2026-11-08" };
+      await reviewedOpening(tool, input, as_of);
+      return (await tool.run({ mcp_activity: input, simulate_month: { ...reviewedArgs, as_of, closing: undefined } })).reconciliation.entries;
+    };
+    expect(await check([])).toMatchObject({ matches: 3 });
+    expect(await check([twinOrder(earlier, "Buy", "BRICEKSP", 10, 1)])).toMatchObject({ matches: 3 });
+    for (const prior of [twinOrder(earlier, "Buy", "SAP", 1, 10), twinConversion(earlier, "EUR", 10, 12.5),
+      twinOrder(earlier, "Buy", "BRICEKSP", 10, 1, 1)]) expect(await check([prior])).toMatchObject({ grouped: 2 });
+  });
+
+  it("allows a complete monthly draft after the reviewed cutoff, never a partial or second claim", async () => {
+    vi.setSystemTime(new Date("2026-11-08T12:00:00Z"));
+    const as_of = "2026-10-04", earlier = "2026-10-02T10:00:00Z";
+    const confirmed = { reconciliation_id: "OCT", complete_statement_confirmed: true, balances_and_fees_reconciled: true };
+    const tool = setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", {
+      file_path: undefined, broker_account: 1120, investment_account: 1550, lightyear_account: args.lightyear_account, reporting_method: args.reporting_method,
+      monthly_mixed: { month: "2026-10", ...confirmed },
+    }, { journals: [opening, outside], fetch: rateFetch("1.25") });
+    const check = async (prefix: Twin[], cutoff = as_of, trades = [sale, secondSale]) => {
+      const input = { ...reviewedActivity([...prefix, ...trades]), from: undefined, through: undefined, month: "2026-10",
+        booked_through: "2026-11-08", reconciled: true as const };
+      await reviewedOpening(tool, input, cutoff);
+      return (await tool.run({ mcp_activity: input, cost_basis: { as_of: cutoff, method: args.method, lots: args.lots, ...confirmed } })).payload;
+    };
+    expect(await check([])).toMatchObject({ created: 1, month: { sells: 2 } });
+    expect(await check([twinOrder(earlier, "Buy", "BRICEKSP", 10, 1)])).toMatchObject({ created: 1, month: { sells: 2 } });
+    const late = twinOrder("2026-10-25T10:00:00Z", "Sell", "SAP", 1, 60, 1);
+    expect(await check([], "2026-10-23", [late])).toMatchObject({ created: 1 });
+    for (const prior of [twinOrder(earlier, "Buy", "SAP", 1, 10), twinConversion(earlier, "EUR", 10, 12.5)]) {
+      expect(await check([prior], "2026-10-23", [late])).toMatchObject({ category: "lightyear_monthly_review", mutation_occurred: false });
+    }
+    tool.ledger.set(2, posted({ ...saleGroup, registered: false }, monthReference("TESTACCT1", "2026-10", ["OR-OTHER"])));
+    expect(await check([])).not.toHaveProperty("plan_handle");
+    // A changed statement code and one-second corrections to the fills cannot hide a prior full-month draft.
+    const changed = [saleKey, "OR-20261009T100000-SELL-EUR-SAP-1"].map(key => key.replace("100000-", "100001-"));
+    tool.ledger.set(2, posted({ ...saleGroup, registered: false }, monthReference("OTHER", "2026-10", changed)));
+    const duplicate = await check([], args.as_of);
+    expect(duplicate).not.toHaveProperty("plan_handle");
+    expect(duplicate).toMatchObject({ category: "lightyear_monthly_review", mutation_occurred: false });
+    tool.ledger.delete(2);
+    expect(await check([], args.as_of)).toMatchObject({ created: 1, month: { sells: 2 } });
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("checks a monthly claim against fetched journal details when the list omits the broker posting", async () => {
+    vi.setSystemTime(new Date("2026-11-08T12:00:00Z"));
+    const confirmed = { reconciliation_id: "OCT", complete_statement_confirmed: true, balances_and_fees_reconciled: true };
+    const prior = posted({ ...saleGroup, registered: false }, monthReference("OTHER", "2026-10", ["OR-OLD"]));
+    const tool = setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", {
+      file_path: undefined, broker_account: 1120, investment_account: 1550, lightyear_account: args.lightyear_account,
+      reporting_method: args.reporting_method, monthly_mixed: { month: "2026-10", ...confirmed },
+      mcp_activity: { ...reviewedActivity([twinOrder("2026-10-06T10:00:00Z", "Buy", "SAP", 1, 60)]),
+        from: undefined, through: undefined, month: "2026-10", booked_through: "2026-11-08", reconciled: true },
+    }, { bareList: true, journals: [prior], pool: [poolOpening(0, 0, "1", args.as_of)], fetch: rateFetch("1.25") });
+    const duplicate = (await tool.run()).payload;
+    expect(duplicate).not.toHaveProperty("plan_handle");
+    expect(duplicate).toMatchObject({ category: "lightyear_monthly_review", mutation_occurred: false });
+    // A genuinely different broker and account can have its own draft for the same month.
+    tool.ledger.set(2, { ...prior, postings: prior.postings.map(p => p.accounts_id === 1120
+      ? { ...p, accounts_id: 1020, accounts_dimensions_id: 71 } : p) });
+    expect((await tool.run()).payload).toMatchObject({ created: 1, month: { buys: 1 } });
+    expect(tool.create).not.toHaveBeenCalled();
+  });
+
+  it("keeps corrections to the income or fee side in the comparison, including drafts and descendants", async () => {
+    const tool = summary(), before = await tool.run();
+    const correction = { ...hand(4, "2026-10-13", posting(8610, 2), posting(8320, -2)), parent_id: 3 };
+    tool.ledger.set(4, correction);
+    tool.ledger.set(5, { ...hand(5, "2026-10-15", posting(8610, -2), posting(8320, 2)), parent_id: 4, registered: false });
+    const after = await tool.run({ mcp_activity: { activity_ref: before.activity_ref } });
+    expect(after.reconciliation).toMatchObject({ status: "needs_review",
+      entries: { different: 1, extra_journal_ids: [4, 5], draft_journal_ids: [5] } });
+    tool.ledger.get(5)!.title = "Amended";
+    expect((await tool.run({ mcp_activity: { activity_ref: before.activity_ref } })).comparison_id).not.toBe(after.comparison_id);
+    tool.ledger.set(4, { ...correction, is_deleted: true });
+    tool.ledger.delete(5);
+    expect((await tool.run()).reconciliation.status).toBe("matches");
+  });
+
+  it("leaves tax and fee attribution unverified when both share one account", async () => {
+    const payment = twinIncome("2026-10-07T10:00:00Z", "Dividend", "USD", 12.5, 2.5);
+    payment.item.details = { ...payment.item.details as object, fee: { amount: 1, currency: "USD" }, taxAmount: { amount: 1.5, currency: "USD" } };
+    const combined = posted(hand(3, "2026-10-07", posting(1120, 8), posting(8610, .8), posting(8610, 1.2), posting(8320, -10)),
+      "IN-20261007T100000-DIVIDEND-USD-AMD");
+    const result = await summary([opening, firstSale(), combined]).run({ mcp_activity: activity([sale, payment]) });
+    expect(result.reconciliation).toMatchObject({ status: "needs_review", entries: { unverified: 1 } });
+    expect(result.movements.find(m => m.kind === "income")).toMatchObject({
+      coverage: "booked", entry_check: "unverified", entry_reason: expect.stringContaining("tax"),
+    });
+  });
+
+  it("matches the bank dimension on the same ledger account as the broker", async () => {
+    const journals = [opening, firstSale(), receipt].map(j => {
+      const postings = j.postings.map(p => p.accounts_id === 1120 ? { ...p, accounts_id: 1020, accounts_dimensions_id: 70 }
+        : p.accounts_id === 1020 ? { ...p, accounts_dimensions_id: 71 } : p);
+      return j === opening ? { ...j, postings } : posted({ ...j, postings }, j.document_number!.split(" #")[0]!.slice(3));
+    });
+    const transfer = { ...hand(4, "2026-10-09", posting(1020, 10, 70), posting(1020, -10, 71)), operation_type: "TRANSACTION" };
+    // The harness also supplies an older bank payment on 1020. Give it its actual bank dimension.
+    const bank = { ...BANK_JOURNAL, postings: BANK_JOURNAL.postings.map(p => p.accounts_id === 1020 ? { ...p, accounts_dimensions_id: 71 } : p) };
+    const tool = summary([...journals, transfer, bank]);
+    for (const account of await tool.api.readonly.getAccounts()) account.allows_dimensions = account.id === 1020;
+    tool.api.readonly.getAccountDimensions.mockResolvedValue([70, 71].map(id => ({ accounts_id: 1020, id, is_deleted: false })));
+    const run = () => tool.run({ mcp_activity: activity([sale, income, twinDeposit("2026-10-09T10:00:00Z", 10)]),
+      simulate_month: { ...args, accounts: { ...accounts, broker_account: 1020, broker_dimension_id: 70 },
+        closing: { ...closing, cash: cash(379, 110) } } });
+    const result = await run();
+    expect(result.reconciliation).toMatchObject({ status: "matches", entries: { matches: 3 } });
+    expect(result.movements.find(m => m.kind === "Deposit")?.transfer_check).toMatchObject({ status: "matches", journal_id: 4 });
+    tool.ledger.set(4, { ...transfer, postings: hand(4, transfer.effective_date, posting(1020, 10, 70), posting(1020, -10, 70)).postings });
+    expect((await run()).reconciliation).toMatchObject({ status: "needs_review", entries: { transfer: 1 } });
+  });
+
+  it.each([10, -10])("checks a unique registered bank transfer in its original direction (%i EUR)", async amount => {
+    const transfer = { ...hand(4, "2026-10-09", posting(1120, amount), posting(1020, -amount, 71)), operation_type: "TRANSACTION" };
+    const tool = summary([opening, firstSale(), receipt, transfer]);
+    const payment = twinDeposit("2026-10-09T10:00:00Z", amount);
+    const run = (extra: Twin[] = []) => tool.run({ mcp_activity: activity([sale, income, payment, ...extra]),
+      simulate_month: { ...args, closing: { ...closing, cash: cash(369 + amount * (1 + extra.length), 110) } } });
+    const result = await run();
+    expect(result.reconciliation).toMatchObject({ status: "matches", entries: { extra_count: 0, matches: 3 } });
+    expect(result.movements.find(m => m.kind === (amount > 0 ? "Deposit" : "Withdrawal"))).toMatchObject({
+      coverage: "none", entry_check: "matches", transfer_check: { status: "matches", candidate_journal_ids: [4], signed_eur_cents: amount * 100 },
+    });
+    expect((await run([twinDeposit("2026-10-09T11:00:00Z", amount)])).reconciliation.entries.transfer).toBe(2);
+    tool.ledger.set(5, { ...transfer, id: 5, registered: false });
+    const ambiguous = await run();
+    expect(ambiguous.reconciliation.entries).toMatchObject({ transfer: 1, draft_journal_ids: [5] });
+    expect(ambiguous.movements.find(m => m.entry_check === "transfer")).toMatchObject({
+      transfer_check: { status: "unverified", candidate_journal_ids: [4, 5], reason: expect.any(String) },
+    });
+    tool.ledger.delete(5);
+    for (const change of [{ registered: false }, { parent_id: 9999 }, { effective_date: "2026-10-08" }, { operation_type: "ENTRY" },
+      { document_number: amount > 0 ? "WL-20261009110000" : "DT-20261009110000" },
+      { document_number: "OR-20261009110000" },
+      { postings: hand(4, transfer.effective_date, posting(1120, amount), posting(1020, -amount, 72)).postings },
+      { postings: hand(4, transfer.effective_date, posting(1120, amount), posting(1020, -amount / 2, 71), posting(8335, -amount / 2)).postings }]) {
+      tool.ledger.set(4, { ...transfer, ...change });
+      expect((await run()).reconciliation).toMatchObject({ status: "needs_review", entries: { transfer: 1 } });
+    }
+    tool.ledger.set(4, transfer);
+    const dimensions = await tool.api.readonly.getAccountDimensions();
+    tool.api.readonly.getAccountDimensions.mockResolvedValue([{ id: 71, accounts_id: 1030 }, ...dimensions]);
+    const duplicate = await run();
+    expect(duplicate.reconciliation.entries.transfer).toBe(1);
+    expect(duplicate.reconciliation.status).not.toBe("matches");
+    tool.api.readonly.getAccountDimensions.mockResolvedValue(dimensions);
+    tool.api.readonly.getBankAccounts.mockRejectedValue(new Error("bank accounts unavailable"));
+    expect((await run()).reconciliation.entries.transfer).toBe(1);
   });
 
   it.each([

@@ -3,11 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetBooks, freshBooks, input, MARCH_FIRST, MARCH_LAST, TODAY, tool } from "../__fixtures__/lightyear-books.js";
 import { poolOpening } from "../__fixtures__/lightyear-pool-harness.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
-import { twinIncome } from "../__fixtures__/lightyear-twin.js";
+import { twinIncome, twinOrder } from "../__fixtures__/lightyear-twin.js";
 import { accountFacts, factsOf } from "../lightyear/account-facts.js";
 import { reviewedLedgerDigest } from "../lightyear/coverage.js";
 import { openActivity } from "../lightyear/mcp-activity.js";
 import { positionsDigest } from "../lightyear/positions.js";
+import { monthReference } from "../lightyear/movement-key.js";
+import { withDigest } from "../lightyear/numbers.js";
 import type { Journal } from "../types/api.js";
 
 vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
@@ -33,6 +35,31 @@ beforeEach(() => {
   vi.setSystemTime(new Date(TODAY + "T12:00:00Z"));
 });
 afterEach(forgetBooks);
+
+describe("Lightyear monthly journals on the same broker target", () => {
+  const month = "2026-03", key = "OR-20260310T100000-BUY-EUR-SAP-1";
+  const monthly_mixed = { month, reconciliation_id: "MARCH", complete_statement_confirmed: true, balances_and_fees_reconciled: true };
+  const options = { ...input({ source: "mcp", from: MARCH_FIRST, through: MARCH_LAST, month, readTo: TODAY }, [],
+    [twinOrder("2026-03-10T10:00:00Z", "Buy", "SAP", 1, 20)]), reporting_method: "efs_fair_value" };
+  function monthly(dimension?: number) {
+    const journal = hand(8001, MARCH_LAST, posting(1550, 20), posting(1120, -20, dimension));
+    journal.document_number = withDigest("LY:" + monthReference("TESTACT1", month, [key]), MARCH_LAST, journal.postings!, () => true);
+    return journal;
+  }
+  it.each([true, false])("holds overlapping members despite a different account code (registered=%s)", async registered => {
+    const env = setup("trades", false, { journals: [{ ...monthly(), registered }] });
+    for (const extra of [{}, { monthly_mixed }]) {
+      const { payload } = await env.run({ ...options, ...extra });
+      expect(payload.created ?? 0).toBe(0);
+      expect(payload.plan_handle).toBeUndefined();
+    }
+    expect(env.create).not.toHaveBeenCalled();
+  });
+  it("permits the same fill on a different broker dimension", async () => {
+    const env = setup("trades", false, { journals: [monthly(75)] });
+    expect((await env.run({ ...options, monthly_mixed })).payload).toMatchObject({ created: 1, plan_handle: expect.any(String) });
+  });
+});
 
 describe("Lightyear historical opening evidence during a batch", () => {
   const receipts = () => input({ source: "mcp", from: MARCH_FIRST, through: MARCH_LAST, account: original }, [],

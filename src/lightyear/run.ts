@@ -1,14 +1,18 @@
 import type { ApiContext } from "../tools/crud-tools.js";
-import type { Account, Journal } from "../types/api.js";
-import { resolveBankDimensionsSafe } from "../bank-posting-duplicate-guard.js";
+import type { Account, AccountDimension, Journal } from "../types/api.js";
+import { addUtcDays } from "../date-utils.js";
 import { ecbSeries, fxOutcomeKey, replayApplicableFx, replayFrozenFx, resolveFrozenFxRange, type EcbRateDeps, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { isRateDayFor } from "../fx/target-days.js";
 import { decimalFraction } from "../money.js";
 import { isStrictDate } from "../strict-date.js";
-import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type RateFact, type StartFact } from "./account-facts.js";
+import { changed, accountFacts, factsOf, openWrites, openWritesText, removeFacts, type AccountFact, type AccountScope, type LotsFact, type RateFact, type StartFact } from "./account-facts.js";
 import { canonicalPoolPostings } from "./journal-evidence.js";
 import { replayPositions } from "./positions.js";
 import { CostBasisError } from "./cost-basis.js";
+import { periodAt, storedPeriods } from "./cost-method-periods.js";
+import { bindClosedLots, closedAllocationIssue, closedLotsIssue, closedScopeIssue, closedTargetIssue } from "./closed-period.js";
+import { bankEvidence, investmentAccounts } from "./closed-accounts.js";
+export { investmentAccounts } from "./closed-accounts.js";
 import { DEFAULT_VAT_ACCOUNT } from "../accounting-defaults.js";
 import { investmentDebit } from "./trade-planner.js";
 import { journalWords, isNear, possibleAmount, type Hints, brokerSnapshot, brokerJournals, coverageOf, startDigest, VALUATION, type Coverage, type GivenAnswer } from "./coverage.js";
@@ -58,6 +62,8 @@ export interface Run {
   resolvedWrites: ReadonlySet<string>;
   isCovered: IsCovered;
   rates: FrozenFxOutcomes;
+  /** Bind a proposed reconciliation before the plan is shown to the owner. */
+  bindLots?: (fact: LotsFact) => LotsFact;
   /** The EUR value of the USD, when the `planned` movements are booked too. `held`: why others cannot be. */
   replay(planned: ReadonlySet<string>, held?: ReadonlyMap<string, FxReviewReason>, valuation?: string): Replay;
   /** Saves what was read, the rates, the answers and `facts`. Throws, and then nothing may be booked. */
@@ -68,13 +74,6 @@ export const HISTORICAL_REVIEW_CHANGED = "lightyear_historical_review_changed";
 const ACTIVITY_REVIEW = "lightyear_activity_review";
 
 export const incomeAccounts = (chart: Account[]) => new Set(chart.filter(a => a.account_type_est === "Tulud" && a.id !== 8500).map(a => a.id));
-export function investmentAccounts(chart: readonly Account[]) {
-  const investments = new Set([1550, 1551]);
-  for (const a of chart) {
-    if (/finantsinvesteering|väärtpaber|financial investment|securities/i.test(a.name_est + " " + a.name_eng)) investments.add(a.id);
-  }
-  return investments;
-}
 
 // USD has its own replay. A first opening needs historical rates only for possible legacy receipts.
 export async function incomeRates(rows: AccountStatementRow[], frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, legacy?: Set<string>) {
@@ -212,12 +211,28 @@ export async function openRun(input: {
   /** Another start, to look at the books before it is confirmed. */
   start?: StartFact;
 }): Promise<Run | RunFailure> {
-  const { api, reading } = input, chart = await api.readonly.getAccounts(), isCovered = coveredAccounts(chart);
+  const { api, reading } = input;
   api.journals.invalidateListCache?.();
   const pending = new Set(factsOf("unfinished").map(write => write.number));
   const start = input.start ?? startOf(input.scope), review = start?.historical_review;
+  const chart = await api.readonly.getAccounts({ fresh: !!review?.closed_period }), isCovered = coveredAccounts(chart);
+  // Taking back a local valuation has no statement. A CSV must never pass
+  // for the original MCP account, even when it names the right statement code.
+  const conflict = closedScopeIssue(input.scope, reading ? reading.accountDigest : review?.account_digest);
+  if (conflict) return { code: ACTIVITY_REVIEW, message: conflict };
   if (review && reading?.accountDigest !== undefined && reading.accountDigest !== review.account_digest) {
     return { code: ACTIVITY_REVIEW, message: "The activity belongs to a different Lightyear account from the reviewed opening. Check listAccounts and read the matching account again." };
+  }
+  if (review?.closed_period && reading) {
+    if (!reading.closedActivityDigest) return { code: ACTIVITY_REVIEW, message: "Pass fresh complete MCP activity for the reviewed opening." };
+    try {
+      if (reading.closedActivityDigest(review.as_of) !== review.closed_period.activity_sha256) {
+        return { code: HISTORICAL_REVIEW_CHANGED, message: "Lightyear movements through the reviewed opening changed. Check the original pages and repeat the historical review." };
+      }
+    } catch (error) {
+      if (!(error instanceof CostBasisError)) throw error;
+      return { code: ACTIVITY_REVIEW, message: error.message };
+    }
   }
   const journals = review ? await api.journals.listAllWithPostings(undefined, { fresh: true }) : await Promise.all((await api.journals.listAll()).map(async journal => {
     if (journal.postings?.length || journal.is_deleted || !pending.has(journal.document_number?.trim() ?? "")) return journal;
@@ -239,16 +254,31 @@ export async function openRun(input: {
   const valuations = factsOf("valuation", scope).filter(fact => fact.day > since);
   const days = knownRows.flatMap(m => m.date > since && m.usd !== undefined && (m.kind === "trade" || m.kind === "income") ? [m.date] : []);
   const rates = { ...foreign, ...await ratesOf(scope, [...days, ...valuations.map(f => f.day)], input.frozen, input.ecb) };
-  const dimensions = await api.readonly.getAccountDimensions();
-  const source = { scope, start, covered, list, income: incomeAccounts(chart), lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates,
-    banks: new Set((await resolveBankDimensionsSafe({ readonly: { getBankAccounts: () => api.readonly.getBankAccounts(), getAccountDimensions: async () => dimensions } })).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)) };
+  const bank = await bankEvidence(api, !!review?.closed_period), accounts = { chart, ...bank };
+  const source = { scope, start, covered, list, income: incomeAccounts(chart), lots: factsOf("lots", scope)[0], known: knownRows, isCovered, valuations, given: input.given, rates, banks: bank.banks };
+  if (review?.closed_period) {
+    if (!bank.scanAvailable) return { code: HISTORICAL_REVIEW_CHANGED, message: "Bank accounts could not be verified. Reload the bank accounts and dimensions before continuing." };
+    try {
+      const message = closedTargetIssue(start, chart, bank.dimensions) ?? closedAllocationIssue(start, journals, source.banks) ??
+        closedLotsIssue(start, source.lots, journals, accounts, reading?.closedActivityDigest);
+      if (message) return { code: HISTORICAL_REVIEW_CHANGED, message };
+    } catch (error) {
+      if (!(error instanceof CostBasisError)) throw error;
+      return { code: ACTIVITY_REVIEW, message: error.message };
+    }
+    const periods = storedPeriods(), lots = source.lots!;
+    if (periodAt(periods, review.as_of)?.method !== "fifo" || ![lots.as_of, addUtcDays(lots.as_of, 1)].some(day => periodAt(periods, day)?.method === lots.method)) {
+      return { code: HISTORICAL_REVIEW_CHANGED, message: "The saved cost method differs from the reviewed opening or reconciled lots. Check the company's cost method history." };
+    }
+  }
   let lookup: Hints | undefined;
   const hints: Hints = (...args) => (lookup ??= handHints(source, listed, chart, reading, input.frozen, input.ecb))(...args);
-  const evidence = await brokerJournals(api, journals, scope, start, hints);
+  const evidence = await brokerJournals(api, journals, scope, start, hints, accounts);
   if (review && evidence.reviewChanged) {
     return { code: HISTORICAL_REVIEW_CHANGED, message: `The reviewed broker or investment journals through ${review.as_of} changed or could not be verified. Repeat the historical opening review at ${start.as_of} with fresh evidence.` };
   }
   const coverage = coverageOf({ ...source, ...evidence, ledger: journals, reconciliation: input.reconciliation });
+  if (coverage.accountConflict) return { code: ACTIVITY_REVIEW, message: coverage.accountConflict };
 
   const rows = coverage.superseded.size ? listed.filter(row => !coverage.superseded.has(row.reference)).map((row, row_index) => ({ ...row, row_index })) : listed;
   const startIssue = start.versions && start.before.some(key => !list.has(key))
@@ -259,9 +289,15 @@ export async function openRun(input: {
     const missing = days.filter(day => !rates[fxOutcomeKey("USD", day)]);
     return missing.length ? { ...rates, ...await ratesOf(scope, missing, input.frozen, input.ecb) } : rates;
   } });
+  const digest = reading?.closedActivityDigest;
   return {
     ...parts, hints, evidence, scope, chart, start, startIssue, since, covered, rows, odd, later: (reading?.rows ?? []).filter(row => { const day = parseLightyearDate(row.date); return isStrictDate(day) && day > covered; }), added, outdated, coverage, journals, snapshot: brokerSnapshot(evidence), resolvedWrites: new Set(done.map(write => write.number)), isCovered,
+    bindLots: review?.closed_period && digest ? fact => bindClosedLots(start, fact, journals, digest(fact.as_of), accounts) : undefined,
     save: (facts = []) => {
+      if (review?.closed_period) for (const fact of facts) if (fact.kind === "lots") {
+        const message = closedLotsIssue(start, fact, journals, accounts, reading?.closedActivityDigest);
+        if (message) throw new CostBasisError(message);
+      }
       saveMovements(scope, list, since, covered);
       const used = Object.values(parts.rates).flatMap((outcome): RateFact[] => {
         if (!outcome.ok || outcome.rate.currency !== "USD") return [];
@@ -285,8 +321,8 @@ export async function openRun(input: {
  */
 export async function runOver(input: { start: StartFact; rows: readonly AccountStatementRow[]; through: string; journals: readonly Journal[]; frozen?: FrozenFxOutcomes; ecb?: EcbRateDeps }): Promise<Run> {
   const { start, journals } = input, since = start.as_of, scope: AccountScope = { lightyear_account: start.lightyear_account, broker_account: start.broker_account, broker_dimension_id: start.broker_dimension_id };
-  const reading: Reading = { rows: input.rows, from: neededFrom(since), through: input.through }, { list } = withReading(new Map(), reading, since, since);
-  const rows = rowsOfList(list, reading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
+  const projectedReading: Reading = { rows: input.rows, from: neededFrom(since), through: input.through }, { list } = withReading(new Map(), projectedReading, since, since);
+  const rows = rowsOfList(list, projectedReading, input.through), odd = input.rows.filter(row => row.reference.trim() === "" || !isStrictDate(parseLightyearDate(row.date))), isCovered = () => true;
   const coverage = coverageOf({ scope, start, covered: input.through, list, known: movements(rows), isCovered, valuations: [], saved: [], journals: [...journals], unread: [], banks: new Set() });
   const parts = await valuedRun({ start, rows, list, odd, coverage, ratesOf: days => input.frozen ? Promise.resolve(input.frozen) : resolveFrozenFxRange("USD", days, input.ecb) });
   return { ...parts, hints: () => false, scope, chart: [], start, since, covered: input.through, rows, odd, later: [], added: [], outdated: [], coverage, journals, snapshot: brokerSnapshot({ journals, unread: [] }), resolvedWrites: new Set(), isCovered, save: () => { throw new Error("A history that is only looked at is not saved."); } };
@@ -368,22 +404,36 @@ export async function valuedRun({ start, rows, list, odd, coverage, startIssue, 
 }
 
 /** The opening preview uses the same evidence, including the owner's answers. */
-export async function openingCoverage(api: ApiContext, scope: AccountScope, rows: AccountStatementRow[], journals: readonly Journal[], read: MovementList, reading: Reading, previous?: StartFact, frozen?: FrozenFxOutcomes, ecb?: EcbRateDeps, given?: readonly GivenAnswer[]) {
+export async function openingCoverage(input: {
+  api: ApiContext;
+  scope: AccountScope;
+  rows: AccountStatementRow[];
+  journals: readonly Journal[];
+  reading: Reading;
+  chart: Account[];
+  dimensions?: AccountDimension[];
+  fresh: boolean;
+  previous?: { start: StartFact; list: MovementList };
+  frozen?: FrozenFxOutcomes;
+  ecb?: EcbRateDeps;
+  given?: readonly GivenAnswer[];
+}) {
+  const { api, scope, rows, journals, reading, chart, previous, frozen, ecb, given } = input;
   const beginning = "1970-01-01";
-  const start: StartFact = previous ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
+  const start: StartFact = previous?.start ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
   const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
   // Rebuilding from the latest rows would lose the versions that the owner answered about.
-  const list = previous ? read : withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
-  const chart = await api.readonly.getAccounts();
+  const list = previous?.list ?? withReading(new Map(), { rows, from: beginning, through: covered }, start.as_of, start.as_of).list;
   const legacy = new Set(journals.filter(j => !j.is_deleted && legacyIncome(String(j.document_number ?? "").trim())).map(j => j.effective_date.slice(0, 10)));
   const rates = !previous && legacy.size ? await incomeRates(rows, frozen, ecb, legacy) : {};
+  const bank = await bankEvidence(api, input.fresh, input.dimensions);
   const source = { scope, start, covered, list, given, investments: investmentAccounts(chart), income: incomeAccounts(chart),
     expenses: new Set(chart.filter(a => a.account_type_est === "Kulud").map(a => a.id)),
     known: movements(rows, rates), valuations: factsOf("valuation", scope),
-    isCovered: coveredAccounts(chart), banks: new Set((await resolveBankDimensionsSafe(api)).dimensions.map(({ accountId, dimensionId }) => `${accountId}/${dimensionId}`)), rates, ...(!previous ? { earlier: rows } : {}) };
+    isCovered: coveredAccounts(chart), banks: bank.banks, rates, ...(!previous ? { earlier: rows } : {}) };
   const hints = handHints(source, rows, chart, reading, frozen, ecb);
-  const evidence = await brokerJournals(api, journals, scope, start, hints);
-  return { start, evidence, rates: source.rates, coverage: coverageOf({ ...source, ...evidence }) };
+  const evidence = await brokerJournals(api, journals, scope, start, hints, { chart, ...bank });
+  return { start, evidence, rates: source.rates, chart, ...bank, coverage: coverageOf({ ...source, ...evidence }) };
 }
 
 /** Opening also needs the history before the saved list begins, but not the `outdated` rows that the list has at another time. */

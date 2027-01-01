@@ -878,6 +878,9 @@ describe("registerPrompts", () => {
     expect(connected).toContain("listAccounts");
     expect(connected).toContain("listActivity");
     expect(connected).toContain("simulate_month");
+    expect(connected).toContain("simulate_month.unrelated_journal_ids");
+    expect(connected).toMatch(/deficit.*needs_review.*raw balance/);
+    expect(connected).not.toMatch(/closed_period|owner_confirmed|plan_handle/);
     expect(connected).not.toContain("parse_lightyear_statement");
     for (const offline of [csv, inferred]) {
       expect(offline).toContain("read only the authorised local file");
@@ -903,6 +906,37 @@ describe("registerPrompts", () => {
       expect(booking).toContain("distinct movement keys");
       expect(booking).toMatch(/batch_confirm_journals[\s\S]*simulate_month\.closing[\s\S]*Never rebook from this check[\s\S]*### Step 7/);
     }
+  });
+
+  it("keeps Lightyear's closed-period evidence, owner review and save in separate steps", async () => {
+    const text = await getPromptText(setupPromptServer(), "lightyear-booking", { mode: "booking", source: "lightyear_mcp" });
+    const start = text.indexOf("**Closed period with documented differences.");
+    expect(start).toBeGreaterThan(text.indexOf("### Step 7"));
+    expect(text.slice(0, start)).toMatch(/historical_review_id.*review_id.*distinct movement keys/);
+    const closed = text.slice(start, text.indexOf("**Continue the opening review", start));
+    expect(closed).toMatch(/closed_period.*historical_close.*mode: "opening".*Omit .*historical_review.*own_entries.*not_booked/);
+    expect(closed).toMatch(/dry_run: true.*before owner attestations.*Omit .*approval.*reconciled.*cost confirmations/);
+    expect(closed).toMatch(/mcp_activity.*2020-01-01.*today UTC.*page_files.*original Account Statement CSV.*exactly one.*closed_period\.statement_path.*closed_period\.statement_ref/);
+    expect(closed).toMatch(/empty.*conflicting history.*duplicate records.*unknown USD.*settled later/);
+    expect(closed).toMatch(/FIFO.*registered purchase debits.*printed reference.*unrelated_journal_ids/);
+    expect(closed).toMatch(/USD trade.*document or title.*links\[\]\.order_evidence.*evidence_id.*isin.*quantity.*signed.*investment_cents/);
+    expect(closed).toMatch(/execution and settlement.*journal_date, evidence_id.*missing_sales/);
+    expect(closed).toMatch(/transfer_count.*DT or WL.*timing/);
+    expect(closed).toMatch(/fee and no withholding.*net_fee_evidence.*evidence_id.*fee_cents.*net_only_fees.*Only cash is matched/);
+    expect(closed).toMatch(/offsets.*evidence_id.*journal_ids.*sales.*cash.*expected minus posted.*net to zero/);
+    expect(closed).toMatch(/reference, investment_cents, broker_cents.*through, difference_cents.*day by day.*combined USD cash and savings.*zero/);
+    expect(closed).toMatch(/no .plan_handle.*closed_period\.review_id.*Never substitute .historical_review_id/);
+    expect(closed).toMatch(/Only after owner approval.*same dry run.*mcp_activity\.reconciled: true.*positions\.cost_basis.*balances_and_fees_reconciled.*complete_statement_confirmed.*closed_period\.approval.*review_id.*owner_confirmed: true.*explicitly acknowledged.*unrelated_first_negative.*as_of.*cents/);
+    expect(closed).toMatch(/owner_confirmed: true[\s\S]*separate approval.*dry_run: false.*plan_handle.*Historical discrepancies.*unverified.*fresh full MCP pages/);
+  });
+
+  it("keeps the Lightyear monthly exception narrow and shows later deficits even after recovery", async () => {
+    const text = await getPromptText(setupPromptServer(), "lightyear-booking", { mode: "booking" });
+    expect(text).toMatch(/existing monthly journals.*drafts.*duplicate.*movement key changed/);
+    expect(text).toMatch(/mid-month exception.*closed_period.*whole month.*through the opening.*Transfers.*No conversions or securities trades.*sweeps at par.*without tax or fees/);
+    expect(text).toMatch(/simulate_month\.unrelated_journal_ids.*independent registered bank transactions after the reviewed opening.*raw_registered_cents.*adjustment_applied/);
+    expect(text).toMatch(/deficit.*needs_review.*after recovery.*first_negative_as_of.*first_negative_unrelated_cents.*unadjusted.*Never clamp/);
+    expect(text).toContain("Never rebook from this check");
   });
 
   it("rejects conflicting inputs instead of changing Lightyear review intent", async () => {

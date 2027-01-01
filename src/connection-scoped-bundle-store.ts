@@ -40,6 +40,8 @@ export interface ConditionalConnectionScopedBundleStore<T> extends ConnectionSco
    * records as read under the bundle lock; returns whether it wrote.
    */
   upsertIf(records: readonly T[], precondition: (own: readonly T[]) => boolean): boolean;
+  /** Check the serialized replacement, including other connections, without touching the cache or writing. */
+  replacementIssue(records: readonly T[]): string | undefined;
   /** Replace all of this connection's records in one write. */
   replace(records: readonly T[]): void;
   /** `remove`, but only when `precondition` holds under the bundle lock; returns whether it wrote. */
@@ -93,6 +95,17 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     return checkBundleRecordIdentity(record.connectionIdentity, options.label).accept;
   }
 
+  function readOnlyRecord(record: Persisted<T>): boolean {
+    return checkBundleRecordIdentity(record.connectionIdentity, options.label, "readOnly").accept;
+  }
+
+  function encode(next: readonly Persisted<T>[]) {
+    const serialized = JSON.stringify(next, null, 2);
+    const issue = Buffer.byteLength(serialized, "utf8") > MAX_JSON_INPUT_SIZE
+      ? `${options.fileName} would exceed the maximum size of ${MAX_JSON_INPUT_SIZE} bytes; not written.` : undefined;
+    return { serialized, issue };
+  }
+
   function write(mutate: (existing: Array<Persisted<T>>) => Array<Persisted<T>> | null): boolean {
     const path = resolveBundleStorePath(options.fileName, "normal", options.besideRulesFile);
     if (!path) {
@@ -101,10 +114,8 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     const written = withBundleLock(dirname(path), () => {
       const next = mutate(storeFileExists(path) ? readPersisted(path) : []);
       if (next === null) return false;
-      const serialized = JSON.stringify(next, null, 2);
-      if (Buffer.byteLength(serialized, "utf8") > MAX_JSON_INPUT_SIZE) {
-        throw new Error(`${options.fileName} would exceed the maximum size of ${MAX_JSON_INPUT_SIZE} bytes; not written.`);
-      }
+      const { serialized, issue } = encode(next);
+      if (issue) throw new Error(issue);
       writePrivateFile(path, serialized);
       return true;
     });
@@ -112,14 +123,14 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     return written;
   }
 
-  function merge(existing: Array<Persisted<T>>, records: readonly T[]): Array<Persisted<T>> {
+  function merge(existing: Array<Persisted<T>>, records: readonly T[], mode: "upsert" | "replace" = "upsert", accept = ownRecord): Array<Persisted<T>> {
     const identity = getBundleRecordIdentity().stableIdentity;
     const incoming = new Map(records.map(record => [options.keyOf(record), record]));
-    const kept = existing.filter(record => !(ownRecord(record) && incoming.has(options.keyOf(record))));
+    const kept = existing.filter(record => !accept(record) || mode === "upsert" && !incoming.has(options.keyOf(record)));
     const merged = [...kept, ...[...incoming.values()].map(record => ({ ...record, connectionIdentity: identity }))];
     // The cap counts only this connection's records: another connection's
     // records in a shared bundle are never evicted (the file-size limit bounds the total by refusing the write).
-    const own = merged.filter(ownRecord);
+    const own = merged.filter(accept);
     const dropped = new Set(own.slice(0, Math.max(0, own.length - options.maxEntries)));
     return merged.filter(record => !dropped.has(record));
   }
@@ -132,8 +143,7 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     readOnly() {
       const path = resolveBundleStorePath(options.fileName, "readOnly", options.besideRulesFile);
       if (!path) return null;
-      const accept = (r: Persisted<T>) => checkBundleRecordIdentity(r.connectionIdentity, options.label, "readOnly").accept;
-      return storeFileExists(path) ? strip(readPersisted(path, accept), accept) : [];
+      return storeFileExists(path) ? strip(readPersisted(path, readOnlyRecord), readOnlyRecord) : [];
     },
     read() {
       const path = resolveBundleStorePath(options.fileName, "normal", options.besideRulesFile);
@@ -147,8 +157,14 @@ export function createConnectionScopedBundleStore<T extends object>(options: {
     upsert(records) {
       write(existing => merge(existing, records));
     },
+    replacementIssue(records) {
+      const path = resolveBundleStorePath(options.fileName, "readOnly", options.besideRulesFile);
+      if (!path) return `${options.label} require bundle storage; single-file EARVELDAJA_RULES_FILE mode is not supported.`;
+      const existing = storeFileExists(path) ? readPersisted(path, readOnlyRecord) : [];
+      return encode(merge(existing, records, "replace", readOnlyRecord)).issue;
+    },
     replace(records) {
-      write(existing => merge(existing.filter(record => !ownRecord(record)), records));
+      write(existing => merge(existing, records, "replace"));
     },
     upsertIf(records, precondition) {
       return write(existing => (precondition(strip(existing)) ? merge(existing, records) : null));

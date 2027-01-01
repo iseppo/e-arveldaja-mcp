@@ -2,12 +2,12 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 250839,
+    "toolsListBytes": 258630,
     "descriptionsBytes": 32725,
-    "inputSchemasBytes": 185062,
+    "inputSchemasBytes": 192853,
     "largestTool": {
-      "name": "book_lightyear_trades",
-      "bytes": 15106
+      "name": "book_lightyear_fx_revaluation",
+      "bytes": 21312
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 13387,
@@ -7239,6 +7239,421 @@
             "description": "Opening only. The signed EUR carrying value in the books, including any balance left at zero USD until valuation.",
             "type": "number"
           },
+          "closed_period": {
+            "additionalProperties": false,
+            "description": "Opening only. With historical_close, fresh full MCP activity and zero ending USD, reconcile original Account Statement CSV (statement_path or statement_ref), registered purchase FIFO and documented offsets. Preview without approval first. No historical journals change.",
+            "properties": {
+              "approval": {
+                "additionalProperties": false,
+                "properties": {
+                  "owner_confirmed": {
+                    "const": true,
+                    "type": "boolean"
+                  },
+                  "review_id": {
+                    "pattern": "^[a-f0-9]{64}$",
+                    "type": "string"
+                  },
+                  "unrelated_first_negative": {
+                    "additionalProperties": false,
+                    "description": "If shown, acknowledge the first historical deficit on the separate holdings by exact date and signed cents. This leaves those books unchanged.",
+                    "properties": {
+                      "as_of": {
+                        "type": "string"
+                      },
+                      "cents": {
+                        "exclusiveMaximum": 0,
+                        "minimum": -9007199254740991,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "as_of",
+                      "cents"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "review_id",
+                  "owner_confirmed"
+                ],
+                "type": "object"
+              },
+              "links": {
+                "description": "Printed Account Statement references for conflicts. Document timing when the journal date differs from both trade and settlement. Use original purchase references on lots.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "journal_id": {
+                      "exclusiveMinimum": 0,
+                      "maximum": 9007199254740991,
+                      "type": "integer"
+                    },
+                    "net_fee_evidence": {
+                      "additionalProperties": false,
+                      "description": "Only for an untaxed receipt posted at net with no fee line. Identify the supporting record and the fee in original currency cents. The fee remains unresolved.",
+                      "properties": {
+                        "evidence_id": {
+                          "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                          "type": "string"
+                        },
+                        "fee_cents": {
+                          "exclusiveMinimum": 0,
+                          "maximum": 9007199254740991,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "evidence_id",
+                        "fee_cents"
+                      ],
+                      "type": "object"
+                    },
+                    "order_evidence": {
+                      "additionalProperties": false,
+                      "description": "Independent schedule with original units and signed EUR investment cents as posted. Required for USD, missing documents or unclear trade titles.",
+                      "properties": {
+                        "evidence_id": {
+                          "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                          "type": "string"
+                        },
+                        "investment_cents": {
+                          "maximum": 9007199254740991,
+                          "minimum": -9007199254740991,
+                          "type": "integer"
+                        },
+                        "isin": {
+                          "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                          "type": "string"
+                        },
+                        "quantity": {
+                          "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "isin",
+                        "quantity",
+                        "evidence_id",
+                        "investment_cents"
+                      ],
+                      "type": "object"
+                    },
+                    "reference": {
+                      "maxLength": 64,
+                      "pattern": "^(OR|IN|DD|RW|DT|WL)-[A-Z0-9]+$",
+                      "type": "string"
+                    },
+                    "timing": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "evidence_id": {
+                          "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                          "type": "string"
+                        },
+                        "journal_date": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "journal_date",
+                        "evidence_id"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "reference",
+                    "journal_id"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "missing_sales": {
+                "items": {
+                  "maxLength": 64,
+                  "pattern": "^(OR|IN|DD|RW|DT|WL)-[A-Z0-9]+$",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "offsets": {
+                "description": "Per supporting record give every signed FIFO and cash difference in EUR cents, expected minus posted, and the registered offset journals. Include net-zero reallocations.",
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cash": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "difference_cents": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          },
+                          "through": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "through",
+                          "difference_cents"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "evidence_id": {
+                      "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                      "type": "string"
+                    },
+                    "journal_ids": {
+                      "items": {
+                        "exclusiveMinimum": 0,
+                        "maximum": 9007199254740991,
+                        "type": "integer"
+                      },
+                      "type": "array"
+                    },
+                    "sales": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "broker_cents": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          },
+                          "investment_cents": {
+                            "maximum": 9007199254740991,
+                            "minimum": -9007199254740991,
+                            "type": "integer"
+                          },
+                          "reference": {
+                            "maxLength": 64,
+                            "pattern": "^(OR|IN|DD|RW|DT|WL)-[A-Z0-9]+$",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "reference",
+                          "investment_cents",
+                          "broker_cents"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "evidence_id",
+                    "journal_ids",
+                    "sales",
+                    "cash"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "positions": {
+                "additionalProperties": false,
+                "properties": {
+                  "cost_basis": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "as_of": {
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "type": "string"
+                      },
+                      "balances_and_fees_reconciled": {
+                        "const": true,
+                        "description": "Owner verified the preceding day's quantities and EUR carrying cents including fees and all valuation adjustments. Same-day FIFO lots are in acquisition order.",
+                        "type": "boolean"
+                      },
+                      "complete_statement_confirmed": {
+                        "const": true,
+                        "description": "The portfolio history is complete, with no missing orders, separate valuation adjustments or undeclared corporate actions.",
+                        "type": "boolean"
+                      },
+                      "lots": {
+                        "description": "Remaining opening lots, oldest first per ISIN. Empty only for a verified empty opening. Weighted average accepts one combined position per ISIN or complete individual lots.",
+                        "items": {
+                          "additionalProperties": false,
+                          "properties": {
+                            "acquired_on": {
+                              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                              "type": "string"
+                            },
+                            "carrying_cents": {
+                              "maximum": 1000000000000000,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "isin": {
+                              "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                              "type": "string"
+                            },
+                            "quantity": {
+                              "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                              "type": "string"
+                            },
+                            "reference": {
+                              "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "isin",
+                            "reference",
+                            "acquired_on",
+                            "quantity",
+                            "carrying_cents"
+                          ],
+                          "type": "object"
+                        },
+                        "maxItems": 2000,
+                        "type": "array"
+                      },
+                      "method": {
+                        "const": "fifo",
+                        "type": "string"
+                      },
+                      "reconciliation_id": {
+                        "pattern": "^[A-Z0-9][A-Z0-9._-]{0,63}$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "method",
+                      "as_of",
+                      "reconciliation_id",
+                      "lots"
+                    ],
+                    "type": "object"
+                  },
+                  "holdings": {
+                    "description": "All securities at the broker close, one quantity per ISIN. Exclude cash and savings.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "isin": {
+                          "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                          "type": "string"
+                        },
+                        "quantity": {
+                          "pattern": "^\\d{1,15}(?:\\.\\d{1,9})?$",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "isin",
+                        "quantity"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 2000,
+                    "type": "array"
+                  },
+                  "investment_account": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "investment_dimension_id": {
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "type": "integer"
+                  },
+                  "no_split_isins": {
+                    "description": "Securities whose large price change the owner confirms was not a split.",
+                    "items": {
+                      "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                      "type": "string"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  },
+                  "reporting_method": {
+                    "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                    "enum": [
+                      "efs_micro_abridged_cost",
+                      "efs_fair_value"
+                    ],
+                    "type": "string"
+                  },
+                  "splits": {
+                    "description": "Share splits confirmed by the owner, which the statement does not show. 10:1 is new_shares 10, old_shares 1.",
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "first_day": {
+                          "description": "First day traded at the new share count.",
+                          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                          "type": "string"
+                        },
+                        "isin": {
+                          "pattern": "^[A-Z]{2}[A-Z0-9]{9}[0-9]$",
+                          "type": "string"
+                        },
+                        "new_shares": {
+                          "maximum": 1000,
+                          "minimum": 1,
+                          "type": "integer"
+                        },
+                        "old_shares": {
+                          "maximum": 1000,
+                          "minimum": 1,
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "isin",
+                        "first_day",
+                        "new_shares",
+                        "old_shares"
+                      ],
+                      "type": "object"
+                    },
+                    "maxItems": 50,
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "investment_account",
+                  "reporting_method",
+                  "holdings",
+                  "cost_basis"
+                ],
+                "type": "object"
+              },
+              "statement_path": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "statement_ref": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "unrelated_journal_ids": {
+                "items": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            },
+            "required": [
+              "positions",
+              "links",
+              "missing_sales",
+              "unrelated_journal_ids",
+              "offsets"
+            ],
+            "type": "object"
+          },
           "dry_run": {
             "description": "Preview without writing (default true)",
             "type": "boolean"
@@ -8255,6 +8670,16 @@
                   "efs_fair_value"
                 ],
                 "type": "string"
+              },
+              "unrelated_journal_ids": {
+                "description": "Independent bank transactions for other holdings on the same investment dimension after the reviewed opening, through this close. Give each journal ID once.",
+                "items": {
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "type": "integer"
+                },
+                "maxItems": 50,
+                "type": "array"
               },
               "usd_carrying_eur_cents": {
                 "description": "EUR carrying cost of the opening USD, including savings. Both balances are in cents.",

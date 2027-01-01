@@ -14,6 +14,8 @@ MCP server for the Estonian e-arveldaja (RIK e-Financials) REST API. 134 tools o
 | [Wise](https://docs.wise.com/mcp/wise-mcp#connect-to-wise-mcp) | Current balances and up to 90 days of activity. A full import requires the Wise **Transactions** CSV. |
 | [Lightyear](https://lightyear.com/docs/mcp/connect) | Account activity for trades, income and USD holdings. If you use Lightyear’s cost figures for sales, you also need its **Capital Gains** CSV. |
 
+> **Continue FIFO after a period already booked (0.76.0).** Match the original Account Statement to fresh Lightyear activity and registered purchases. Review old differences and other holdings on a shared account before saving a starting point. [How to check the opening](#review-a-period-already-in-the-books).
+
 > **Review Lightyear income before confirming your opening balance (0.66.0).** Filter transactions by year or type, find related journal entries and check fees and withheld tax. If you’re upgrading from 0.64.x or earlier, confirm the opening balance for each Lightyear account before booking new transactions. Only transactions after the confirmed date can be booked by these tools. See the [changelog](CHANGELOG.md#0660---2026-12-27).
 >
 > **Fewer double bookings, duplicate decisions in the chat, cleaner receipt re-checks (0.53.0).** A Wise fee or own transfer booked by hand, a payment that may pay an open invoice, and an invoice entered while you approved it from a PDF are held instead of booked twice; a stopped PDF invoice can be compared and finished right in the chat; re-checking a folder of booked receipts no longer holds files just because it is large. See the [changelog](CHANGELOG.md).
@@ -300,11 +302,48 @@ On the first opening, `opening_anomalies` reports evidence of reversed trades, r
 
 The check requires simple EUR entries on the same day as their source movements, with no deductions and a dedicated investment account or dimension. The tool checks broker quantities, FIFO lots and individual investment postings. Unresolved reversals, ambiguous matches and mismatched costs still stop the opening. Approval saves the reviewed FIFO starting positions and leaves the original journals intact. Use the same broker account, investment account, dimensions and fee policy for later bookings. Changes to the reviewed ledger require another review.
 
+#### Review a period already in the books
+
+> “Check our FIFO lots at the last closed date. Compare Lightyear with the purchase journals, explain each difference and show me the opening before saving anything.”
+
+Use `book_lightyear_fx_revaluation` in `mode="opening"` when earlier journals include reused numbers, a reversal, a documented correction or another investment on the same ledger dimension. The optional `closed_period` review preserves the book value of historical purchases. It supports EUR and USD activity with **zero USD cash, savings and carrying amount at the cutoff**. It needs a settled day, complete fresh MCP activity from `2020-01-01` through today, the day's `historical_close` and the original **Account Statement** CSV covering all securities orders through that day. MCP supplies current movements. The CSV supplies the printed document numbers.
+
+1. Supply one of `closed_period.statement_path` and `closed_period.statement_ref`. In `positions` give the investment account, dimension if applicable, reporting method, closing holdings by ISIN and FIFO `cost_basis` with the cutoff date, reconciliation ID and remaining lots. Use the original purchase reference on each lot. Enter confirmed splits and retain the acquisition order within each ISIN.
+2. In `links`, give each disputed journal's `journal_id` and printed `reference`. A unique dated EUR order can match automatically. Add `timing` with the actual `journal_date` and a supporting `evidence_id` if it differs from both execution and settlement. For USD orders, reused or missing purchase documents or unclear trade titles include `order_evidence` from the supporting schedule. The tool checks the original ISIN and quantity and the signed investment posting in EUR cents. Review the historical FX valuation independently. Each surviving purchase still needs its own original document and date. Match every deposit and withdrawal to the signed EUR amount, day and two bank legs. Link transfers recorded on a different day with the printed `DT-` or `WL-` number and document the timing. Other transfer currencies stop this review.
+3. Identify sales without individual entries in `missing_sales`. Group `offsets` by supporting `evidence_id`. List the actual adjustment `journal_ids` and each signed difference in EUR cents, expected minus booked. For each sale give its `reference`, FIFO `investment_cents` and `broker_cents` for missing or reversed EUR proceeds, otherwise zero. For cash, compare changes through each day that combined USD returns to zero. Give `through` and `difference_cents` for every nonzero interval. Exclude adjustment entries and count corrected sale proceeds once. A combined cash-fund pair at month end needs actual purchases and redemptions in both funds. Document both sides even when discrepancies cancel. Keep the underlying schedules with your accounts.
+4. In `unrelated_journal_ids`, list only verified transactions for other holdings against a separate bank account or dimension. Check their balance independently. A negative ending balance prevents this opening. If the balance recovered after a deficit, the preview identifies its first negative day. Check the original bank records and resolve any accounting question separately.
+5. Verify the gross income, deductions and net cash on each linked receipt. If a two-line journal records only net income and the statement shows a fee with no withholding, check the supporting record first. Add `links[].net_fee_evidence` with its `evidence_id` and the exact `fee_cents` in the original currency. The preview lists `net_only_fees` separately. It verifies cash only. Check how the fee was accounted for before approving the opening.
+
+A link for a USD purchase could look like this.
+
+```json
+{
+  "journal_id": 421,
+  "reference": "OR-EXAMPLE123",
+  "order_evidence": {
+    "evidence_id": "MARCH-PURCHASES",
+    "isin": "US0079031078",
+    "quantity": "1.25",
+    "investment_cents": 12450
+  }
+}
+```
+
+**Preview first.** Leave out `approval`, `historical_review`, `own_entries` and `not_booked`. The first preview needs no owner attestations. A complete comparison returns `closed_period.review_id`. Review the original evidence and any unresolved movements with the owner. After explicit approval, repeat the same proposal with `mcp_activity.reconciled=true`, both `positions.cost_basis` confirmations (`balances_and_fees_reconciled` and `complete_statement_confirmed`) and `closed_period.approval` containing the returned `review_id` and `owner_confirmed=true`. Include the exact `unrelated_first_negative` object there only if shown and independently acknowledged.
+
+Saving requires a separate call with the approved `plan_handle` and `dry_run=false`. This saves the opening and FIFO lots. Old journal entries stay intact and unverified movements remain visible. For later bookings use the same accounts, dimensions, reporting method and fresh complete MCP history. If the evidence changes, review the opening again.
+
+If the full preview or the records to save exceed the local size limits, the tool withholds the plan. Keep all supporting records intact. Review a later fully reconciled cutoff if available. Never drop older activity or evidence to fit.
+
+#### Compare a month
+
 **To preview a month**, ask for `lightyear_portfolio_summary` with `simulate_month`. Supply fresh activity, the previous day's lots, USD cash plus savings and its EUR carrying amount (both in cents), the cost and fee methods and the account mapping. The replay includes booked movements and recent ones on hold because earlier transactions could still appear. Each page shows simulated postings alongside ledger coverage. Use `activity_ref` for later pages and restart if `comparison_id` changes. An open status alone cannot establish that an entry is missing. The simulation produces no booking handle and saves no opening.
 
 **After the entries are registered and before revaluing USD**, run the simulation again for the same period. Read all activity from `2020-01-01` through today, keeping the requested month or window. Supply `simulate_month.closing` with the same `account_id`, the last day's `date`, `cash` and `savings` from Lightyear's balance history, and all closing securities in `holdings` as one `{isin, quantity}` per ISIN. Use exact decimal strings for quantities and exclude cash and savings from holdings. Never substitute today's portfolio for an earlier close.
 
 Read the individual results in `reconciliation`. Check `entries` for posting differences, `holdings` for quantities and `cash` for EUR and USD cash and savings. Enter each closing `amount` in currency units, for example `12.34`. Review other currencies separately. In `broker_balance` and `investment_balance`, `difference_cents` is the registered balance minus the expected balance in euro cents, with debits positive. A match depends on the opening, exchange rates and accounting methods supplied. Review drafts, transfers, grouped entries, adjustments and missing evidence separately. A difference never authorises a correction or a second booking.
+
+For a shared investment balance, supply `simulate_month.unrelated_journal_ids` for verified transactions **after** the reviewed cutoff, through the comparison date. Check the raw investment balance, the opening and later amounts for other holdings and `remaining_unrelated_cents`. A subsequent negative balance triggers `needs_review` even if a later purchase covers the shortfall. In that case `adjustment_applied` is false and the comparison keeps the raw registered balance.
 
 When reconstructing **opening lots**, compare individual purchase and sale costs too. Opposite errors can cancel in the total. The tool checks identifiable single EUR trades against the investment account and dimension. Review tentative matches and unchecked trades separately. If a cost conflicts, reconcile the journals and supply the actual book lots. No historical entry is rewritten.
 
@@ -318,7 +357,9 @@ An `activity_ref` can reuse a reading. To resolve a disputed same-day correction
 
 **If a write is interrupted**, an `indeterminate` result means the journal might already exist. Repeat the preview and compare the number, title, date and all postings against the approved entry. New attempts retain this comparison until verified. Earlier unfinished attempts may have only the balance-sheet check. Check renamed and deleted entries before declaring any journal absent. Never confirm IDs listed as blocked or already registered.
 
-**Choose one entry per trade or one per complete month.** You can switch at the start of a full month after reconciling earlier entries. A month includes purchases, sales and exchanges. Keep the dated order list, totals and journal number together. See the [mid-year transition checklist in Estonian](docs/lightyear-uleminek.md). Income stays separate. Check every draft and approve registration separately. Recently settled activity can arrive late, so a reading on 7 April can cover March. Each new reading overlaps the previous one by two weeks.
+#### Choose a booking frequency
+
+**Choose one entry per trade or one per complete month.** You can switch at the start of a full month after reconciling earlier entries. A month includes purchases, sales and exchanges. For a reviewed cutoff within the month, the tool checks the full month for earlier trades and exchanges and verifies any savings sweeps before allowing a single entry. Existing drafts and prior monthly claims on the same broker account and dimension still block duplicates. Keep the dated order list, totals and journal number together. See the [mid-year transition checklist in Estonian](docs/lightyear-uleminek.md). Income stays separate. Check every draft and approve registration separately. Recently settled activity can arrive late, so a reading on 7 April can cover March. Each new reading overlaps the previous one by two weeks.
 
 Under [EFS RTJ 3, paragraphs 9–12](https://www.fin.ee/finantspoliitika-valissuhted/arvestusvaldkond/raamatupidamise-toimkond), a micro-enterprise using the micro abridged report includes direct purchase fees in acquisition cost. For listed shares measured at fair value, fees are expensed. Confirm the applicable policy before using the default individual workflow, which expenses fees. [Accounting Act documentation rules](https://www.riigiteataja.ee/akt/110072025003.pdf) require timely documentation and traceability. The tool supports a monthly summary with dated detail. It offers no annual shortcut.
 

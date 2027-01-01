@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.76.0] - 2027-01-01
+
+- **Start FIFO after a period already booked in e-arveldaja.** Compare complete Lightyear activity and the original Account Statement with registered purchases, sales and supporting records. The review shows unresolved history and requires an explanation for every difference, including amounts that cancel out. You can inspect the figures before deciding. Saving the approved opening leaves the old journals unchanged. The [Estonian guide](docs/lightyear-uleminek.md) is included in the package.
+- **See what belongs to other investments on a shared account.** Check the separate bank transactions and any day their balance went negative. The monthly comparison shows the registered figures and holds an unexplained difference for review, even when it is one cent.
+- **Check the next sale and the month as a whole.** Later bookings recheck the original FIFO lots, activity and entries. The month check compares individual postings and both sides of each total. An existing monthly draft on the same broker account and dimension stops a duplicate even if the account label changed.
+- **Check storage before saving an opening.** A large history can exceed the local file limit. The tool checks all three files before replacing the opening and measures the entire preview before offering approval.
 - **Separate release checks from publishing.** The build job runs tests and packs the release without publishing permissions. The publish job verifies the files before uploading them. Thanks to Tom Kristian Abel for [issue #67](https://github.com/iseppo/e-arveldaja-mcp/issues/67).
 
 ## [0.75.2] - 2027-01-01
