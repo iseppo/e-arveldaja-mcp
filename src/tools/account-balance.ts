@@ -13,7 +13,7 @@ import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
 import { listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { validateOptionalStrictDateRange } from "../strict-date.js";
 import { toolError } from "../tool-error.js";
-import { englishName } from "../account-names.js";
+import { englishName, rowEnglishName } from "../account-names.js";
 
 interface BalanceDetail {
   journal_id: number;
@@ -518,6 +518,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext,
       const summary: AccountBalancePayload = {
         account_id,
         account_name: result.account ? `${result.account.name_est} / ${result.account.name_eng}` : "Unknown",
+        ...englishName(result.account, "account_name_eng"),
         balance_type: result.account?.balance_type ?? "?",
         balance: roundMoney(result.balance),
         debit_total: roundMoney(result.debitTotal),
@@ -643,6 +644,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext,
       const summary: AccountDimensionBalancesPayload = {
         account_id,
         account_name: account ? `${account.name_est} / ${account.name_eng}` : "Unknown",
+        ...englishName(account, "account_name_eng"),
         balance_type: account?.balance_type ?? "?",
         ...(grouping === "dimension"
           ? { dimensions: rows }
@@ -692,7 +694,7 @@ export function registerAccountBalanceTools(server: McpServer, api: ApiContext,
         results.push({
           account_id: accountId,
           account_name: account?.name_est ?? "Unknown",
-          ...englishName(account, "account_name_eng"),
+          ...rowEnglishName(account, "account_name_eng"),
           balance_type: account?.balance_type,
           ...totals,
           balance: roundMoney(totals.balance),

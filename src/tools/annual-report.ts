@@ -30,7 +30,7 @@ import {
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
 import { resolveRestrictedReserveAccounts } from "../account-resolution.js";
-import { accountLabel, englishName } from "../account-names.js";
+import { accountLabel, englishName, rowEnglishName } from "../account-names.js";
 import { classifyLiabilitySection, isCurrentAssetAccount, isNonCurrentAssetAccount, type LiabilityClass } from "../reporting/balance-sheet-sections.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
 import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCitAccounts, type EmtaCitDoubleExpenseFinding } from "../emta-cit-double-expense.js";
@@ -300,7 +300,7 @@ function buildStatementLine(
     .map((balance) => ({
       account_id: balance.account_id,
       name: balance.name_est,
-      ...englishName(balance),
+      ...rowEnglishName(balance),
       amount: roundMoney(statementAmount(balance)),
     }))
     .filter((account) => Math.abs(account.amount) >= 0.01);
@@ -324,7 +324,7 @@ function buildSignedProfitAndLossLine(
     .map((balance) => ({
       account_id: balance.account_id,
       name: balance.name_est,
-      ...englishName(balance),
+      ...rowEnglishName(balance),
       amount: roundMoney(balance.account_type_est === "Kulud" ? -statementAmount(balance) : statementAmount(balance)),
     }))
     .filter((account) => Math.abs(account.amount) >= 0.01);
@@ -437,12 +437,12 @@ function buildBalanceLine(balance: AccountBalance): StatementLine {
   const amount = roundMoney(statementAmount(balance));
   return {
     label: balance.name_est,
-    ...englishName(balance, "label_eng"),
+    ...rowEnglishName(balance, "label_eng"),
     amount,
     source_accounts: [{
       account_id: balance.account_id,
       name: balance.name_est,
-      ...englishName(balance),
+      ...rowEnglishName(balance),
       amount,
     }],
   };
@@ -657,7 +657,7 @@ function buildAccrualReview(
     .map((balance) => ({
       account_id: balance.account_id,
       account_name: balance.name_est,
-      ...englishName(balance, "account_name_eng"),
+      ...rowEnglishName(balance, "account_name_eng"),
       balance: roundMoney(statementAmount(balance)),
       reason: "Non-VAT 15xx balance at year-end suggests a prepaid expense or cut-off item that should be reviewed.",
     }))
@@ -675,7 +675,7 @@ function buildAccrualReview(
     .map((balance) => ({
       account_id: balance.account_id,
       account_name: balance.name_est,
-      ...englishName(balance, "account_name_eng"),
+      ...rowEnglishName(balance, "account_name_eng"),
       balance: roundMoney(statementAmount(balance)),
       reason: "Year-end liability/provision balance looks accrual-related and should be tied to supporting calculations.",
     }))
@@ -742,7 +742,7 @@ async function analyzeYearEndClose(
 
   const reserveAmount = roundMoney(options.reserveCapitalAmount ?? 0);
   const accountErrors = validateAccounts(accounts, [
-    { id: ids.calculatedResult, label: "Calculated result account (Arvestuslik koondtulemus)" },
+    { id: ids.calculatedResult, label: "Calculated result account" },
     { id: ids.currentYearProfit, label: "Current year profit account" },
     { id: ids.retainedEarnings, label: "Retained earnings account" },
     ...(reserveAmount > 0 ? [{ id: ids.reserve, label: "Reserve capital account" }] : []),
@@ -1026,7 +1026,7 @@ async function analyzeYearEndClose(
   warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, ids, netProfit));
   if (Math.abs(priorYearResidual) >= 0.01) {
     warnings.push(
-      `${chartLabel(accounts, ids.currentYearProfit, "Aruandeaasta kasum")} (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + sulgemata tulem (${openProfitAndLoss} EUR) at ${to} ` +
+      `${chartLabel(accounts, ids.currentYearProfit, "Aruandeaasta kasum")} (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + unclosed result (sulgemata tulem) (${openProfitAndLoss} EUR) at ${to} ` +
       `differs from the ${year} result (${netProfit} EUR) by ${priorYearResidual} EUR: an earlier year is not closed (RIK entry ` +
       `${ids.calculatedResult} ↔ ${ids.currentYearProfit}) or its result is not yet transferred ${ids.currentYearProfit} → ${ids.retainedEarnings}. ` +
       "Run prepare_year_end_close for the earlier year(s) first.",
@@ -1259,7 +1259,7 @@ function buildCashFlowAccountReviews(
     reviews.push({
       account_id: account.id,
       account_name: account.name_est,
-      ...englishName(account, "account_name_eng"),
+      ...rowEnglishName(account, "account_name_eng"),
       cash_in: roundMoney(cashIn),
       cash_out: roundMoney(cashOut),
       net: roundMoney(cashIn - cashOut),
@@ -1570,7 +1570,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     .map((balance) => ({
       account_id: balance.account_id,
       name: balance.name_est,
-      ...englishName(balance),
+      ...rowEnglishName(balance),
       amount: roundMoney(statementAmount(balance)),
     }))
     .filter((account) => Math.abs(account.amount) >= 0.01);
@@ -1601,7 +1601,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   }
   if (Math.abs(resultReconciliationDifference) >= 0.01) {
     warnings.push(
-      `${chartLabel(accounts, currentYearProfitAccountId, "Aruandeaasta kasum")} (${currentYearProfitAccountId}: ${currentYearProfitAccountLine.amount} EUR) + sulgemata tulem ` +
+      `${chartLabel(accounts, currentYearProfitAccountId, "Aruandeaasta kasum")} (${currentYearProfitAccountId}: ${currentYearProfitAccountLine.amount} EUR) + unclosed result (sulgemata tulem) ` +
       `(${openProfitAndLossLine.amount} EUR) differs from the ${year} result (${netProfit} EUR) by ${resultReconciliationDifference} EUR: ` +
       `a prior year is not closed (RIK entry ${calculatedResultAccountId} ↔ ${currentYearProfitAccountId}) or its result is not yet ` +
       `transferred ${currentYearProfitAccountId} → ${closeAccounts.retainedEarnings}. Run prepare_year_end_close for the earlier year(s).`,

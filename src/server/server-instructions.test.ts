@@ -41,6 +41,8 @@ describe("configured server instructions", () => {
     // 5. currency default.
     expect(instructions).toMatch(/EUR unless/);
     expect(instructions).toContain("cl_currencies_id");
+    expect(instructions).toContain("use the returned English name (*_eng)");
+    expect(instructions).toContain("Never translate it yourself");
   });
 
   it.each(["standard", "guided", "guided-sales", "full"] as const)("preserves scoped approval on %s", (toolProfile) => {

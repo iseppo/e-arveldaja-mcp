@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accountLabel, englishName } from "./account-names.js";
+import { accountLabel, englishName, rowEnglishName } from "./account-names.js";
 
 const both = { name_est: "Müügitulu", name_eng: "Sales revenue" };
 const withoutEnglish = [
@@ -21,6 +21,16 @@ describe("englishName", () => {
 
   it("adds nothing without an account", () => {
     expect(englishName(undefined)).toEqual({});
+  });
+});
+
+describe("rowEnglishName", () => {
+  it("gives the English name", () => {
+    expect(rowEnglishName(both)).toEqual({ name_eng: "Sales revenue" });
+  });
+
+  it.each(withoutEnglish)("repeats the Estonian name when the English one is %s", (_case, account) => {
+    expect(rowEnglishName(account, "account_name_eng")).toEqual({ account_name_eng: "Müügitulu" });
   });
 });
 

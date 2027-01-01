@@ -177,7 +177,7 @@ Call `book_lightyear_trades` with `mcp_activity` or the account statement's `fil
 - Present trades that would be booked, skipped entries, duplicate-detection basis, and warnings.
 - Pool USD cash and `ICSUSSDP` at average EUR cost. Book USD rows individually in time order. Never pair purchases with conversions. For `ecb_rate_day_missing` hold the trade and later USD spending. Retry later without guessing.
   - EUR→USD costs the EUR exchanged before fees. Journal only the fee (`fee_account` against broker). Otherwise `no_entry_needed`.
-  - Value USD purchases at trade-day ECB. Post the difference from average carrying cost to `fx_account` (default **8500** "Kasum/kahjum valuutakursi muutustest").
+  - Value USD purchases at trade-day ECB. Post the difference from average carrying cost to `fx_account` (default **8500** "Profit (loss) from exchange rate differences" (Estonian: "Kasum/kahjum valuutakursi muutustest")).
   - USD sale result equals trade-day ECB value less carrying amount. Broker costs require exact gains date, time, ticker and quantity or `pool_sell_gains_unmatched`.
   - USD→EUR realised FX equals EUR received before fees less average carrying cost. Show fees separately. No journal if both zero.
 - Show `pool` (kind, conversion, pool USD/EUR, ECB value, relief, `fx_rate_text`) and `fx_result` on the card.

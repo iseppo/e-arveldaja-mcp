@@ -7,7 +7,7 @@ import { toMcpJson, wrapUntrustedOcr } from "../mcp-json.js";
 import type { ApiContext } from "./crud-tools.js";
 import type { Account, Journal, SaleInvoice, PurchaseInvoice, Transaction } from "../types/api.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
-import { accountLabel } from "../account-names.js";
+import { accountLabel, rowEnglishName } from "../account-names.js";
 import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { roundMoney, effectiveGross, eurGross, isSaleCreditNote } from "../money.js";
 import { readOnly } from "../annotations.js";
@@ -231,8 +231,7 @@ export async function computeBalanceSheetReport(
     );
   }
 
-  // Every row carries name_eng, even an equal one: uneven rows lose the compact table format.
-  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, name_eng: a.name_eng || a.name_est, balance: a.balance }));
+  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, ...rowEnglishName(a), balance: a.balance }));
   return {
     date,
     assets: { items: items(assets), total: roundMoney(totalAssets) },
@@ -311,8 +310,7 @@ export async function computeProfitAndLossReport(
     warnings.push(`${excludedClosing.size} year-end closing journal(s) excluded so revenue and expenses show the period's activity rather than the post-close zero balances.`);
   }
 
-  // Every row carries name_eng, even an equal one: uneven rows lose the compact table format.
-  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, name_eng: a.name_eng || a.name_est, amount: a.balance }));
+  const items = (list: AccountBalance[]) => list.map(a => ({ id: a.account_id, name: a.name_est, ...rowEnglishName(a), amount: a.balance }));
   return {
     period: { from: dateFrom, to: dateTo },
     revenue: { items: items(revenue), total: roundMoney(totalRevenue) },
@@ -926,7 +924,7 @@ export function registerFinancialStatementTools(
 
   registerTool(server, "compute_profit_and_loss",
     "Compute profit and loss statement (kasumiaruanne) for a period. " +
-    "Shows revenue minus expenses; account 9000 (Arvestuslik koondtulemus, the RIK year-end close counter-account) and legacy YECL closing journals are excluded.",
+    "Shows revenue minus expenses; account 9000 (Calculated aggregate result / Arvestuslik koondtulemus, the RIK year-end close counter-account) and legacy YECL closing journals are excluded.",
     {
       date_from: z.string().describe("Period start (YYYY-MM-DD)"),
       date_to: z.string().describe("Period end (YYYY-MM-DD)"),

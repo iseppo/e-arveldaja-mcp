@@ -19,7 +19,7 @@ export interface BuildServerInstructionsInput {
  * Lightyear guidance lives in the owning `workflows/*.md` prompts, and the
  * v0.22.0 incoming-direction regression advisory is a point-of-use release
  * notice bound to the bank flows (see `src/server/release-notices.ts`) — not
- * global text. The five durable invariants below are pinned semantically by
+ * global text. The six durable invariants below are pinned semantically by
  * `server-instructions.test.ts`. Every tool name is filtered through the same
  * profile/exposure-derived tool surface the prompts use, so the text never
  * names a tool absent from tools/list (e.g. the guided façades on `standard`).
@@ -60,5 +60,5 @@ export function buildServerInstructions({ setupMode, toolExposure, toolProfile }
   - Use ${entryPoints}, or recommend_workflow for routing. For ledger questions read records directly. Verify postings, allocations and dimensions. Separate booked balances from drafts. After writes read back affected records before reporting success.
   - Use list_connections / switch_connection for multi-company work; switching clears caches and blocks further API requests from interrupted in-flight tools. With 2+ connections pass connection on every write; a mismatch is refused.
   - Amounts are EUR unless cl_currencies_id or the tool-specific currency fields specify otherwise.
-  - Show account names in the user's language. In English use the returned English name (*_eng), never your own translation.`;
+  - Show account names in the user's language. In English use the returned English name (*_eng); if there is none, show the returned name unchanged. Never translate it yourself. In tool arguments use account numbers.`;
 }

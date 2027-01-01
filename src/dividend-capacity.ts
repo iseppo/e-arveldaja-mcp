@@ -98,19 +98,19 @@ export function validateDividendTargets(
   if (!roles.eq.has(targets.retainedEarnings) || retained?.account_type_est !== "Omakapital") {
     problems.push(
       `Retained earnings account ${describe(targets.retainedEarnings)} is not a retained-earnings or result account ` +
-      "(Eelmiste perioodide jaotamata kasum / Aruandeaasta kasum, or the result account configured in the accounting rules).",
+      "(Retained earnings / Eelmiste perioodide jaotamata kasum, Annual period profit / Aruandeaasta kasum, or the result account configured in the accounting rules).",
     );
   }
   const cit = byId.get(targets.incomeTaxExpense);
   if (cit?.account_type_est !== "Kulud" || targets.incomeTaxExpense < 8900 || targets.incomeTaxExpense > 8999) {
-    problems.push(`Income-tax expense account ${describe(targets.incomeTaxExpense)} is not on the annual-report 'Tulumaks' line (Kulud 8900–8999).`);
+    problems.push(`Income-tax expense account ${describe(targets.incomeTaxExpense)} is not on the annual-report 'Income tax expense' (Tulumaks) line (expenses, Kulud 8900–8999).`);
   }
   for (const [id, label] of [[targets.dividendPayable, "Dividend payable"], [targets.taxPayable, "Tax payable"]] as const) {
     if (byId.get(id)?.account_type_est !== "Kohustused") problems.push(`${label} account ${describe(id)} is not a liability (Kohustused) account.`);
   }
   const share = byId.get(targets.shareCapital);
   if (targets.shareCapital !== SHARE_CAPITAL_ACCOUNT && !SHARE_CAPITAL_NAME.test(share?.name_est ?? "")) {
-    problems.push(`Share capital account ${describe(targets.shareCapital)} is not the share-capital account (Osakapital või aktsiakapital nimiväärtuses, standard 2900).`);
+    problems.push(`Share capital account ${describe(targets.shareCapital)} is not the share-capital account (Issued capital / Osakapital või aktsiakapital nimiväärtuses, standard 2900).`);
   }
   const roleList: Array<[string, number]> = [
     ["retained earnings", targets.retainedEarnings],

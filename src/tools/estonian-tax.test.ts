@@ -575,7 +575,7 @@ describe("prepare_dividend_package", () => {
       expect(isError(result)).toBe(true);
       const data = parseToolPayload<DividendPackagePayload>((result as { content: Array<{ text: string }> }).content[0]!.text);
       expect(data.error_code).toBe("dividend_target_invalid");
-      expect(data.details!.join(" ")).toContain("'Tulumaks' line");
+      expect(data.details!.join(" ")).toContain("(Tulumaks) line");
       expect(data.maximum_distributable).toBeUndefined();
     }
     expect(vi.mocked(api.journals.create)).not.toHaveBeenCalled();
@@ -1428,7 +1428,7 @@ describe("prepare_dividend_package", () => {
     { name: "a liability as retained target", override: { retained_earnings_account: 2110 }, text: "not a retained-earnings or result account" },
     { name: "an equity account as dividend payable", override: { dividend_payable_account: 2950 }, text: "not a liability" },
     { name: "one account in two roles", override: { tax_payable_account: 2650 }, text: "used both as dividend payable and as tax payable" },
-    { name: "a Kulud account outside 8900–8999 as CIT expense", override: { income_tax_expense_account: 5000 }, text: "'Tulumaks' line" },
+    { name: "a Kulud account outside 8900–8999 as CIT expense", override: { income_tax_expense_account: 5000 }, text: "(Tulumaks) line" },
   ])("refuses $name (dividend_target_invalid) at the preview whatever dry_run, writing nothing", async ({ override, text }) => {
     const accounts = [
       ...makeStandardAccounts(),

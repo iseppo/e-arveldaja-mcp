@@ -17,6 +17,13 @@ export function englishName<K extends string = "name_eng">(
   return (english ? { [field]: english } : {}) as NoInfer<{ [P in K]?: string }>;
 }
 
+/** For table rows: always present (the Estonian name when there is no other), because uneven rows lose the compact table format. */
+export function rowEnglishName<K extends string = "name_eng">(
+  account: AccountNames | null | undefined, field: K = "name_eng" as K,
+): NoInfer<{ [P in K]?: string }> {
+  return { [field]: distinctEnglishName(account) ?? account?.name_est ?? "" } as NoInfer<{ [P in K]?: string }>;
+}
+
 /** An account in an English message: "English name / Estonian name", or the one name there is. */
 export function accountLabel(account: AccountNames): string {
   const english = distinctEnglishName(account);

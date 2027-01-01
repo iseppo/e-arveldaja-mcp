@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 271606,
-    "descriptionsBytes": 32904,
-    "inputSchemasBytes": 205650,
+    "toolsListBytes": 271686,
+    "descriptionsBytes": 32934,
+    "inputSchemasBytes": 205700,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -4467,7 +4467,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Compute profit and loss statement (kasumiaruanne) for a period. Shows revenue minus expenses; account 9000 (Arvestuslik koondtulemus, the RIK year-end close counter-account) and legacy YECL closing journals are excluded.",
+      "description": "Compute profit and loss statement (kasumiaruanne) for a period. Shows revenue minus expenses; account 9000 (Calculated aggregate result / Arvestuslik koondtulemus, the RIK year-end close counter-account) and legacy YECL closing journals are excluded.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -4683,7 +4683,7 @@
             "type": "number"
           },
           "dividend_payable_account": {
-            "description": "Dividend payable account (default: auto-detect 'Dividendivõlad', standard 2650)",
+            "description": "Dividend payable account (default: auto-detect 'Dividendivõlad' / Dividend payables, standard 2650)",
             "type": "number"
           },
           "dry_run": {
@@ -4747,7 +4747,7 @@
             "type": "integer"
           },
           "tax_payable_account": {
-            "description": "Dividend income-tax payable (liability) account (default: auto-detect 'Dividenditulumaksu võlg', standard 2656)",
+            "description": "Dividend income-tax payable (liability) account (default: auto-detect 'Dividenditulumaksu võlg' / Dividend income tax payable, standard 2656)",
             "type": "number"
           }
         },
