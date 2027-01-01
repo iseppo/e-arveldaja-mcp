@@ -73,9 +73,9 @@ describe("send_feedback over MCP", () => {
         const payload = parseToolPayload<FeedbackResult>((res.content as Array<{text:string}>)[0]!.text);
         if (payload.sent || "cancelled" in payload) throw Error("expected preview");
         expect(payload.recipient).toBe("https://tagasiside.seppo.ai/mcp/180");
-        for (const phrase of ["Indrek Seppo","(idee)","viitenumbri","saabumisaja","kanali (MCP)",
+        for (const phrase of ["Indrek Seppo","(idee)","sõnumi tunnuskoodi","saabumisaja","kanali (MCP)",
           "ei lisa automaatselt","vabatekstist","Cloudflare","IP-aadressi","Iga päev","180 päeva",
-          "majutab","kohapeal hoitavaid viitenumbreid","tehisaru","Gmailis","https://seppo.ai/privaatsus/"]) {
+          "majutab","kohapeal hoitavaid sõnumite tunnuskoode","tehisaru","Gmailis","https://seppo.ai/privaatsus/"]) {
           expect(payload.disclosure_et).toContain(phrase);
         }
         expect(payload.instructions).toContain("entire disclosure_et in the user's language");
@@ -105,6 +105,9 @@ describe("send_feedback over MCP", () => {
       expect(fetchMock).not.toHaveBeenCalled();
       const both = await Promise.all([call(send),call(send)]);
       expect(both.filter(r=>!r.isError)).toHaveLength(1);
+      const success = both.find(r=>!r.isError)!;
+      expect(parseToolPayload<FeedbackResult>((success.content as Array<{text:string}>)[0]!.text))
+        .toMatchObject({sent:true,label_et:"Sõnumi tunnuskood"});
       expect((await call(send)).isError).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(1);
       const [url,options] = fetchMock.mock.calls[0]!;
@@ -119,6 +122,7 @@ describe("send_feedback over MCP", () => {
       const uncertain = await review();
       const unknown = await call(uncertain);
       expect(unknown.isError).toBe(true);
+      expect(JSON.stringify(unknown)).toContain("Sõnumi tunnuskood");
       expect(JSON.stringify(unknown)).not.toContain("untrusted-response");
       expect((await call(uncertain)).isError).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(2);

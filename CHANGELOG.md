@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.75.1] - 2027-01-01
+## [0.75.2] - 2027-01-01
 
 - **Review feedback before sending.** The assistant explains why it offers feedback, who receives it, what accompanies the message and what stays out. You can edit or discard a local draft. Sending needs separate approval.
 - **New feedback stays in the private inbox for 180 days.** Messages submitted under the earlier 30-day notice keep that deadline. The preview also explains IP-based rate limiting and the separate retention of daily summaries.
