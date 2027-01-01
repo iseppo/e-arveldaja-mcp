@@ -53,6 +53,29 @@ describe("RequestPace", () => {
   });
 });
 
+describe("RequestPace with timers that fire late", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([
+    ["one long delay at the maximum", (index: number) => index === 180 ? 600 : 0],
+    ["every timer a little late", (index: number) => index % 7 * 20],
+    ["long stops now and then", (index: number) => index % 90 === 89 ? 5_000 : 0],
+  ])("keeps every minute at or below the maximum: %s", async (_name, late) => {
+    let delayed = 0;
+    const pace = new RequestPace(() => performance.now() + delayed);
+    const sends: number[] = [];
+    for (let index = 0; index < 700; index++) {
+      const turn = pace.wait(100);
+      delayed += late(index);
+      await vi.advanceTimersToNextTimerAsync();
+      await turn;
+      sends.push(performance.now() + delayed);
+    }
+    expect(busiestWindow(sends)).toBeLessThanOrEqual(REQUEST_PACE.maxPerWindow);
+  });
+});
+
 describe("HttpClient pace", () => {
   const config = (id: string) => ({ apiKeyId: id, apiPublicValue: "public", apiPassword: "secret", baseUrl: "https://pace.example/v1" });
 

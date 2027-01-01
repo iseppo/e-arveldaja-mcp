@@ -308,10 +308,7 @@ export class HttpClient {
     const enforce = async () => {
       // Nothing will be sent: let the whole queue fail at once instead of one per turn.
       if (this.rateLimitCooldown.remainingMs() > 0) return;
-      const delayMs = this.requestPace.reserve(Math.max(0, this.nextAllowedAt - performance.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0));
-      if (delayMs > 0) {
-        await new Promise(resolve => setTimeout(resolve, delayMs));
-      }
+      await this.requestPace.wait(Math.max(0, this.nextAllowedAt - performance.now(), this.rateLimitDiagnostics?.slowdownWaitMs() ?? 0));
       this.nextAllowedAt = performance.now() + this.minIntervalMs;
     };
     // Assign before awaiting so concurrent callers chain off this promise
