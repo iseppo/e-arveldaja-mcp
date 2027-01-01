@@ -6,6 +6,7 @@ import { addUtcDays, getMonthLastDay } from "../date-utils.js";
 import { shiftMonths } from "../financial-period.js";
 import { todayInTallinn } from "../local-date.js";
 import { fromCents, toCents, type Cents } from "../money-cents.js";
+import { normalizeCompanyName } from "../company-name.js";
 import { eurGross, roundTo, signedByInvoiceType } from "../money.js";
 import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import {
@@ -33,9 +34,15 @@ export const UNUSUAL_COST = {
 } as const;
 const LARGEST_OVERDUE = 5;
 const NAMED_PARTNERS = 3;
+/** Missing documents below this total are listed, but leave the figures settled. */
+const MISSING_DOCUMENTS_MIN_EUR = UNUSUAL_COST.minEur;
+/** The cash register has no bank statement. */
+const CASH_REGISTER = 1010;
 
 type Status = "ok" | "provisional" | "partial" | "pending" | "not_available" | "not_checked";
 type Area = "profit" | "cash" | "overdue" | "unusual_costs" | "comparisons";
+const AREA_ET: Record<Area, string> = { profit: "kasum", cash: "raha liikumine", overdue: "tähtaja ületanud arved",
+  unusual_costs: "tavapärasest suuremad kulud", comparisons: "võrdlus varasemate kuudega" };
 type Scan = Awaited<ReturnType<typeof loadMonthEndScan>>;
 type ProfitReport = Omit<ProfitAndLossResult, "report">;
 type Known<T> = T & { reason?: undefined };
@@ -207,22 +214,41 @@ function profitLoader(api: ApiContext, books: Books) {
   return { read, first };
 }
 
+/** One person under any spelling of case, accents and word order. */
+const nameKey = (name: string | null | undefined) => normalizeCompanyName(name).split(" ").sort().join(" ");
+
 /** What marks a payment or a client as payroll. Such names are never returned. */
 function payrollMarks(books: Books, source: Scan["source"] | undefined) {
   const roles = payrollAccountIds(books);
   const costs = new Set(books.accounts.filter(a => a.account_type_est === "Kulud" && roles.has(a.id)).map(a => a.id));
   const benefits = new Set(books.accounts
-    .filter(a => /puhkus|päevaraha|töötaja|töövõtja|isikliku auto|kompensatsioon|hüvitis|lähetus/i.test(a.name_est)).map(a => a.id));
+    .filter(a => /puhkus|päevaraha|töötaja|töövõtja|isikliku auto|kompensatsioon|hüvitis|lähetus|erisoodustus/i.test(a.name_est)).map(a => a.id));
   const debts = new Set(payrollLiabilityCandidates(resolvePayrollLiability(books.accounts)));
   const clients = new Set<number | null | undefined>();
-  for (const j of books.journals) if (live(j) && j.postings.some(p => !p.is_deleted && (debts.has(p.accounts_id) || costs.has(p.accounts_id) ||
+  const salaryRows = new Set<number | null | undefined>();
+  for (const j of books.journals) {
+    if (!live(j)) continue;
+    const on = (accounts: ReadonlySet<number>) => j.postings.some(p => !p.is_deleted && accounts.has(p.accounts_id));
+    const salary = on(debts) || on(costs);
     // A hotel or a fuel station sends an invoice. An employee is paid without one.
-    (j.operation_type !== "PURCHASE_INVOICE" && benefits.has(p.accounts_id))))) clients.add(j.clients_id);
-  for (const tx of source?.transactions ?? []) if (salaryPaymentEvidence(tx).explicitSalary) clients.add(tx.clients_id);
+    if (salary || (j.operation_type !== "PURCHASE_INVOICE" && on(benefits))) clients.add(j.clients_id);
+    if (salary && j.operation_type === "TRANSACTION") salaryRows.add(j.operations_id);
+  }
+  // A bank row often has no client, so its payee is known by name too.
+  const names = new Set<string>();
+  for (const tx of source?.transactions ?? []) {
+    const explicit = salaryPaymentEvidence(tx).explicitSalary;
+    if (explicit) clients.add(tx.clients_id);
+    if (explicit || salaryRows.has(tx.id)) names.add(nameKey(tx.bank_account_name));
+  }
   clients.delete(null);
   clients.delete(undefined);
-  return { costs: new Set([...costs, ...benefits]), debts, clients };
+  names.delete("");
+  return { costs: new Set([...costs, ...benefits]), debts,
+    isPayee: (client: number | null | undefined, name: string | null | undefined) => clients.has(client) || names.has(nameKey(name)) };
 }
+
+type IsPayee = ReturnType<typeof payrollMarks>["isPayee"];
 
 /** Euro cents per dimension of one account, or for the whole account when some postings carry no dimension. */
 function dimensionBalances(books: Books, accountId: number, dateTo: string): Map<number | null, number> {
@@ -263,9 +289,10 @@ function costEntries(books: Books, source: Scan["source"] | undefined, payrollOf
       const invoice = j.operation_type !== "PURCHASE_INVOICE" ? undefined
         : j.operations_id != null ? purchases.get(j.operations_id) : byJournal.get(id);
       const payment = j.operation_type === "TRANSACTION" ? transactions.get(j.operations_id) : undefined;
-      const payroll = payrollOf.costs.has(accountId) || payrollOf.clients.has(j.clients_id) || j.postings.some(p => !p.is_deleted && payrollOf.debts.has(p.accounts_id)) ||
+      const name = invoice?.client_name || payment?.bank_account_name || undefined;
+      const payroll = payrollOf.costs.has(accountId) || payrollOf.isPayee(j.clients_id, name) || j.postings.some(p => !p.is_deleted && payrollOf.debts.has(p.accounts_id)) ||
         (payment && salaryPaymentEvidence(payment).explicitSalary);
-      const who = payroll ? undefined : invoice?.client_name || payment?.bank_account_name || undefined;
+      const who = payroll ? undefined : name;
       const document = invoice ? "purchase_invoice/" + invoice.id : payment ? "transaction/" + payment.id : "journal/" + id;
       return {
         journal_id: id, date: j.effective_date, amount: euros(cents),
@@ -276,7 +303,7 @@ function costEntries(books: Books, source: Scan["source"] | undefined, payrollOf
   };
 }
 
-function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: boolean, payrollClients: ReadonlySet<unknown>) {
+function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: boolean, isPayee: IsPayee) {
   const none = { total: null, count: null };
   if (sales && !enableSales) return { status: "not_checked" as Status, ...none, reason: "Müügi tööriistad on välja lülitatud." };
   if (!loaded) return { status: "not_available" as Status, ...none, reason: "Tehingute või arvete nimekirja ei saanud lugeda. Proovi uuesti." };
@@ -308,26 +335,26 @@ function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: bool
       : noEuro > 0 ? { reason: `${noEuro} välisvaluutas arvel puudub summa eurodes.` }
       : scan.monthOpen && { reason: `Kuu ei ole lõppenud. Kasutatud on ${scan.overdueAsOf} makseseisu ja osaliselt tasutud arved on täissummas.` }),
     largest: list.items.filter(row => !row.excluded_from_eur_totals).sort((a, b) => b.gross - a.gross || a.id - b.id).slice(0, LARGEST_OVERDUE).map(row => ({
-      invoice_id: row.id, ...(row.client && !payrollClients.has(current.get(row.id)?.clients_id) && { who: row.client }), open: row.gross, due_date: row.due_date, days_overdue: row.days_overdue!,
+      invoice_id: row.id, ...(row.client && !isPayee(current.get(row.id)?.clients_id, row.client) && { who: row.client }), open: row.gross, due_date: row.due_date, days_overdue: row.days_overdue!,
       ...(side && current.get(row.id)?.payment_status === "PAID" && { paid_later: true as const }),
     })),
   };
 }
 
 /** The unresolved partners with the largest invoices, so the owner knows where to start. */
-function unresolvedPartners(source: Scan["source"], payrollClients: ReadonlySet<unknown>) {
+function unresolvedPartners(source: Scan["source"], isPayee: IsPayee) {
   return ([["supplier", source.payables, source.purchases], ["customer", source.receivables, source.sales]] as const).flatMap(([side, cutoff, list]) =>
     (cutoff?.partners ?? []).filter(p => !p.verified).map(p => {
       const rows = cutoff!.unverified.rows.filter(row => row.clients_id === p.clients_id);
-      const who = payrollClients.has(p.clients_id) ? undefined
-        : (list as readonly (SaleInvoice | PurchaseInvoice)[]).find(inv => p.clients_id && inv.clients_id === p.clients_id && inv.client_name)?.client_name;
+      const name = (list as readonly (SaleInvoice | PurchaseInvoice)[]).find(inv => p.clients_id && inv.clients_id === p.clients_id && inv.client_name)?.client_name;
+      const who = isPayee(p.clients_id, name) ? undefined : name;
       return { face: rows.reduce((sum, row) => sum + Math.abs(row.face_value_eur ?? 0), 0),
         partner: { side, ...(p.clients_id && { clients_id: p.clients_id }), ...(who && { who }), invoices: rows.length } };
     })).sort((a, b) => b.face - a.face || (a.partner.clients_id ?? 0) - (b.partner.clients_id ?? 0)).slice(0, NAMED_PARTNERS).map(row => row.partner);
 }
 
 /** Everything known that could still change a figure. */
-function openQuestions(loaded: Scan, month: string, enableSales: boolean, payrollClients: ReadonlySet<unknown>, missing: readonly DocumentRow[], silentBanks: (NonNullable<OpenQuestion["accounts"]>[number] & { months: string[] })[]) {
+function openQuestions(loaded: Scan, month: string, enableSales: boolean, isPayee: IsPayee, missing: readonly DocumentRow[], silentBanks: (NonNullable<OpenQuestion["accounts"]>[number] & { months: string[] })[]) {
   const { scan, extras } = loaded;
   const list: OpenQuestion[] = [];
   const ask = (code: string, count: number | null, affects: Area[], effect: string, more: Partial<OpenQuestion> = {}) => {
@@ -367,14 +394,17 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, payrol
     ...(earlier.some(d => d.kind !== "journal") ? ["overdue"] as const : []),
   ];
   ask("earlier_drafts", earlier.length + (older?.count ?? 0), affects,
-    affects.length ? "Varasemate kuude mustandid võivad muuta plokke, mis on loetletud väljal affects." : "Mustandid on viimase aastalõpu eelsest ajast ega muuda selle kuu summasid.",
+    affects.length ? `Varasemate kuude mustandid võivad veel muuta neid osi: ${affects.map(area => AREA_ET[area]).join(", ")}.` : "Mustandid on viimase aastalõpu eelsest ajast ega muuda selle kuu summasid.",
     { oldest_date: dates[0] });
   const docs = extras.document_review;
   if (!docs || (!docs.complete && !missing.length)) {
     ask("missing_documents", null, ["profit", "unusual_costs"], docs ? "Alusdokumentide kontroll ei olnud täielik." : "Alusdokumente ei ole veel kontrollitud.");
   } else {
-    ask("missing_documents", missing.length, ["profit", "unusual_costs"],
-      "Kulud on kirjendatud, aga alusdokument puudub. Kulu suurus ja sisu vajavad kinnitust." + (docs.complete ? "" : " Kontroll ei olnud täielik."),
+    // A receipt of a few euros does not make the month's result uncertain.
+    const sum = total(missing.map(row => row.eur == null ? null : Math.abs(row.eur)));
+    const small = docs.complete && sum !== null && sum < MISSING_DOCUMENTS_MIN_EUR;
+    ask("missing_documents", missing.length, small ? [] : ["profit", "unusual_costs"], "Kulud on kirjendatud, aga alusdokument puudub. " +
+      (small ? "Summa on väike, seega ülevaate järeldusi see ei muuda." : "Kulu suurus ja sisu vajavad kinnitust.") + (docs.complete ? "" : " Kontroll ei olnud täielik."),
       { amount: total(missing.map(row => row.eur)) });
   }
   // Salaries, bank fees and taxes are usually here. They change no figure.
@@ -384,7 +414,7 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, payrol
   ask("unresolved_partners", unresolved, ["overdue"], "Nende partnerite arvete ja maksete seos on lahtine. Arvete kogusumma sisaldab ka tasutud arveid.", {
     invoices: sides.reduce((sum, side) => sum + (side?.unverified.count ?? 0), 0),
     face_value: total(sides.map(side => side ? side.unverified.face_value_eur : 0)),
-    partners: unresolvedPartners(loaded.source, payrollClients),
+    partners: unresolvedPartners(loaded.source, isPayee),
   });
   const silentMonths = silentBanks.flatMap(a => a.months);
   ask("bank_rows_missing", silentBanks.length, [...(silentMonths.includes(month) ? ["profit"] as const : []),
@@ -404,8 +434,9 @@ const earlierDrafts = (scan: Scan["scan"]) => [...scan.earlierDrafts,
   ...scan.earlierUnconfirmedJournalsInYear.map(j => ({ kind: "journal" as const, date: j.effective_date, id: j.id }))];
 
 /**
- * Bank accounts without rows in a month, although two months in a row within the
- * year before it had some. An account left with a zero balance was probably closed.
+ * Bank accounts whose rows stopped after three months in a row with some. The gap
+ * counts while it lasts, for up to 12 months after it began. Once rows are back,
+ * it counts only for the next month. An account left empty was probably closed.
  */
 function silentBanks(loaded: Scan, books: Books, month: string, monthOpen: boolean) {
   const seen = new Map<number, Set<string>>();
@@ -414,18 +445,20 @@ function silentBanks(loaded: Scan, books: Books, month: string, monthOpen: boole
     if (!seen.has(tx.accounts_dimensions_id)) seen.set(tx.accounts_dimensions_id, new Set());
     seen.get(tx.accounts_dimensions_id)!.add(monthOf(tx.date));
   }
+  const banks = new Set(books.accounts.filter(a => isCashFlowCashAccount(a) && a.id !== CASH_REGISTER).map(a => a.id));
   const accountOf = new Map(books.journals.flatMap(j => (j.postings ?? []).filter(p => !p.is_deleted && p.accounts_dimensions_id)
     .map(p => [p.accounts_dimensions_id!, p.accounts_id] as const)));
-  const back = Array.from({ length: UNUSUAL_COST.monthsBack + 1 }, (_, i) => UNUSUAL_COST.monthsBack - i);
   return [...seen].map(([id, active]) => {
-    const account = accountOf.get(id);
+    const account = accountOf.get(id), months: string[] = [];
+    const end = [...(monthOpen ? [] : [month]), before(month, 1)].find(m => !active.has(m));
+    if (account === undefined || !banks.has(account) || !end) return { accounts_dimensions_id: id, months };
+    for (let m = end; !active.has(m) && m >= before(month, 12); m = before(m, 1)) months.unshift(m);
+    if (![1, 2, 3].every(n => active.has(before(months[0]!, n)))) return { accounts_dimensions_id: id, months: [] };
     const empty = (m: string) => {
-      try { return account !== undefined && dimensionBalances(books, account, bounds(m).to).get(id) === 0; }
+      try { return Math.abs(dimensionBalances(books, account, bounds(m).to).get(id) ?? NaN) <= toCents(STATEMENT_BALANCE_TOLERANCE_EUR); }
       catch (error) { unvalued(error); return false; }
     };
-    const months = back.slice(0, monthOpen ? -1 : undefined).map(n => before(month, n)).filter(m => !active.has(m) &&
-      Array.from({ length: 11 }, (_, i) => i + 1).some(n => active.has(before(m, n)) && active.has(before(m, n + 1))) && !empty(m));
-    return { accounts_dimensions_id: id, months };
+    return { accounts_dimensions_id: id, months: months.filter(m => !empty(m)) };
   }).filter(a => a.months.length).sort((a, b) => a.accounts_dimensions_id - b.accounts_dimensions_id);
 }
 
@@ -466,10 +499,10 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     const name = a.accounts_dimensions_id && bankAccounts.find(b => b.accounts_dimensions_id === a.accounts_dimensions_id)?.account_name_est;
     return { ...a, ...(name && { name }) };
   };
-  const questions: OpenQuestion[] = loaded ? openQuestions(loaded, month, enableSales, payroll.clients, missing, silent.map(named)) : [{ code: "lists_unread", count: null, affects: ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
+  const questions: OpenQuestion[] = loaded ? openQuestions(loaded, month, enableSales, payroll.isPayee, missing, silent.map(named)) : [{ code: "lists_unread", count: null, affects: ["profit", "cash", "overdue", "unusual_costs", "comparisons"],
     effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." }];
   if (negative.length) questions.push({ code: "negative_cash", count: negative.length, accounts: negative.map(named), affects: ["cash"],
-    effect: "Kontol on raamatupidamises miinus. Kui see ei ole arvelduskrediit, siis võib mõni laekumine olla kirjendamata või mõni väljaminek kaks korda kirjendatud." });
+    effect: "Kontol on raamatupidamises miinus. Mõni laekumine võib olla veel kirjendamata. Kui kontol on arvelduskrediit, siis võib miinus olla õige." });
   const affecting = (area: Area) => questions.filter(q => q.affects.includes(area)).map(q => q.code);
   const settled = (area: Area): Status => month_open || affecting(area).length ? "provisional" : "ok";
   /** Questions that no single month carries still apply to the comparison months. */
@@ -525,7 +558,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
 
   const overdueCodes = affecting("overdue");
   const side = (sales: boolean) => {
-    const value = overdueSide(loaded, sales, enableSales, payroll.clients);
+    const value = overdueSide(loaded, sales, enableSales, payroll.isPayee);
     // Drafts and partners of the other side say nothing about this one.
     const kinds = ["transaction", sales ? "sale_invoice" : "purchase_invoice"];
     const own = overdueCodes.filter(code => code !== "unresolved_partners" && code !== (sales ? "purchase_drafts" : "sale_drafts") &&
@@ -559,6 +592,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     not_covered: [
       "Panga tegelikku saldot ei võrreldud. Lõppsaldo tuleb pearaamatust.",
       "Investeerimiskontode raha ei ole rahavoos.",
+      "Kui varasema kuu makse kanne tühistati selles kuus, siis paistab see siin laekumisena, kuigi pangas raha ei liikunud.",
       "Kirjendamata arveid ja tehinguid ülevaade ei näe.",
       "Tähtaja ületanud arveid ei võrrelda varasema kuuga.",
       "Kui valuutakontode kuulõpu ümberhindlus on tegemata, siis ülevaade seda ei märka.",

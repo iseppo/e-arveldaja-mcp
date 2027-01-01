@@ -241,7 +241,8 @@ describe("month_overview with partial data", () => {
     expect(question(o, "purchase_drafts")).toMatchObject({ count: 1, gross: null });
     expect(question(o, "bank_drafts")).toMatchObject({ count: 3, in: 45.1, out: 20.2, unknown: 7 });
     expect(question(o, "journal_drafts")).toMatchObject({ count: 1 });
-    expect(question(o, "earlier_drafts")).toMatchObject({ count: 1, oldest_date: "2022-10-05", affects: ["unusual_costs", "comparisons", "cash", "overdue"] });
+    expect(question(o, "earlier_drafts")).toMatchObject({ count: 1, oldest_date: "2022-10-05", affects: ["unusual_costs", "comparisons", "cash", "overdue"],
+      effect: "Varasemate kuude mustandid võivad veel muuta neid osi: tavapärasest suuremad kulud, võrdlus varasemate kuudega, raha liikumine, tähtaja ületanud arved." });
     expect(o.profit.compare.previous_month).toMatchObject({ status: "provisional", drafts: 1 });
     expect(o.profit.compare.same_month_last_year).toMatchObject({ status: "ok" });
     for (const area of [o.profit, o.cash, o.unusual_costs]) expect(area.status).toBe("provisional");
@@ -290,8 +291,9 @@ describe("month_overview with partial data", () => {
   it.each([
     ["the last two months", [1, 2, 3], ["2022-10", LAST], "provisional", "provisional"],
     ["only the previous month", [1, 2, 3, 5], ["2022-10"], "ok", "provisional"],
-    ["an earlier month", [1, 2, 4, 5], ["2022-09"], "ok", "ok"],
-    ["a single earlier row", [3], undefined, "ok", "ok"],
+    ["only the last month", [2, 3, 4], [LAST], "provisional", "ok"],
+    ["an earlier month, with rows since", [0, 1, 2, 4, 5], undefined, "ok", "ok"],
+    ["the last two months, after only two with rows", [2, 3], undefined, "ok", "ok"],
   ] as const)("notices bank rows missing in %s", async (_, active, months, profit, previous) => {
     const b = serviceCompany();
     for (const i of active) b.row(`${MONTHS[8 + i]}-12`, "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
@@ -302,13 +304,45 @@ describe("month_overview with partial data", () => {
     for (const part of [o.cash, o.overdue.receivables, o.overdue.payables]) expect(part.status).toBe("provisional");
   });
 
-  it("does not expect rows on an account that was emptied", async () => {
+  /** Rows of the second bank account in the given months, and the months the overview then misses. */
+  async function silentIn(active: readonly string[], targets: readonly string[], change: (b: MonthBooks) => void = () => {}) {
     const b = serviceCompany();
-    b.row("2022-08-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
-    b.row("2022-09-12", "C", 15, [b.d(5200, 15)], { accounts_dimensions_id: 2 });
-    const o = await overviewOf(b);
-    expect(question(o, "bank_rows_missing")).toBeUndefined();
-    expect(o.cash.status).toBe("ok");
+    for (const m of active) b.row(m + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    change(b);
+    const s = await serve(b), found: Record<string, string[] | undefined> = {};
+    for (const m of targets) found[m] = question(await s.overview(m), "bank_rows_missing")?.accounts?.[0]?.months;
+    await close!();
+    return found;
+  }
+
+  it("stops asking about a silent account 12 months after the gap began", async () => {
+    const found = await silentIn(["2021-08", "2021-09", "2021-10"], ["2021-11", "2022-10", "2022-11", "2022-12"]);
+    expect([found["2021-11"]?.length, found["2022-10"]?.length, found["2022-11"]?.length, found["2022-12"]]).toEqual([1, 12, 13, undefined]);
+    // Two months with rows are no habit.
+    expect(await silentIn(["2021-10", "2021-11"], ["2021-12", "2022-11"])).toEqual({ "2021-12": undefined, "2022-11": undefined });
+  });
+
+  it("asks about an account with rows in some months only until its rows are back", async () => {
+    const active = ["2021-08", "2021-09", "2021-10", "2022-01", "2022-03", "2022-05", "2022-06"];
+    const found = await silentIn(active, MONTHS.slice(1, 13));
+    expect(Object.entries(found).filter(([, months]) => months)).toEqual([
+      ["2021-11", ["2021-11"]], ["2021-12", ["2021-11", "2021-12"]], ["2022-01", ["2021-11", "2021-12"]]]);
+  });
+
+  it("expects rows only on a bank account with money on it", async () => {
+    const active = ["2022-07", "2022-08", "2022-09"], missing = { [LAST]: ["2022-10", LAST] }, none = { [LAST]: undefined };
+    const leave = (cents: number) => (b: MonthBooks) => { b.entry("2022-09-20", [b.d(5200, 45 - cents / 100), { ...b.c(1020, 45 - cents / 100), accounts_dimensions_id: 2 }]); };
+    const moveTo = (id: number, name: string) => (b: MonthBooks) => {
+      b.accounts.push(makeAccount(id, "D", "Varad", name));
+      for (const j of b.journals) for (const p of j.postings) if (p.accounts_dimensions_id === 2) p.accounts_id = id;
+    };
+    expect(await silentIn(active, [LAST])).toEqual(missing);
+    expect(await silentIn(active, [LAST], leave(0))).toEqual(none);
+    expect(await silentIn(active, [LAST], leave(10))).toEqual(none);
+    expect(await silentIn(active, [LAST], leave(11))).toEqual(missing);
+    expect(await silentIn(active, [LAST], moveTo(1021, "Kolmas pank"))).toEqual(missing);
+    expect(await silentIn(active, [LAST], moveTo(1010, "Kassa"))).toEqual(none);
+    expect(await silentIn(active, [LAST], moveTo(1360, "Arveldused aruandvate isikutega"))).toEqual(none);
   });
 
   it("does not count a payment that was reversed in the same month", async () => {
@@ -332,6 +366,7 @@ describe("month_overview with partial data", () => {
     b.entry(LAST + "-08", [b.c(5230, 50), b.d(1020, 50)], { parent_id: wrong.id });
     const o = await overviewOf(b);
     expect(o.cash).toMatchObject({ money_in: 50, status: "ok" });
+    expect(o.not_covered).toContainEqual(expect.stringContaining("varasema kuu makse kanne tühistati"));
   });
 
   it("names the three largest unresolved partners, but nobody paid through payroll", async () => {
@@ -367,7 +402,7 @@ describe("month_overview with partial data", () => {
     // The account as a whole is well above zero.
     expect(o.cash).toMatchObject({ status: "provisional", closing: expect.any(Number), open_questions: ["negative_cash"] });
     expect(o.cash.closing).toBeGreaterThan(0);
-    expect(question(o, "negative_cash")).toMatchObject({ count: 1, affects: ["cash"], effect: expect.stringContaining("arvelduskrediit"),
+    expect(question(o, "negative_cash")).toMatchObject({ count: 1, affects: ["cash"], effect: expect.stringMatching(/laekumine võib olla veel kirjendamata.*arvelduskrediit/),
       accounts: [{ account_id: 1020, account: "Pank", accounts_dimensions_id: 2, name: expect.stringMatching(/UNTRUSTED_OCR_START[^]*Teine konto/), balance: -40 }] });
     for (const part of [o.profit, o.overdue.receivables, o.overdue.payables]) expect(part.status).toBe("ok");
     // A few cents are a known rounding difference.
@@ -389,7 +424,7 @@ describe("month_overview with partial data", () => {
 
   it("notices a bank account whose rows stop", async () => {
     const b = serviceCompany();
-    for (const month of ["2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    for (const month of ["2022-08", "2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
     const o = await overviewOf(b);
     expect(question(o, "bank_rows_missing")).toMatchObject({ count: 1, accounts: [{ accounts_dimensions_id: 2, name: expect.stringContaining("Teine konto") }] });
     expect(o.cash.status).toBe("provisional");
@@ -405,6 +440,67 @@ describe("month_overview with partial data", () => {
     expect(question(o, "missing_documents")).toMatchObject({ count: 1, amount: 2280 });
     expect(o.unusual_costs.items![0]!.entries).toMatchObject([{ document: "missing" }]);
     expect(full.unusual_costs.items![0]!.entries[0]).not.toHaveProperty("document");
+  });
+
+  it.each([
+    ["EUR 2", 2, "ok"], ["EUR 99.99", 99.99, "ok"], ["EUR 100", 100, "provisional"], ["an unknown amount", null, "provisional"],
+  ] as const)("weighs missing documents of %s", async (_, amount, status) => {
+    const b = serviceCompany();
+    b.purchase(LAST + "-22", 5200, (amount ?? 2) / 1.2, 29, { gross_price: amount ?? 2, base_document_files_id: null, ...(amount === null && { cl_currencies_id: "USD" }) });
+    const o = await overviewOf(b), affects = status === "ok" ? [] : ["profit", "unusual_costs"];
+    expect(question(o, "missing_documents")).toMatchObject({ count: 1, amount, affects });
+    expect(/muuda|kinnitust/.exec(question(o, "missing_documents")!.effect)![0]).toBe(status === "ok" ? "muuda" : "kinnitust");
+    expect([o.profit.status, o.unusual_costs.status, o.cash.status]).toEqual([status, status, "ok"]);
+  });
+
+  it("keeps the result open when the document check is incomplete, however small the sum found", async () => {
+    const b = serviceCompany();
+    const unread = b.pay("2022-09-20", b.purchase("2022-09-04", 5200, 900, 34));
+    b.purchases.at(-1)!.transactions = undefined;
+    b.purchase(LAST + "-22", 5200, 2 / 1.2, 29, { gross_price: 2, base_document_files_id: null });
+    const o = await overviewOf(b, { fail: path => path === "/transactions/" + unread.id ? 404 : undefined });
+    expect(question(o, "missing_documents")).toMatchObject({ count: 1, amount: 2, affects: ["profit", "unusual_costs"] });
+    expect(o.profit.status).toBe("provisional");
+  });
+
+  it.each([
+    ["that is still a draft", false, "palk"], ["whose text does not mention salary", true, "november"],
+  ] as const)("withholds the name on a salary payment %s", async (_, booked, text) => {
+    const b = serviceCompany();
+    b.row(LAST + "-26", "C", 500, booked ? [b.d(2610, 500)] : undefined, { bank_account_name: "Jaan Tamm", description: `WISE:S9 ${text} [source_direction=OUT]` });
+    b.purchase("2022-10-02", 5200, 100, 32, { client_name: "Jaan Tamm" });
+    const o = await overviewOf(b);
+    expect("largest" in o.overdue.payables && o.overdue.payables.largest).toMatchObject([{ open: 120 }]);
+    expect(JSON.stringify(o)).not.toContain("Jaan Tamm");
+  });
+
+  it("withholds the name of a salary recipient that is known by name only", async () => {
+    const b = serviceCompany(); // Its salary rows pay "Mari Maasikas" and carry no client.
+    const name = "MAASIKAS, Mari";
+    b.purchase("2022-10-02", 5200, 100, 32, { client_name: name });
+    b.sale("2022-10-02", 90, 35, { client_name: name });
+    b.purchase(LAST + "-04", 5230, 3000, 33, { client_name: name });
+    b.row(LAST + "-14", "C", 2500, [b.d(5230, 2500)], { bank_account_name: name });
+    const unread = b.pay("2022-09-20", b.purchase("2022-09-04", 5200, 900, 34, { client_name: name }));
+    b.purchases.at(-1)!.transactions = undefined;
+    b.purchase("2022-10-02", 5200, 50, 36, { client_name: "Mari Maasik" });
+    const s = await serve(b, { fail: path => path === "/transactions/" + unread.id ? 404 : undefined });
+    const { text } = await s.raw({ report: "month_overview", month: LAST });
+    const o = parseToolPayload<Overview>(text);
+    expect(question(o, "unresolved_partners")!.partners).toEqual([{ side: "supplier", clients_id: 34, invoices: 1 }]);
+    expect(o.unusual_costs.items!.find(i => i.account_id === 5230)!.entries.map(e => e.amount)).toEqual([3000, 2500]);
+    expect([o.overdue.receivables, o.overdue.payables].map(side => "largest" in side && side.largest.length)).toEqual([2, 3]);
+    expect(text).not.toMatch(/maasikas/i);
+    expect(text).toContain("Mari Maasik\\n");
+  });
+
+  it("treats a fringe benefit as payroll", async () => {
+    const b = serviceCompany();
+    b.accounts.push(makeAccount(5550, "D", "Kulud", "Erisoodustus"));
+    b.row(LAST + "-14", "C", 700, [b.d(5550, 700)], { bank_account_name: "Jaan Tamm" });
+    const o = await overviewOf(b);
+    expect(o.unusual_costs.items!.find(i => i.account_id === 5550)!.entries).toMatchObject([{ amount: 700 }]);
+    expect(JSON.stringify(o)).not.toContain("Jaan Tamm");
   });
 
   it("leaves a figure out when a posting has no EUR value", async () => {
@@ -589,7 +685,7 @@ describe("month_overview answer", () => {
     b.sale(LAST + "-09", 10, 11, { status: "PROJECT" });
     b.purchase(LAST + "-09", 5200, 10, 21, { status: "PROJECT" });
     b.row("2022-10-05", "C", 3, undefined);
-    for (const month of ["2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    for (const month of ["2022-08", "2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
     const s = await serve(b);
     const { text } = await s.raw({ report: "month_overview", month: LAST });
     expect(parseToolPayload<Overview>(text)).toMatchObject({ overdue: { receivables: { count: 7 } }, unusual_costs: { count: 7 } });
