@@ -142,7 +142,7 @@ it("fetches an actual registration journal when its listing omits postings",asyn
 it("rereads only the days around the pair before the delete, with both legs inside",async()=>{
   const f=setup();await f.execute();
   expect(f.api.transactions.delete).toHaveBeenCalledExactlyOnceWith(2);
-  const ranges=f.api.journals.listAllWithPostings.mock.calls.map((call:any[])=>call[0]).filter((range:any)=>range?.start_date);
+  const ranges=f.api.journals.listAllWithPostings.mock.calls.map((call:unknown[])=>call[0] as {start_date:string;end_date:string}|undefined).filter((range:{start_date:string}|undefined)=>range?.start_date);
   expect(ranges).toHaveLength(1);
   expect(ranges[0].start_date<"2026-10-01"&&ranges[0].end_date>"2026-10-01").toBe(true);
 });

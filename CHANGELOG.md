@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.80.0] - 2027-01-01
+
 - **Checking the next month no longer starts from zero.** The server remembers the payment details it has verified and reads again only what changed. A cancelled and re-confirmed payment counts as changed. Details: applies to `month_end` and `aging` while the server runs. `fresh: true` or `clear_cache` reads everything again.
 - **Long month-end checks take less time, and a month fits in fewer pages.** Steps that only report progress no longer read all lists again. The last step still does and stops if anything changed meanwhile. Document pages hold 30 items instead of 10.
 - **The year check reuses what month-end has already verified, and the other way round.** Paging through its findings no longer reads all lists again. Details: `year_check` with `coverage: "complete"`.

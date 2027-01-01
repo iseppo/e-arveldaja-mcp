@@ -162,6 +162,12 @@ describe("run_accounting_report façade", () => {
   });
 
   describe("requests over MCP for 250 payments", () => {
+    interface Row { id?: number; [key: string]: unknown }
+    interface Report {
+      balance_progress?: BalanceProgress;
+      open_balances: { payables: { total_open: number | null } };
+      coverage: { status: string; coverage_handle: string; sources: { transactions: { pending: number } } };
+    }
     const day = "2022-05-04";
     async function connect(postingIds = true) {
       resetApiCaches();
@@ -177,7 +183,7 @@ describe("run_accounting_report façade", () => {
         { id: t.id + 1000, clients_id: 12, operation_type: "TRANSACTION", operations_id: t.id }));
       const invoice = (id: number) => ({ id, number: "P" + id, status: "CONFIRMED", clients_id: 12, payment_status: "PAID",
         cl_currencies_id: "EUR", create_date: day, journal_date: day, term_days: 15, gross_price: 1000, liability_accounts_id: 2110 });
-      const lists: Record<string, any[]> = {
+      const lists: Record<string, Row[]> = {
         "/transactions": headers, "/purchase_invoices": [invoice(1)],
         "/journals": [withIds(makeJournal(day, [makePosting(5100, "D", 1000), makePosting(2110, "C", 1000)],
           { id: 78900, clients_id: 12, operation_type: "PURCHASE_INVOICE", operations_id: 1 })), ...headers.map(payment)],
@@ -210,13 +216,13 @@ describe("run_accounting_report façade", () => {
         const result = await client.callTool({ name, arguments: args });
         const text = (result.content as Array<{ text: string }>)[0]!.text;
         expect(result.isError, text).not.toBe(true);
-        return { value: parseToolPayload<any>(text), details: calls.filter(c => c.startsWith("/transactions/")),
+        return { value: parseToolPayload<Report>(text), details: calls.filter(c => c.startsWith("/transactions/")),
           lists: calls.filter(c => c in lists).length };
       };
       const finish = async (args: Record<string, unknown>) => {
         let step = await call(args), details = step.details.length, steps = 1;
         while (step.value.balance_progress?.status === "pending") {
-          step = await call({ ...args, balance_handle: step.value.balance_progress.balance_handle });
+          step = await call({ ...args, balance_handle: step.value.balance_progress!.balance_handle });
           details += step.details.length;
           if (++steps > 9) throw new Error("The check does not finish.");
         }
@@ -232,7 +238,7 @@ describe("run_accounting_report façade", () => {
       return { call, finish, close, headers, lists, payment, paidInvoice };
     }
     const may = { report: "month_end", month: "2022-05" }, june = { report: "month_end", month: "2022-06" };
-    const open = (step: { value: any }) => step.value.open_balances.payables.total_open;
+    const open = (step: { value: Report }) => step.value.open_balances.payables.total_open;
 
     it("does not read unchanged payments again for another month, for aging or after a restart", async () => {
       const s = await connect();
@@ -288,10 +294,10 @@ describe("run_accounting_report façade", () => {
       const s = await connect();
       try {
         const first = await s.call(args);
-        const second = await s.call({ ...args, balance_handle: first.value.balance_progress.balance_handle });
+        const second = await s.call({ ...args, balance_handle: first.value.balance_progress!.balance_handle });
         expect(second.value.balance_progress).toMatchObject({ status: "pending", verified: 200, remaining: 50 });
         expect(second).toMatchObject({ lists: 0 });
-        const last = await s.call({ ...args, balance_handle: second.value.balance_progress.balance_handle });
+        const last = await s.call({ ...args, balance_handle: second.value.balance_progress!.balance_handle });
         expect(last.lists).toBeGreaterThanOrEqual(3);
         expect(last.value.balance_progress).toBeUndefined();
       } finally { await s.close(); }
@@ -304,9 +310,9 @@ describe("run_accounting_report façade", () => {
           await s.finish(other);
           s.lists["/purchase_invoices"].push({ ...s.lists["/purchase_invoices"][0], id: 2, number: "P2", status: "PROJECT" });
           s.headers.push({ ...s.headers[0], id: 99001, status: "PROJECT" });
-          const next = await s.call({ ...args, balance_handle: first.value.balance_progress.balance_handle });
+          const next = await s.call({ ...args, balance_handle: first.value.balance_progress!.balance_handle });
           expect(next).toMatchObject({ lists: 0, details: [], value: { balance_progress: { status: "pending", remaining: 0 } } });
-          const last = await s.call({ ...args, balance_handle: next.value.balance_progress.balance_handle });
+          const last = await s.call({ ...args, balance_handle: next.value.balance_progress!.balance_handle });
           expect(last.lists).toBeGreaterThanOrEqual(3);
           expect(last.value.balance_progress).toMatchObject({ status: "restart_required" });
         } finally { await s.close(); }
@@ -316,8 +322,8 @@ describe("run_accounting_report façade", () => {
       try {
         const first = await s.call(may);
         await s.finish(june);
-        const next = await s.call({ ...may, balance_handle: first.value.balance_progress.balance_handle });
-        const last = await s.call({ ...may, balance_handle: next.value.balance_progress.balance_handle });
+        const next = await s.call({ ...may, balance_handle: first.value.balance_progress!.balance_handle });
+        const last = await s.call({ ...may, balance_handle: next.value.balance_progress!.balance_handle });
         expect(last.value.balance_progress).toBeUndefined();
         expect(open(last)).toBe(0);
       } finally { await s.close(); }
@@ -369,8 +375,8 @@ describe("run_accounting_report façade", () => {
       try {
         const first = await s.call(may);
         s.headers[249].amount = 5;
-        const second = await s.call({ ...may, balance_handle: first.value.balance_progress.balance_handle });
-        const last = await s.call({ ...may, balance_handle: second.value.balance_progress.balance_handle });
+        const second = await s.call({ ...may, balance_handle: first.value.balance_progress!.balance_handle });
+        const last = await s.call({ ...may, balance_handle: second.value.balance_progress!.balance_handle });
         expect(last.value).toMatchObject({ balance_progress: { status: "restart_required" }, summary: { ready_to_close: false } });
         expect(last.value).not.toHaveProperty("document_review");
         // The restart keeps everything that did not change.
