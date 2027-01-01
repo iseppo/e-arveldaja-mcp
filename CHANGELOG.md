@@ -8,7 +8,7 @@
 
 - **Reports give account names in English too.** Before, most reports returned only the Estonian account names, so an English answer contained names the assistant had translated itself. Now the balance sheet, profit and loss, monthly overview, annual report, year-end entries and booking suggestions also carry the English name from your e-arveldaja chart of accounts. English messages name an account as "Sales revenue / Müügitulu". The Estonian names and all figures stay as they were.
 
-  Details: new fields `name_eng`, `account_name_eng`, `account_eng`, `label_eng` and `purchase_account_name_eng` stand beside the Estonian ones. They are left out when the English name is missing or the same. No extra requests are sent, and nothing new is written to e-arveldaja. Approved year-end plans do not depend on the English names.
+  Details: new fields `name_eng`, `account_name_eng`, `account_eng`, `label_eng` and `purchase_account_name_eng` stand beside the Estonian ones. Balance sheet and profit and loss rows always carry both; elsewhere an English name that is missing or the same is left out. No extra requests are sent, and nothing new is written to e-arveldaja. Approved year-end plans do not depend on the English names.
 
 ## [0.82.0] - 2027-01-01
 

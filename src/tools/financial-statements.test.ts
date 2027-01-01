@@ -729,13 +729,13 @@ describe("English account names in the statements", () => {
     ])],
   };
 
-  it("adds the English name to a row only when it differs from the Estonian one", async () => {
+  it("gives every row an English name, the Estonian one when there is no other, so the rows stay uniform", async () => {
     const sheet = parseToolPayload<BalanceSheetResult>((await setupTool("compute_balance_sheet", books)({}))
       .content[0]!.text);
-    expect(sheet.assets.items).toEqual([{ id: 1000, name: "Pangakontod", name_eng: "Bank accounts", balance: 60 }, { id: 1010, name: "Wise", balance: 50 }]);
+    expect(sheet.assets.items).toEqual([{ id: 1000, name: "Pangakontod", name_eng: "Bank accounts", balance: 60 }, { id: 1010, name: "Wise", name_eng: "Wise", balance: 50 }]);
     const result = parseToolPayload<ProfitAndLossResult>((await setupTool("compute_profit_and_loss", books)({ date_from: "2024-03-01", date_to: "2024-03-31" }))
       .content[0]!.text);
-    expect(result.revenue.items).toEqual([{ id: 3000, name: "Müügitulu", name_eng: "Sales revenue", amount: 70 }, { id: 3010, name: "Muu tulu", amount: 30 }]);
+    expect(result.revenue.items).toEqual([{ id: 3000, name: "Müügitulu", name_eng: "Sales revenue", amount: 70 }, { id: 3010, name: "Muu tulu", name_eng: "Muu tulu", amount: 30 }]);
     expect(result.warnings.join("\n")).toContain("(Calculated result / Arvestuslik koondtulemus)");
   });
 });
