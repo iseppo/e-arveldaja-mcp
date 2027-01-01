@@ -114,6 +114,15 @@ describe("year check – period of expense and revenue", () => {
     expect(JSON.stringify(result)).not.toContain("Salajane");
   });
 
+  it("checks an explicit service period wholly in another year on every posting of the year", () => {
+    const dates = { create_date: "2036-08-14", journal_date: "2036-08-14" };
+    const next = { ...sale(540, dates.journal_date, "T-540"), period_start_date: "2037-04-01", period_end_date: "2038-03-31" };
+    const same = { ...sale(541, dates.journal_date, "T-541"), period_start_date: "2036-09-01", period_end_date: "2037-03-31" };
+    const result = checkCutoff(data([bill(542, { ...dates, notes: "Teenuse periood 01.01.2036 - 31.01.2036" }),
+      bill(543, { ...dates, notes: "Teenus august 2036" })], [next, same]));
+    expect(result.findings).toMatchObject([{ count: 2, sale_ids: [540], purchase_ids: [542] }]);
+  });
+
   it("uses structured sales dates and distinguishes the fiscal year from a preliminary cutoff", () => {
     const invoice = { ...sale(520, period.to, "T-520"), period_start_date: period.to, period_end_date: "2037-05-04" };
     expect(checkCutoff(data([], [invoice])).findings).toMatchObject([{ sale_ids: [520] }]);
