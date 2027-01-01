@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createReleaseHint, whatsNew } from "./whats-new.js";
+import { trackReportCompletion } from "../reporting/report-completion.js";
 
 const ok = { content: [{ type: "text", text: '{"report":"year_check","ledger_fingerprint":"0123456789abcdef"}' }] };
 const active = () => Date.parse("2027-01-03T00:00:00Z");
@@ -10,7 +11,8 @@ describe("read-only release hints", () => {
     const hint = createReleaseHint("0.78.0", active);
     const args = { report: "year_check", coverage: "complete" };
     for (const [status, fingerprint] of [["incomplete", null], ["pending", "0123456789abcdef"], ["complete", "0123456789abcdef"]]) {
-      const report = { content: [{ type: "text", text: JSON.stringify({ ledger_fingerprint: fingerprint, coverage: { status } }) }] };
+      const payload = { report: "year_check", ledger_fingerprint: fingerprint, coverage: { status } };
+      const report = trackReportCompletion({ content: [{ type: "text", text: JSON.stringify(payload) }] }, payload, true);
       if (status === "complete") expect(hint(tool, args, report)).not.toBe(report);
       else expect(hint(tool, args, report)).toBe(report);
     }
@@ -23,7 +25,7 @@ describe("read-only release hints", () => {
       ["generate_annual_report_data", { worksheet: { postings: { row: "assets" } } }],
     ] as const) expect(hint(name, args, ok)).toBe(ok);
     const error = { ...ok, isError: true };
-    const pending = { content: [{ type: "text", text: '{"report":"month_end","balance_progress":{"status":"pending"}}' }] };
+    const pending = trackReportCompletion({ ...ok }, { report: "month_end", balance_progress: { status: "pending" } }, false);
     expect(hint(tool, { report: "month_end" }, pending)).toBe(pending);
     expect(hint(tool, { report: "month_end" }, error)).toBe(error);
     const oversized = { content: [{ type: "text", text: "€".repeat(5500) }] };

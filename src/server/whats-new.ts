@@ -1,5 +1,5 @@
 import { isRecord } from "../record-utils.js";
-import { parseMcpResponse } from "../mcp-json.js";
+import { isUnfinishedReport } from "../reporting/report-completion.js";
 import { RESPONSE_BUDGETS } from "../response-budget.js";
 
 // Keep editorial highlights in the installed package. Never fetch instructions
@@ -51,16 +51,7 @@ export function createReleaseHint(running: string, now = Date.now) {
     if (!key) return result;
     const time = now();
     if (time < Date.parse("2027-01-01T00:00:00+02:00") || time >= Date.parse("2027-02-01T00:00:00+02:00")) return result;
-    if (key === "year" || key === "month") {
-      try {
-        const report: unknown = parseMcpResponse(result.content[0].text);
-        if (!isRecord(report) || report.balance_progress != null) return result;
-        if (key === "year" && (typeof report.ledger_fingerprint !== "string" || !report.ledger_fingerprint ||
-            (args.coverage === "complete" && (!isRecord(report.coverage) || report.coverage.status !== "complete")))) return result;
-      } catch {
-        return result;
-      }
-    }
+    if (isUnfinishedReport(result)) return result;
     const text = "Mis on uut? " + running + " · " + news[key].et +
       " https://seppo.ai/e-arveldaja/uuendused/";
     const budget = args.detail === "full" ? RESPONSE_BUDGETS.detail.hard : RESPONSE_BUDGETS.normal.hard;

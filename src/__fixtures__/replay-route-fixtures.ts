@@ -334,7 +334,7 @@ function interPresenterAnswer(): unknown {
     skippedAlreadyHandled: [{ transaction_id: 7, amount: 15, date: "2026-03-02", currency: "EUR", amount_eur: 15, source_account: LHV_A.name, source_dimension_id: 100,
       target_account: LHV_B.name, target_dimension_id: 110, existing_journal_id: 702, reason: "Journal 702 books it.",
       mirror_proposal: { counterpart_transaction_id: 8, journal_id: 702, evidence: ["same_amount_date"] },
-      next_action: { tool: "reconcile_bank_transactions", args: { mode: "inter_account_dry_run", max_date_gap: 3, target_accounts_dimensions_id: 110, delete_proposed_mirrors: true },
+      next_action: { tool: "reconcile_bank_transactions", args: { mode: "inter_account_dry_run", max_date_gap: 3, target_accounts_dimensions_id: 110, keep_side: "incoming", delete_proposed_mirrors: true },
         approval_required: false } }],
     ambiguousRefless: [{ transaction_ids: [9, 10], amount: 25, date: "2026-03-06", currency: "EUR", amount_eur: 25, source_account: LHV_A.name, target_account: LHV_B.name,
       reason: "No reference ties the rows.", code: "transfer_leg_outside_date_gap" }],

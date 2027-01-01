@@ -14,6 +14,7 @@ import { readOnly } from "../annotations.js";
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { ToolExposureConfig } from "../config.js";
 import { createReportingOperations } from "../reporting/operations.js";
+import { trackReportCompletion } from "../reporting/report-completion.js";
 import { isStrictDate, parseStrictMonth } from "../strict-date.js";
 import { wrapMissingDocuments } from "../tools/document-audit.js";
 import { cacheClearMetadata, clearRuntimeCaches } from "../cache-control.js";
@@ -383,7 +384,8 @@ export function registerRunAccountingReportTool(
         if (!page) return textResult({ error: "Unknown finding or offset.", category: "invalid_evidence" }, true);
         return textResult({ report: result.report, ledger_fingerprint: result.ledger_fingerprint, evidence: page });
       }
-      return textResult({ ...renderReport(outcome.value, detail, args.offset), ...cacheClearMetadata(cacheClear) });
+      const report = renderReport(outcome.value, detail, args.offset);
+      return trackReportCompletion(textResult({ ...report, ...cacheClearMetadata(cacheClear) }), report, args.coverage === "complete");
     },
   );
 }
