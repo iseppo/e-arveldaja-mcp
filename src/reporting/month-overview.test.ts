@@ -255,6 +255,12 @@ describe("month_overview with partial data", () => {
       const o = await overviewOf(b);
       expect(listed(o.overdue.receivables, inv.id)).toMatchObject({ open: 120, settled_later: "unknown" });
     });
+  it("adds a draft stored as CREDIT_INVOICE as a sale and subtracts a real credit note", async () => {
+    const b = serviceCompany();
+    b.sale(LAST + "-08", 100, 12, { status: "PROJECT", sale_invoice_type: "CREDIT_INVOICE" });
+    b.sale(LAST + "-09", -50, 12, { status: "PROJECT", sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: 1 });
+    expect(question(await overviewOf(b), "sale_drafts")).toMatchObject({ count: 2, gross: 60 });
+  });
   it("leaves an unpaid overdue invoice without a settlement", async () => {
     const b = serviceCompany();
     const inv = b.sale(LAST + "-01", 100, 12, { payment_status: "" as SaleInvoice["payment_status"] });
@@ -886,8 +892,8 @@ describe("cash and operating figures", () => {
         expect(cash.flow).toMatchObject({ own_transfers: Math.min(into, from), money_in: r2(Math.max(0, into - from)), money_out: r2(Math.max(0, from - into)) });
         expect(cash).not.toHaveProperty("mixed");
       });
-    it.each([["gain", 92.5, 93.41, "C"], ["loss", 92.41, 93.5, "D"]] as const)("keeps an own transfer with a fee and an exchange %s", async (_, into, from, side) => {
-      const cash = await flowOf(b => [b.d(1010, into), b.c(1020, from), b.d(5900, 1), side === "D" ? b.d(8500, 0.09) : b.c(8500, 0.09)]);
+    it.each([["gain", 92.5, 92.91, 0.5, "C"], ["gain", 92.5, 93.41, 1, "C"], ["loss", 92.41, 93.5, 1, "D"]] as const)("keeps an own transfer with a fee and an exchange %s", async (_, into, from, fee, side) => {
+      const cash = await flowOf(b => [b.d(1010, into), b.c(1020, from), b.d(5900, fee), side === "D" ? b.d(8500, 0.09) : b.c(8500, 0.09)]);
       expect(cash).not.toHaveProperty("mixed");
       expect(cash.flow).toMatchObject({ money_in: 0, money_out: r2(from - into), own_transfers: into });
     });

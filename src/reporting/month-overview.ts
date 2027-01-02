@@ -10,6 +10,7 @@ import { todayInTallinn } from "../local-date.js";
 import { fromCents, toCents, type Cents } from "../money-cents.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { eurGross, roundTo, signedByInvoiceType } from "../money.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import {
   buildMonthEndDueList, closingJournalTest, computeAllBalances, computeProfitAndLossReport, loadMonthEndScan, sumCategory,
@@ -426,7 +427,7 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, isPaye
   const gross = (rows: readonly (SaleInvoice | PurchaseInvoice)[]) => total(rows.map(inv => {
     if (inv.gross_price == null && inv.base_gross_price == null) return null;
     const eur = eurGross(inv);
-    return eur === undefined ? null : "sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur;
+    return eur === undefined ? null : "sale_invoice_type" in inv && !hasWrongSaleInvoiceType(inv) ? signedByInvoiceType(eur, inv) : eur;
   }));
   const purchaseGross = gross(scan.unconfirmedPurchases), saleGross = gross(scan.unconfirmedSales);
   // Credit notes work the other way, and so may an unknown sum.

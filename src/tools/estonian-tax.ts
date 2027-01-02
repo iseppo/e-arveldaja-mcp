@@ -11,6 +11,7 @@ import { isCompanyVatRegistered, PurchaseVatHistoricalReviewError } from "../com
 import { recordOwnerReceipt, reserveOwnerReceipt, releaseRejectedOwnerReceipt } from "../receipts/owner-booking.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
 import { computeAllBalances, sumCategory, type AccountBalance } from "./financial-statements.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { isSaleCreditNote, roundMoney, roundMoneyExact, signedByInvoiceType } from "../money.js";
 import { eurosWithinTolerance, toCents } from "../money-cents.js";
 import { create, readOnly } from "../annotations.js";
@@ -132,7 +133,8 @@ function postingDimension(
 /**
  * EUR turnover of a sale invoice, or `undefined` when it has no EUR amount. The
  * net_price/gross_price of a foreign-currency invoice are in the invoice
- * currency and are never summed as EUR.
+ * currency and are never summed as EUR. A stored type that RIK books as an
+ * ordinary sale (CREDIT_INVOICE) keeps its sign.
  */
 function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number | undefined {
   const foreign = (invoice.cl_currencies_id || "EUR").toUpperCase() !== "EUR";
@@ -140,7 +142,7 @@ function saleInvoiceTurnoverAmount(invoice: SaleInvoice): number | undefined {
     ? invoice.base_net_price ?? invoice.base_gross_price
     : invoice.base_net_price ?? invoice.net_price ?? invoice.base_gross_price ?? invoice.gross_price;
   if (raw == null) return undefined;
-  return signedByInvoiceType(roundMoney(raw), invoice);
+  return hasWrongSaleInvoiceType(invoice) ? roundMoney(raw) : signedByInvoiceType(roundMoney(raw), invoice);
 }
 
 function thresholdStatus(input: {
@@ -1800,13 +1802,16 @@ export function registerEstonianTaxTools(server: McpServer, api: ApiContext, run
       // An excluded invoice can move the total either way; only an
       // "exceeded" without excluded credit notes stays certain.
       const status = unvaluedSales.length > 0 && computedStatus !== "already_registered" &&
-        !(computedStatus === "exceeded" && !unvaluedSales.some(isSaleCreditNote))
+        !(computedStatus === "exceeded" && !unvaluedSales.some(invoice => isSaleCreditNote(invoice) && !hasWrongSaleInvoiceType(invoice)))
         ? "needs_manual_review"
         : computedStatus;
 
       const inputWarnings: string[] = [];
       for (const invoice of unvaluedSales) {
         inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) ${(invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR" ? "has no net or gross amount" : `is in ${invoice.cl_currencies_id} with no EUR base amount (base_net_price/base_gross_price)`}; it is left out of the EUR turnover. Add its EUR value once through taxable_turnover_adjustment; this warning stays after that.`);
+      }
+      for (const invoice of confirmedSales.filter(hasWrongSaleInvoiceType)) {
+        inputWarnings.push(`Sale invoice ${invoice.id ?? "unknown"} (${invoice.number ?? "no number"}) has a type that is neither INVOICE nor CREDIT-INVOICE. e-arveldaja books it as an ordinary sale, so it is counted as one. If it was meant as a credit note, correct it in e-arveldaja.`);
       }
       if (manualBucketSource === "included_in_sale_invoices" && reclassifiedFromSaleInvoices > saleInvoiceConfirmedTurnover) {
         inputWarnings.push("manual_bucket_source='included_in_sale_invoices' was used, but manual buckets exceed confirmed sale-invoice turnover. Check whether some buckets are actually outside sale invoices.");

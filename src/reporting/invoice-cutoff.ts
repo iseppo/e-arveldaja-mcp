@@ -361,7 +361,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
         exactCents(inv.gross_price) !== exactCents(inv.base_gross_price)) invoiceGaps.add("invoice_amount_conflict");
       if (inv.base_gross_price != null || inv.gross_price != null) {
         const eur = eurGross(inv);
-        if (eur != null) gross = exactCents("sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur);
+        if (eur != null) gross = exactCents("sale_invoice_type" in inv && !hasWrongSaleInvoiceType(inv) ? signedByInvoiceType(eur, inv) : eur);
       }
     } catch { /* Missing or non-cent amount remains unresolved. */ }
     if (gross == null || gross !== signed(j, account)) { invoiceGaps.add("invoice_amount_unverified"); continue; }
@@ -556,7 +556,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
     let face: number | null = null;
     try {
       const eur = inv.gross_price == null && inv.base_gross_price == null ? undefined : eurGross(inv);
-      if (eur != null) face = exactCents("sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur) / 100;
+      if (eur != null) face = exactCents("sale_invoice_type" in inv && !hasWrongSaleInvoiceType(inv) ? signedByInvoiceType(eur, inv) : eur) / 100;
     } catch { /* No usable face value. */ }
     return { invoice_id: inv.id ?? null, clients_id: inv.clients_id ?? null,
       journal_date: inv.journal_date, current_payment_status: inv.payment_status,

@@ -291,6 +291,14 @@ describe("dated invoice control ledger", () => {
       expect(before).toMatchObject({ total_open: 1000 - paid, unresolved_partners: 0 });
       expect(before).not.toHaveProperty("subsequent_status_conflicts");
     });
+  it("holds a sale stored as CREDIT_INVOICE at the amount e-arveldaja booked", () => {
+    const data = books();
+    data.transactions.splice(0);
+    data.journals.splice(1);
+    const report = reconstructInvoices(data, [sale(1, { payment_status: "" as SaleInvoice["payment_status"], sale_invoice_type: "CREDIT_INVOICE" })], true, end, undefined, today)!;
+    expect(report.partners).toMatchObject([{ verified: false, gaps: expect.arrayContaining(["credit_type_review"]), difference: 0 }]);
+    expect(report.unverified.face_value_eur).toBe(1000);
+  });
   it("keeps the conflict when payments alone settled the invoice before a write-off", () => {
     const data = books();
     data.transactions[1].date = data.journals[2].effective_date = end;
