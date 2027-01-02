@@ -1,6 +1,8 @@
 import { EurValuationError, listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { positiveEurAmount } from "../banking/eur-amount-proof.js";
+import { fxLineLimitCents } from "../banking/reconciliation/fx-settlement.js";
 import { englishName } from "../account-names.js";
+import { resolveFxAccount } from "../account-resolution.js";
 import { payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { addUtcDays, getMonthLastDay } from "../date-utils.js";
@@ -9,6 +11,7 @@ import { todayInTallinn } from "../local-date.js";
 import { fromCents, toCents, type Cents } from "../money-cents.js";
 import { normalizeCompanyName } from "../company-name.js";
 import { eurGross, roundTo, signedByInvoiceType } from "../money.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import {
   buildMonthEndDueList, closingJournalTest, computeAllBalances, computeProfitAndLossReport, loadMonthEndScan, sumCategory,
@@ -19,6 +22,7 @@ import type { Account, BankAccount, Journal, PurchaseInvoice, SaleInvoice } from
 import { isCashFlowCashAccount } from "./annual-cash-flow.js";
 import { collectDocumentRows, type DocumentRow } from "./document-review-evidence.js";
 import { endsReport, type BalanceProgress } from "./invoice-cutoff.js";
+import { claimOf } from "../lightyear/numbers.js";
 import { STATEMENT_BALANCE_TOLERANCE_EUR } from "../statement-balance-check.js";
 import { bookingOrder, withoutReversals } from "./reversals.js";
 import type { ProfitAndLossResult } from "./types.js";
@@ -89,8 +93,11 @@ function unvalued(error: unknown): Unknown {
   return { reason: `Kandel ${journal} puudub kontol ${account} kinnitatud summa eurodes.` };
 }
 
-/** Accounts 8000–8999: financial items and income tax, as in the annual report. */
-const outsideBusiness = (id: number) => id >= 8000 && id <= 8999;
+/** The account ranges of the annual report: its operating lines, and 8000–8999 for financial items and income tax.
+ * It leaves the rest, such as the clearing account 3000 for asset sales, out of the operating result. */
+const isOperating = (id: number, account: Account | undefined) =>
+  account?.account_type_est === "Tulud" ? id >= 3100 && id <= 3999 : id >= 4000 && id <= 7999;
+const isFinancial = (id: number) => id >= 8000 && id <= 8999;
 
 /** Signed cents of report lines: a contra account reduces its own side. */
 function lineCents(items: ProfitReport["expenses"]["items"], accounts: Map<number, Account>, normal: "D" | "C") {
@@ -98,19 +105,53 @@ function lineCents(items: ProfitReport["expenses"]["items"], accounts: Map<numbe
 }
 
 export function operatingFigures(report: ProfitReport, accounts: Map<number, Account>) {
-  const sum = (items: ProfitReport["expenses"]["items"], normal: "D" | "C") =>
-    lineCents(items, accounts, normal).reduce((cents, line) => cents + (outsideBusiness(line.id) ? 0 : line.cents), 0);
-  const revenue = sum(report.revenue.items, "C");
-  const result = revenue - sum(report.expenses.items, "D");
+  const income = lineCents(report.revenue.items, accounts, "C"), costs = lineCents(report.expenses.items, accounts, "D");
+  const sum = (lines: typeof income) => lines.reduce((cents, line) => cents + (isOperating(line.id, accounts.get(line.id)) ? line.cents : 0), 0);
+  const revenue = sum(income);
+  const result = revenue - sum(costs);
+  // Signed by their effect on the net result.
+  const unclassified = [...income, ...costs.map(line => ({ ...line, cents: -line.cents }))]
+    .filter(line => line.cents && !isFinancial(line.id) && !isOperating(line.id, accounts.get(line.id)));
   return {
     operating_result: euros(result),
     operating_margin_pct: revenue > 0 ? roundTo(100 * result / revenue, 1) || 0 : null,
     ...(revenue <= 0 && { operating_margin_reason: "Äritulu ei ole positiivne, seega ei saa protsenti arvutada." }),
+    ...(unclassified.length > 0 && { unclassified: {
+      amount: euros(unclassified.reduce((cents, line) => cents + line.cents, 0)),
+      accounts: unclassified.map(line => ({ account_id: line.id, account: line.name, ...englishName(accounts.get(line.id), "account_eng"), amount: euros(line.cents) })),
+      note: "Need kontod on puhaskasumis, aga mitte äritulemuses. Vahekonto saldo tuleb üle vaadata.",
+    } }),
   };
 }
 
 interface CashFlow { opening: number; closing: number; accounts: number[]; note?: string;
-  flow: Known<{ money_in: number; money_out: number; own_transfers: number; revaluation: number }> | Unknown }
+  flow: Known<{ money_in: number; money_out: number; own_transfers: number; revaluation: number }> | Unknown;
+  /** Entries that can be read both as an own transfer and as separate money in and out. */
+  mixed?: { count: number; amount: number } }
+
+/** Own transfers of one entry, in cents. At least what its other accounts cannot explain, at most what
+ * can move between different cash accounts. Equal in an ordinary transfer, also with a fee. A small
+ * exchange difference alone on its side explains nothing: it is no money from or to anybody. */
+function ownTransfer(j: Journal, cashRows: readonly { place: string; debit: boolean; cents: number }[], cash: ReadonlySet<number>, fxAccount: number) {
+  const places = new Map<string, number>();
+  const side = { D: 0, C: 0 }, other = { D: 0, C: 0 };
+  for (const row of cashRows) {
+    side[row.debit ? "D" : "C"] += Math.abs(row.cents);
+    places.set(row.place, (places.get(row.place) ?? 0) + Math.abs(row.cents));
+  }
+  const both = Math.min(side.D, side.C);
+  if (!both) return { own: 0, unsure: 0 };
+  const outside = { D: false, C: false };
+  for (const p of j.postings) {
+    if (p.is_deleted || cash.has(p.accounts_id) || (p.type !== "D" && p.type !== "C")) continue;
+    other[p.type] += toCents(verifiedPostingEurAmount(p, j));
+    if (p.accounts_id !== fxAccount) outside[p.type] = true;
+  }
+  const limit = fxLineLimitCents(euros(both));
+  const explained = (type: "D" | "C") => outside[type] || other[type] > limit ? other[type] : 0;
+  const own = Math.min(both, Math.max(0, side.D - explained("C"), side.C - explained("D")));
+  return { own, unsure: Math.max(0, Math.min(both, side.D + side.C - Math.max(...places.values())) - own) };
+}
 
 /** Cash accounts of one month. The two balances are the balance sheet's own. */
 export async function monthCash(api: ApiContext, books: Books, month: string): Promise<Known<CashFlow> | Unknown> {
@@ -128,11 +169,13 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
     const sums = { in: 0, out: 0, own: 0, revaluation: 0 };
     const dated = books.journals.filter(j => live(j) && j.effective_date >= from && j.effective_date <= to).sort(bookingOrder);
     const all = dated.flatMap(j => (j.postings ?? []).filter(p => !p.is_deleted && (p.type === "D" || p.type === "C") && cash.has(p.accounts_id))
-      .map(p => ({ j, account: p.accounts_id, debit: p.type === "D", nominal: p.amount, cents: (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)) })))
+      .map(p => ({ j, account: p.accounts_id, place: p.accounts_id + "/" + (p.accounts_dimensions_id ?? ""), debit: p.type === "D", nominal: p.amount, cents: (p.type === "D" ? 1 : -1) * toCents(verifiedPostingEurAmount(p, j)) })))
       .filter(p => p.cents);
     const sideOf = (rows: typeof all, debit: boolean) => rows.reduce((sum, p) => sum + (p.debit === debit ? Math.abs(p.cents) : 0), 0);
     // An entry reversed in the same month moved no money.
     const moved = withoutReversals(all);
+    const mixed = { count: 0, amount: 0 };
+    const fxAccount = resolveFxAccount(books.accounts);
     const openingEntry = dated.some(isOpeningBalanceJournal), entries = dated.filter(j => !isOpeningBalanceJournal(j)).length;
     for (const j of new Set(moved.map(p => p.j))) {
       const postings = moved.filter(p => p.j === j);
@@ -142,11 +185,16 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
         opening = (opening + debit - credit) as Cents;
         continue;
       }
-      if (postings.every(p => p.nominal === 0)) {
+      // A Lightyear valuation has a nominal amount, but only its number says that no money moved.
+      if (postings.every(p => p.nominal === 0) || claimOf(j.document_number ?? "")?.kind === "valuation") {
         sums.revaluation += debit - credit;
         continue;
       }
-      const own = Math.min(debit, credit);
+      const { own, unsure } = ownTransfer(j, postings, cash, fxAccount);
+      if (unsure) {
+        mixed.count++;
+        mixed.amount += unsure;
+      }
       sums.own += own;
       sums.in += debit - own;
       sums.out += credit - own;
@@ -157,6 +205,7 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
     const earlier = start.length > 0;
     return {
       opening: euros(opening), closing: euros(closing), accounts: end.map(b => b.account_id),
+      ...(mixed.count > 0 && { mixed: { count: mixed.count, amount: euros(mixed.amount) } }),
       ...(openingEntry ? { note: "Algsaldo sisaldab selle kuu algbilansi kannet." }
         : !earlier && { note: "Enne seda kuud raha kontodel kandeid ei ole. Algsaldo 0 kehtib ainult siis, kui raha varem ei olnud." }),
       flow: !entries ? { reason: `Kuus ${month} ei ole ühtegi registreeritud kannet.` }
@@ -304,6 +353,17 @@ function costEntries(books: Books, source: Scan["source"] | undefined, payrollOf
   };
 }
 
+const SETTLED_BY: Record<string, "payment" | "credit_note" | "offset" | "write_off"> = { payments: "payment", credits: "credit_note", settlements: "offset", write_offs: "write_off" };
+/** How an invoice open at month-end was settled since, from its later entries. Only a payment brought money.
+ * "unknown": e-arveldaja calls it paid, but no later entry could be linked to it. */
+function settledLater(row: { closing: number; subsequent: { kind: string; amount: number }[] } | undefined, status: string | null | undefined) {
+  if (!row?.subsequent.length || row.subsequent.reduce((cents, m) => cents + toCents(m.amount), toCents(row.closing) as number) > 0) {
+    return status === "PAID" ? { settled_later: "unknown" as const } : {};
+  }
+  const kinds = new Set(row.subsequent.filter(m => m.amount < 0).map(m => m.kind));
+  return { settled_later: kinds.size === 1 ? SETTLED_BY[[...kinds][0]!] ?? "other" as const : "several" as const };
+}
+
 function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: boolean, isPayee: IsPayee) {
   const none = { total: null, count: null };
   if (sales && !enableSales) return { status: "not_checked" as Status, ...none, reason: "Müügi tööriistad on välja lülitatud." };
@@ -325,19 +385,25 @@ function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: bool
   const noEuro = list.items.filter(row => row.excluded_from_eur_totals).length;
   const partners = side?.summary.unresolved_partners ?? 0;
   const partial = partners > 0 || noEuro > 0;
+  // Without the month-end check the amounts are whole invoices, also partly paid ones.
+  const wholeInvoices = !side && "Kuu ei ole lõppenud. Kasutatud on " + scan.overdueAsOf + " makseseisu ja osaliselt tasutud arved on täissummas.";
+  const reasons = [
+    partners > 0 && `Arvete ja maksete seos on lahtine ${partners} partneril. face_value on nende kõigi arvete kogusumma, ka tasutud arved.`,
+    noEuro > 0 && `${noEuro} välisvaluutas arvel puudub summa eurodes.`,
+    wholeInvoices,
+  ].filter(Boolean);
+  const rowOf = new Map(side?.partners.flatMap(p => p.rows.map(row => [row.invoice_id, row] as const)));
   return {
     status: (partial ? "partial" : scan.monthOpen ? "provisional" : "ok") as Status,
     total: partial ? null : list.total,
-    ...(partial && { known_part: list.total }),
+    ...(partial && (side ? { known_part: list.total } : { face_value: list.total })),
     count: list.count - noEuro,
     ...(partners > 0 && { unresolved: { partners, invoices: side!.unverified.count, face_value: side!.unverified.face_value_eur } }),
     ...(noEuro > 0 && { without_eur_value: noEuro }),
-    ...(partners > 0 ? { reason: `Arvete ja maksete seos on lahtine ${partners} partneril. face_value on nende kõigi arvete kogusumma, ka tasutud arved.` }
-      : noEuro > 0 ? { reason: `${noEuro} välisvaluutas arvel puudub summa eurodes.` }
-      : scan.monthOpen && { reason: `Kuu ei ole lõppenud. Kasutatud on ${scan.overdueAsOf} makseseisu ja osaliselt tasutud arved on täissummas.` }),
+    ...(reasons.length > 0 && { reason: reasons.join(" ") }),
     largest: list.items.filter(row => !row.excluded_from_eur_totals).sort((a, b) => b.gross - a.gross || a.id - b.id).slice(0, LARGEST_OVERDUE).map(row => ({
-      invoice_id: row.id, ...(row.client && !isPayee(current.get(row.id)?.clients_id, row.client) && { who: row.client }), open: row.gross, due_date: row.due_date, days_overdue: row.days_overdue!,
-      ...(side && current.get(row.id)?.payment_status === "PAID" && { paid_later: true as const }),
+      invoice_id: row.id, ...(row.client && !isPayee(current.get(row.id)?.clients_id, row.client) && { who: row.client }), ...(!side && row.payment_status === "PARTIALLY_PAID" ? { face_value: row.gross } : { open: row.gross }), due_date: row.due_date, days_overdue: row.days_overdue!,
+      ...settledLater(rowOf.get(row.id), current.get(row.id)?.payment_status),
     })),
   };
 }
@@ -364,15 +430,17 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, isPaye
   const gross = (rows: readonly (SaleInvoice | PurchaseInvoice)[]) => total(rows.map(inv => {
     if (inv.gross_price == null && inv.base_gross_price == null) return null;
     const eur = eurGross(inv);
-    return eur === undefined ? null : "sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur;
+    return eur === undefined ? null : "sale_invoice_type" in inv && !hasWrongSaleInvoiceType(inv) ? signedByInvoiceType(eur, inv) : eur;
   }));
   const purchaseGross = gross(scan.unconfirmedPurchases), saleGross = gross(scan.unconfirmedSales);
   // Credit notes work the other way, and so may an unknown sum.
   const adds = (sum: number | null) => sum !== null && sum >= 0;
-  ask("purchase_drafts", scan.unconfirmedPurchases.length, ["profit", "overdue", "unusual_costs"],
+  // Confirming a cash-paid invoice posts to the cash account itself.
+  const inCash = (rows: readonly (SaleInvoice | PurchaseInvoice)[]) => rows.some(inv => inv.paid_in_cash) ? ["cash"] as const : [];
+  ask("purchase_drafts", scan.unconfirmedPurchases.length, ["profit", ...inCash(scan.unconfirmedPurchases), "overdue", "unusual_costs"],
     "Kinnitamata ostuarved ei ole kuludes ega võlgades. " + (adds(purchaseGross) ? "Kulud võivad suureneda ja kasum väheneda." : "Kulud ja kasum võivad muutuda."),
     { gross: purchaseGross });
-  ask("sale_drafts", scan.unconfirmedSales.length, ["profit", "overdue"],
+  ask("sale_drafts", scan.unconfirmedSales.length, ["profit", ...inCash(scan.unconfirmedSales), "overdue"],
     `Kinnitamata müügiarved ei ole tuludes ega nõuetes. Tulud ja kasum võivad ${adds(saleGross) ? "suureneda" : "muutuda"}.`, { gross: saleGross });
   const moved = (direction: ReturnType<typeof bankTransactionDirection>) => total(scan.unconfirmedTransactions
     .filter(tx => bankTransactionDirection(tx) === direction).map(tx => {
@@ -391,7 +459,7 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, isPaye
   const affects: Area[] = [
     ...(earlier.some(d => d.kind !== "sale_invoice" && monthOf(d.date) >= compared[1]!) ? ["unusual_costs"] as const : []),
     ...(earlier.some(d => compared.includes(monthOf(d.date))) ? ["comparisons"] as const : []),
-    ...(earlier.some(d => d.kind === "journal" || d.kind === "transaction") ? ["cash"] as const : []),
+    ...(earlier.some(movesCash) ? ["cash"] as const : []),
     ...(earlier.some(d => d.kind !== "journal") ? ["overdue"] as const : []),
   ];
   ask("earlier_drafts", earlier.length + (older?.count ?? 0), affects,
@@ -431,6 +499,7 @@ function openQuestions(loaded: Scan, month: string, enableSales: boolean, isPaye
 }
 
 /** Drafts of earlier months in the open books. */
+const movesCash = (draft: { kind: string; paid_in_cash?: true }) => draft.kind === "journal" || draft.kind === "transaction" || draft.paid_in_cash === true;
 const earlierDrafts = (scan: Scan["scan"]) => [...scan.earlierDrafts,
   ...scan.earlierUnconfirmedJournalsInYear.map(j => ({ kind: "journal" as const, date: j.effective_date, id: j.id }))];
 
@@ -505,6 +574,9 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     effect: "Tehingute või arvete nimekirja ei saanud lugeda. Mustandeid, alusdokumente ja arveid ei kontrollitud." }];
   if (negative.length) questions.push({ code: "negative_cash", count: negative.length, accounts: negative.map(named), affects: ["cash"],
     effect: "Kontol on raamatupidamises miinus. Mõni laekumine võib olla veel kirjendamata. Kui kontol on arvelduskrediit, siis võib miinus olla õige." });
+  const cashNow = await monthCash(api, books, month);
+  if (cashNow.reason === undefined && cashNow.mixed) questions.push({ code: "mixed_cash_entries", ...cashNow.mixed, affects: ["cash"],
+    effect: "Kandes on raha nii deebetis kui kreeditis ja ka teised kontod. Summa võib olla ülekanne oma kontode vahel. Siis on nii laekumised kui väljamaksed selle võrra väiksemad." });
   const affecting = (area: Area) => questions.filter(q => q.affects.includes(area)).map(q => q.code);
   const settled = (area: Area): Status => month_open || affecting(area).length ? "provisional" : "ok";
   /** Questions that no single month carries still apply to the comparison months. */
@@ -539,13 +611,12 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     open_questions: affecting("profit"),
   };
 
-  const cashNow = await monthCash(api, books, month);
   const flowNow = cashNow.reason === undefined && cashNow.flow.reason === undefined ? { money_in: cashNow.flow.money_in, money_out: cashNow.flow.money_out } : undefined;
   const compareCash = async (m: string) => {
     const value = await monthCash(api, books, m);
     const flow = value.reason === undefined ? value.flow : value;
     return compared(m, flow.reason === undefined ? { money_in: flow.money_in, money_out: flow.money_out } : flow, flowNow,
-      drafts.filter(d => monthOf(d.date) === m && (d.kind === "journal" || d.kind === "transaction")).length);
+      drafts.filter(d => monthOf(d.date) === m && movesCash(d)).length, value.reason === undefined && value.mixed !== undefined);
   };
   const noFlow = { money_in: null, money_out: null, revaluation: null, own_transfers: null };
   const cash = {
@@ -593,7 +664,7 @@ export async function loadMonthOverview(api: ApiContext, month: string, enableSa
     ...head, currency: "EUR" as const, profit, cash, overdue, unusual_costs, open_questions: questions,
     not_covered: [
       "Panga tegelikku saldot ei võrreldud. Lõppsaldo tuleb pearaamatust.",
-      "Investeerimiskontode raha ei ole rahavoos.",
+      "Rahavoos on ainult kontod 10xx. Muul kontol, näiteks 1120, hoitav investeerimiskonto raha seal ei ole.",
       "Kui varasema kuu makse kanne tühistati selles kuus, siis paistab see siin laekumisena, kuigi pangas raha ei liikunud.",
       "Kirjendamata arveid ja tehinguid ülevaade ei näe.",
       "Tähtaja ületanud arveid ei võrrelda varasema kuuga.",

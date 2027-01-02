@@ -218,6 +218,12 @@ export async function loadCutoffBooks(api: ApiContext, sales: SaleInvoice[] | nu
     if (pending.length >= detailBudget) break;
     if (!items.has(i) && !links.has(i) && !failures.has(i)) pending.push(i);
   }
+  // The item cache can be older than the lists. Its allocation must not be saved with their newer evidence.
+  for (const index of pending) {
+    const tx = need[index], inv = candidates[index - need.length];
+    if (tx) api.transactions.invalidateItemCache?.(tx.id!);
+    else ("sale_invoice_type" in inv ? api.saleInvoices : api.purchaseInvoices)?.invalidateItemCache?.(inv.id!);
+  }
   for (let i = 0; !limited && i < pending.length; i += 5) {
     if (session) await reportProgress(priorVerified + i, total);
     await Promise.all(pending.slice(i, i + 5).map(fetchDetail));
@@ -355,7 +361,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
         exactCents(inv.gross_price) !== exactCents(inv.base_gross_price)) invoiceGaps.add("invoice_amount_conflict");
       if (inv.base_gross_price != null || inv.gross_price != null) {
         const eur = eurGross(inv);
-        if (eur != null) gross = exactCents("sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur);
+        if (eur != null) gross = exactCents("sale_invoice_type" in inv && !hasWrongSaleInvoiceType(inv) ? signedByInvoiceType(eur, inv) : eur);
       }
     } catch { /* Missing or non-cent amount remains unresolved. */ }
     if (gross == null || gross !== signed(j, account)) { invoiceGaps.add("invoice_amount_unverified"); continue; }
@@ -487,11 +493,13 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
       if (changes.closing > 0 && changes.closing > bridge(entries.filter(e => e.kind === "invoices"), from, end).closing) {
         p.gaps.add("refund_exceeds_payments");
       }
-      const conflict = inv.payment_status === "NOT_PAID" && outstanding <= 0 &&
+      // A write-off brings no payment, so it does not change the payment status.
+      const writtenOff = outstanding === 0 && bridge(entries.filter(e => e.kind !== "write_offs"), from, today).closing > 0;
+      const conflict = !writtenOff && isUnpaidPaymentStatus(inv.payment_status) && outstanding <= 0 &&
         entries.some(e => e.kind === "invoices" && e.amount > 0) && entries.some(e => e.amount < 0);
-      const laterPartialConflict = inv.payment_status === "PARTIALLY_PAID" && outstanding === 0 && changes.closing > 0;
+      const laterPartialConflict = !writtenOff && inv.payment_status === "PARTIALLY_PAID" && outstanding === 0 && changes.closing > 0;
       if (inv.payment_status === "PAID" && outstanding !== 0 ||
-        inv.payment_status === "PARTIALLY_PAID" && !laterPartialConflict && (outstanding <= 0 || !entries.some(e => e.amount < 0))) {
+        inv.payment_status === "PARTIALLY_PAID" && !laterPartialConflict && !writtenOff && (outstanding <= 0 || !entries.some(e => e.amount < 0))) {
         const account = accountOf.get(id);
         const laterGap = subsequentPaymentGaps.has(id) ||
           (outstanding < 0 && (changes.closing > 0 || (changes.closing === 0 && inv.payment_status === "PAID"))) ||
@@ -518,7 +526,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
     if (verified) for (const row of rows) {
       if (row.closing <= 0) continue;
       const inv = invoices.get(row.invoice_id)!;
-      open.push({ ...inv, base_gross_price: row.closing, payment_status: row.movements.some(e => e.kind === "payments" || e.kind === "settlements") ? "PARTIALLY_PAID" : "NOT_PAID" });
+      open.push({ ...inv, base_gross_price: row.closing, payment_status: row.movements.some(e => e.kind === "payments" || e.kind === "settlements" || e.kind === "credits") ? "PARTIALLY_PAID" : "NOT_PAID" });
     }
     return { clients_id: p.id || null, ...totals, ledger: p.unknownLedger ? null : p.ledger / 100, difference,
       verified, total_open: verified ? totals.closing : null, gaps: [...p.gaps], rows,
@@ -548,7 +556,7 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
     let face: number | null = null;
     try {
       const eur = inv.gross_price == null && inv.base_gross_price == null ? undefined : eurGross(inv);
-      if (eur != null) face = exactCents("sale_invoice_type" in inv ? signedByInvoiceType(eur, inv) : eur) / 100;
+      if (eur != null) face = exactCents("sale_invoice_type" in inv && !hasWrongSaleInvoiceType(inv) ? signedByInvoiceType(eur, inv) : eur) / 100;
     } catch { /* No usable face value. */ }
     return { invoice_id: inv.id ?? null, clients_id: inv.clients_id ?? null,
       journal_date: inv.journal_date, current_payment_status: inv.payment_status,

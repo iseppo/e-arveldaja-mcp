@@ -3833,7 +3833,25 @@ describe("check_vat_registration_threshold", () => {
     expect(both).toMatch(/eurosummad .*juhuslik/);
   });
 
-  it.each([["CREDIT_INVOICE", 3000], ["CREDIT-INVOICE", -3000], ["CREDIT-INVOICE", 3000]])("subtracts a %s of %i once, and an unvalued one keeps an exceeded result open", async (sale_invoice_type, net) => {
+  it.each([3000, -3000])("counts a sale of %i stored as CREDIT_INVOICE as e-arveldaja books it, and says so", async net => {
+    const payload = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [
+      makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 38000, net_price: 38000 }),
+      makeSaleInvoice({ id: 2, number: "K-2", journal_date: "2026-02-15", sale_invoice_type: "CREDIT_INVOICE", base_net_price: net, net_price: net }),
+    ] })({ year: 2026 }));
+    expect(payload).toMatchObject({ sale_invoice_confirmed_turnover: 38000 + net, status: net > 0 ? "exceeded" : "approaching",
+      input_warnings: [expect.stringMatching(/Sale invoice 2 \(K-2\).*ordinary sale/)] });
+  });
+
+  it("does not call the turnover fine while an invoice in euros has no amount", async () => {
+    const payload = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [
+      makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 30000, net_price: 30000 }),
+      makeSaleInvoice({ id: 2, number: "M-2", journal_date: "2026-02-15", cl_currencies_id: "EUR", net_price: undefined, gross_price: undefined, base_net_price: undefined, base_gross_price: undefined }),
+    ] })({ year: 2026 }));
+    expect(payload).toMatchObject({ sale_invoice_confirmed_turnover: 30000, status: "needs_manual_review",
+      input_warnings: [expect.stringContaining("Sale invoice 2 (M-2) has no net or gross amount")] });
+  });
+
+  it.each([["CREDIT-INVOICE", -3000], ["CREDIT-INVOICE", 3000]])("subtracts a %s of %i once, and an unvalued one keeps an exceeded result open", async (sale_invoice_type, net) => {
     const sale = makeSaleInvoice({ id: 1, journal_date: "2026-01-15", base_net_price: 45000, net_price: 45000 });
     const valued = parseResult(await getHandler({ vatRegistered: false, saleInvoices: [
       sale, makeSaleInvoice({ id: 2, journal_date: "2026-02-15", sale_invoice_type, base_net_price: net, net_price: net })] })({ year: 2026 }));

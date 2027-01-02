@@ -344,6 +344,8 @@ interface EarlierDraft {
   kind: "transaction" | "purchase_invoice" | "sale_invoice";
   date: string;
   id?: number;
+  /** Confirming it posts to a cash account. */
+  paid_in_cash?: true;
 }
 
 export interface MonthEndScan {
@@ -392,12 +394,12 @@ export function gatherMonthEndScan(input: MonthEndScanInput): MonthEndScan {
     .filter(j => !j.is_deleted && !j.registered && validDraft(j.effective_date, j.id) && j.effective_date < dateFrom)
     .sort((a, b) => a.effective_date.localeCompare(b.effective_date) || (a.id ?? 0) - (b.id ?? 0));
   const earlierDrafts: EarlierDraft[] = [];
-  function collect(kind: EarlierDraft["kind"], date: string, id?: number) {
-    if (validDraft(date, id) && date < dateFrom) earlierDrafts.push({ kind, date, id });
+  function collect(kind: EarlierDraft["kind"], date: string, id?: number, inCash?: boolean) {
+    if (validDraft(date, id) && date < dateFrom) earlierDrafts.push({ kind, date, id, ...(inCash && { paid_in_cash: true as const }) });
   }
   for (const tx of transactions) if (isProjectTransaction(tx)) collect("transaction", tx.date, tx.id);
-  for (const inv of purchaseInvoices) if (!inv.is_deleted && inv.status === "PROJECT") collect("purchase_invoice", inv.journal_date, inv.id);
-  for (const inv of saleInvoices) if (!inv.is_deleted && inv.status === "PROJECT") collect("sale_invoice", inv.journal_date, inv.id);
+  for (const inv of purchaseInvoices) if (!inv.is_deleted && inv.status === "PROJECT") collect("purchase_invoice", inv.journal_date, inv.id, inv.paid_in_cash);
+  for (const inv of saleInvoices) if (!inv.is_deleted && inv.status === "PROJECT") collect("sale_invoice", inv.journal_date, inv.id, inv.paid_in_cash);
   earlierDrafts.sort((a, b) => a.date.localeCompare(b.date) || a.kind.localeCompare(b.kind) || (a.id ?? 0) - (b.id ?? 0));
 
   const unconfirmedTransactions = transactions.filter(tx =>

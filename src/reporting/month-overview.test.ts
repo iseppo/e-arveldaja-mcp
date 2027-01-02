@@ -89,6 +89,8 @@ afterEach(async () => {
   resetApiCaches();
 });
 const overviewOf = async (books: MonthBooks, options?: Parameters<typeof serve>[1]) => (await serve(books, options)).overview();
+/** One listed overdue invoice. */
+const listed = (side: object, id?: number) => (side as { largest: { invoice_id: number }[] }).largest.find(row => row.invoice_id === id);
 const question = (o: Overview, code: string) => o.open_questions.find(q => q.code === code);
 
 interface Lines { items: { id: number; name: string; amount: number }[]; total: number }
@@ -148,7 +150,7 @@ describe("month_overview equals the underlying reports", () => {
     expect(o.profit).toMatchObject({ status: "ok", revenue: 6785.55, expenses: 4357.75, net_result: 2427.8, operating_result: 2427.8, operating_margin_pct: 35.8 });
     expect(o.cash).toMatchObject({ status: "ok", money_in: 0, money_out: r2(975.72 + 2280 + 41.15 + 696 + 900 + 7.5), own_transfers: 0, revaluation: 0, accounts: [1020] });
     expect(o.overdue.receivables).toMatchObject({ status: "ok", total: 8142.66, count: 1,
-      largest: [{ open: 8142.66, due_date: "2022-11-13", days_overdue: 17, paid_later: true }] });
+      largest: [{ open: 8142.66, due_date: "2022-11-13", days_overdue: 17, settled_later: "payment" }] });
     expect(o.unusual_costs.items).toMatchObject([{ account_id: 5230, amount: 1900, highest_before: 312.55, highest_month: "2022-10", above: 1587.45,
       entries: [{ amount: 1900, date: "2022-11-06" }] }]);
     // Salary, tax and bank fee rows without a file are listed and change nothing.
@@ -228,6 +230,42 @@ describe("month_overview with partial data", () => {
     expect(question(o, "missing_documents")).toMatchObject({ count: null, effect: expect.stringContaining("ei olnud täielik") });
   });
 
+  it("calls cash provisional while a cash-paid invoice is a draft, in its own and in the compared month", async () => {
+    const b = serviceCompany();
+    b.purchase(LAST + "-09", 5200, 250, 21, { status: "PROJECT", paid_in_cash: true, cash_accounts_id: 1010 });
+    b.purchase("2022-10-09", 5200, 250, 21, { status: "PROJECT", paid_in_cash: true, cash_accounts_id: 1010 });
+    const o = await overviewOf(b);
+    expect(question(o, "purchase_drafts")!.affects).toContain("cash");
+    expect(question(o, "earlier_drafts")!.affects).toContain("cash");
+    expect(o.cash).toMatchObject({ status: "provisional", compare: { previous_month: { status: "provisional", drafts: 1 }, same_month_last_year: { status: "ok" } } });
+  });
+  it("does not call a credit note after the month a payment", async () => {
+    const b = serviceCompany();
+    const inv = b.sale(LAST + "-01", 100, 12, { payment_status: "PAID" });
+    b.sale("2022-12-05", -100, 12, { sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: inv.id, payment_status: "PAID" });
+    const o = await overviewOf(b);
+    expect(listed(o.overdue.receivables, inv.id)).toMatchObject({ open: 120, settled_later: "credit_note" });
+  });
+  it.each([["no link", { items: [] }], ["another payer", { clients_id: 33, items: [] }], ["a dollar row", { cl_currencies_id: "USD" }]] as const)(
+    "does not call a paid invoice open when its later payment has %s", async (_, change) => {
+      const b = serviceCompany();
+      const inv = b.sale(LAST + "-01", 100, 12);
+      Object.assign(b.pay("2022-12-05", inv), change);
+      inv.transactions = [];
+      const o = await overviewOf(b);
+      expect(listed(o.overdue.receivables, inv.id)).toMatchObject({ open: 120, settled_later: "unknown" });
+    });
+  it.each([-50, 50])("adds a draft stored as CREDIT_INVOICE as a sale and subtracts a real credit note of %i", async net => {
+    const b = serviceCompany();
+    b.sale(LAST + "-08", 100, 12, { status: "PROJECT", sale_invoice_type: "CREDIT_INVOICE" });
+    b.sale(LAST + "-09", net, 12, { status: "PROJECT", sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: 1 });
+    expect(question(await overviewOf(b), "sale_drafts")).toMatchObject({ count: 2, gross: 60 });
+  });
+  it("leaves an unpaid overdue invoice without a settlement", async () => {
+    const b = serviceCompany();
+    const inv = b.sale(LAST + "-01", 100, 12, { payment_status: "" });
+    expect(listed((await overviewOf(b)).overdue.receivables, inv.id)).not.toHaveProperty("settled_later");
+  });
   it("shows a purchase draft as an open question and not as a cost", async () => {
     const full = await overviewOf(serviceCompany());
     await close!();
@@ -311,7 +349,7 @@ describe("month_overview with partial data", () => {
     ["the last two months, after only two with rows", [2, 3], undefined, "ok", "ok"],
   ] as const)("notices bank rows missing in %s", async (_, active, months, profit, previous) => {
     const b = serviceCompany();
-    for (const i of active) b.row(`${MONTHS[8 + i]}-12`, "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    for (const i of active) b.row(`${MONTHS[8 + i]}-12`, "D", 15, [b.c(3100, 15)], { accounts_dimensions_id: 2 });
     const o = await overviewOf(b);
     if (!months) return expect(question(o, "bank_rows_missing")).toBeUndefined();
     expect(question(o, "bank_rows_missing")).toMatchObject({ count: 1, accounts: [{ accounts_dimensions_id: 2, months }] });
@@ -322,7 +360,7 @@ describe("month_overview with partial data", () => {
   /** Rows of the second bank account in the given months, and the months the overview then misses. */
   async function silentIn(active: readonly string[], targets: readonly string[], change: (b: MonthBooks) => void = () => {}) {
     const b = serviceCompany();
-    for (const m of active) b.row(m + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    for (const m of active) b.row(m + "-12", "D", 15, [b.c(3100, 15)], { accounts_dimensions_id: 2 });
     change(b);
     const s = await serve(b), found: Record<string, string[] | undefined> = {};
     for (const m of targets) found[m] = question(await s.overview(m), "bank_rows_missing")?.accounts?.[0]?.months;
@@ -407,7 +445,7 @@ describe("month_overview with partial data", () => {
     const at = async (amount: number, more: (b: MonthBooks) => void = () => {}) => {
       const b = serviceCompany();
       b.row("2022-10-12", "C", amount, [b.d(5200, amount)], { accounts_dimensions_id: 2 });
-      b.row(LAST + "-12", "D", 1, [b.c(3000, 1)], { accounts_dimensions_id: 2 });
+      b.row(LAST + "-12", "D", 1, [b.c(3100, 1)], { accounts_dimensions_id: 2 });
       more(b);
       const o = await overviewOf(b);
       await close!();
@@ -450,7 +488,7 @@ describe("month_overview with partial data", () => {
 
   it("notices a bank account whose rows stop", async () => {
     const b = serviceCompany();
-    for (const month of ["2022-08", "2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    for (const month of ["2022-08", "2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3100, 15)], { accounts_dimensions_id: 2 });
     const o = await overviewOf(b);
     expect(question(o, "bank_rows_missing")).toMatchObject({ count: 1, accounts: [{ accounts_dimensions_id: 2, name: expect.stringContaining("Teine konto") }] });
     expect(o.cash.status).toBe("provisional");
@@ -531,7 +569,7 @@ describe("month_overview with partial data", () => {
 
   it("leaves a figure out when a posting has no EUR value", async () => {
     const b = serviceCompany();
-    const bad = b.entry("2022-10-09", [{ ...b.d(1030, 10), cl_currencies_id: "USD" }, { ...b.c(3000, 10), cl_currencies_id: "USD" }], { cl_currencies_id: "USD" });
+    const bad = b.entry("2022-10-09", [{ ...b.d(1030, 10), cl_currencies_id: "USD" }, { ...b.c(3100, 10), cl_currencies_id: "USD" }], { cl_currencies_id: "USD" });
     const o = await overviewOf(b);
     expect(o.profit.revenue).toBe(6785.55);
     expect(o.profit.compare.previous_month).toEqual({ month: "2022-10", status: "not_available", reason: expect.stringContaining(String(bad.id)) });
@@ -649,6 +687,24 @@ describe("month_overview with partial data", () => {
   });
 });
 
+describe("month_overview of an open month", () => {
+  it("calls whole invoices face value, never a verified part", async () => {
+    vi.useFakeTimers({ now: new Date("2022-11-18T10:00:00Z"), toFake: ["Date"] });
+    try {
+      const b = serviceCompany();
+      const part = b.purchase("2022-10-02", 5200, 20_000, 24, { payment_status: "PARTIALLY_PAID" });
+      b.purchase("2022-10-02", 5200, 50, 24, { cl_currencies_id: "USD" });
+      const { payables } = (await overviewOf(b)).overdue;
+      expect(payables).toMatchObject({ status: "partial", total: null, without_eur_value: 1, face_value: expect.any(Number) });
+      expect(payables).not.toHaveProperty("known_part");
+      expect((payables as { reason: string }).reason).toMatch(/puudub summa eurodes.*osaliselt tasutud arved on täissummas/);
+      const row = listed(payables, part.id);
+      expect(row).toMatchObject({ face_value: 24_000 });
+      expect(row).not.toHaveProperty("open");
+    } finally { vi.useRealTimers(); }
+  });
+});
+
 describe("month_overview answer", () => {
   it("reads once, only with GET, and as much as month_end", async () => {
     const s = await serve(stockCompany());
@@ -711,7 +767,7 @@ describe("month_overview answer", () => {
     b.sale(LAST + "-09", 10, 11, { status: "PROJECT" });
     b.purchase(LAST + "-09", 5200, 10, 21, { status: "PROJECT" });
     b.row("2022-10-05", "C", 3, undefined);
-    for (const month of ["2022-08", "2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+    for (const month of ["2022-08", "2022-09", "2022-10"]) b.row(month + "-12", "D", 15, [b.c(3100, 15)], { accounts_dimensions_id: 2 });
     const s = await serve(b);
     const { text } = await s.raw({ report: "month_overview", month: LAST });
     expect(parseToolPayload<Overview>(text)).toMatchObject({ overdue: { receivables: { count: 7 } }, unusual_costs: { count: 7 } });
@@ -750,7 +806,7 @@ describe("limits in euros, one cent to each side", () => {
       id: `balance EUR ${offset}`, offset, group: "single", expected,
       run: module => {
         const b = serviceCompany();
-        for (const m of ["2022-07", "2022-08", "2022-09"]) b.row(m + "-12", "D", 15, [b.c(3000, 15)], { accounts_dimensions_id: 2 });
+        for (const m of ["2022-07", "2022-08", "2022-09"]) b.row(m + "-12", "D", 15, [b.c(3100, 15)], { accounts_dimensions_id: 2 });
         b.entry("2022-09-20", [b.d(5200, r2(45 - offset)), { ...b.c(1020, r2(45 - offset)), accounts_dimensions_id: 2 }]);
         return decide(module, b, "bank_rows_missing", "profit");
       },
@@ -805,19 +861,79 @@ describe("cash and operating figures", () => {
     expect(operatingFigures(report, new Map(b.accounts.map(a => [a.id, a])))).toEqual({ operating_result: -40, operating_margin_pct: null,
       operating_margin_reason: expect.any(String) });
   });
+  it("keeps the asset sale clearing account out of the operating result and names it", async () => {
+    const b = monthBooks();
+    b.accounts.push(makeAccount(3000, "C", "Tulud", "Põhivara müügi vahekonto"));
+    b.entry(LAST + "-04", [b.d(1020, 1000), b.c(3100, 1000)]);
+    b.entry(LAST + "-05", [b.d(5200, 600), b.c(1020, 600)]);
+    b.entry(LAST + "-06", [b.d(1020, 5000), b.c(3000, 5000)]);
+    expect((await overviewOf(b)).profit).toMatchObject({ net_result: 5400, operating_result: 400, operating_margin_pct: 40,
+      unclassified: { amount: 5000, accounts: [{ account_id: 3000, amount: 5000 }] } });
+  });
+  describe("entries with cash on both sides", () => {
+    type B = ReturnType<typeof monthBooks>;
+    const flowOf = async (postings: (b: B) => ReturnType<B["d"]>[], more = {}) => {
+      const b = monthBooks();
+      for (const [id, name] of [[1010, "Kassa"], [1030, "Lightyear"]] as const) if (!b.accounts.some(a => a.id === id)) b.accounts.push(makeAccount(id, "D", "Varad", name));
+      if (!b.accounts.some(a => a.id === 8500)) b.accounts.push(makeAccount(8500, "C", "Tulud", "Kasum/kahjum valuutakursi muutustest"));
+      b.entry(LAST + "-04", postings(b), more);
+      const value = await monthCash(api, b, LAST);
+      if (value.reason !== undefined) throw new Error(value.reason);
+      return value;
+    };
+    it("counts a day of cash sales and purchases on one account in full", async () => {
+      const cash = await flowOf(b => [b.d(1010, 500), b.c(3100, 500), b.d(5200, 100), b.c(1010, 100)]);
+      expect(cash.flow).toMatchObject({ money_in: 500, money_out: 100, own_transfers: 0 });
+      expect(cash).not.toHaveProperty("mixed");
+    });
+    it.each([["fee", 100, 102, [5200, 2, "D"]], ["exchange loss", 92.41, 92.5, [8500, 0.09, "D"]], ["exchange gain", 92.5, 92.41, [8500, 0.09, "C"]]] as const)(
+      "keeps an own transfer with a %s", async (_, into, from, [account, amount, side]) => {
+        const cash = await flowOf(b => [b.d(1010, into), b.c(1020, from), side === "D" ? b.d(account, amount) : b.c(account, amount)]);
+        expect(cash.flow).toMatchObject({ own_transfers: Math.min(into, from), money_in: r2(Math.max(0, into - from)), money_out: r2(Math.max(0, from - into)) });
+        expect(cash).not.toHaveProperty("mixed");
+      });
+    it.each([["gain", 92.5, 92.91, 0.5, "C"], ["gain", 92.5, 93.41, 1, "C"], ["loss", 92.41, 93.5, 1, "D"]] as const)("keeps an own transfer with a fee and an exchange %s", async (_, into, from, fee, side) => {
+      const cash = await flowOf(b => [b.d(1010, into), b.c(1020, from), b.d(5900, fee), side === "D" ? b.d(8500, 0.09) : b.c(8500, 0.09)]);
+      expect(cash).not.toHaveProperty("mixed");
+      expect(cash.flow).toMatchObject({ money_in: 0, money_out: r2(from - into), own_transfers: into });
+    });
+    it("still asks when a real receipt carries an exchange gain", async () => {
+      expect(await flowOf(b => [b.d(1010, 100), b.c(3100, 99), b.c(8500, 1), b.d(5200, 20), b.c(1020, 20)])).toMatchObject({ mixed: { count: 1, amount: 20 } });
+    });
+    it("still asks when the exchange difference is large against the transfer", async () => {
+      expect(await flowOf(b => [b.d(1010, 500), b.c(3100, 500), b.d(8500, 100), b.c(1020, 100)]))
+        .toMatchObject({ mixed: { count: 1, amount: 100 }, flow: { money_in: 500, money_out: 100, own_transfers: 0 } });
+      expect(await flowOf(b => [b.d(1010, 50), b.c(8500, 50), b.d(8500, 30), b.c(1020, 30)])).toMatchObject({ mixed: { count: 1, amount: 30 } });
+    });
+    it("asks about an entry that may be either", async () => {
+      const postings = (b: B) => [b.d(1010, 500), b.c(3100, 500), b.d(5200, 100), b.c(1020, 100)];
+      expect(await flowOf(postings)).toMatchObject({ mixed: { count: 1, amount: 100 }, flow: { money_in: 500, money_out: 100, own_transfers: 0 } });
+      const b = monthBooks();
+      if (!b.accounts.some(a => a.id === 1010)) b.accounts.push(makeAccount(1010, "D", "Varad", "Kassa"));
+      b.entry(LAST + "-04", postings(b));
+      const o = await overviewOf(b);
+      expect(o.cash.status).toBe("provisional");
+      expect(question(o, "mixed_cash_entries")).toMatchObject({ count: 1, amount: 100, affects: ["cash"] });
+    });
+    it("shows a Lightyear valuation as revaluation, not as money received", async () => {
+      const valuation = (b: B) => [b.d(1030, 50), b.c(8500, 50)];
+      expect((await flowOf(valuation, { document_number: `LY-FX:ABC123:USD:${day(LAST)}` })).flow).toMatchObject({ money_in: 0, revaluation: 50 });
+      expect((await flowOf(valuation)).flow).toMatchObject({ money_in: 50, revaluation: 0 });
+    });
+  });
   it("shows balances without flows when they do not agree", async () => {
     const b = monthBooks();
     // Parts of a cent: the balance report adds them up, single movements lose them.
-    b.entry(LAST + "-04", [b.d(1020, 0.004), b.d(1020, 0.004), b.c(3000, 0.008)]);
+    b.entry(LAST + "-04", [b.d(1020, 0.004), b.d(1020, 0.004), b.c(3100, 0.008)]);
     const cash = await monthCash(api, b, LAST);
     expect(cash).toMatchObject({ opening: 12000, closing: 12000.01, flow: { reason: expect.stringContaining("ei klapi") } });
     expect((await overviewOf(b)).cash).toMatchObject({ status: "partial", closing: 12000.01, money_in: null, money_out: null, own_transfers: null });
   });
   it("keeps the year-end closing entry out of costs and results", async () => {
     const b = monthBooks();
-    b.entry("2022-12-04", [b.d(1020, 400), b.c(3000, 400)]);
+    b.entry("2022-12-04", [b.d(1020, 400), b.c(3100, 400)]);
     b.entry("2022-12-31", [b.d(9000, 400), b.c(2970, 400)], { operation_type: "YEAR_CLOSING" });
-    b.entry("2022-12-31", [b.d(3000, 400), b.c(2970, 400)], { document_number: "YECL-2022" });
+    b.entry("2022-12-31", [b.d(3100, 400), b.c(2970, 400)], { document_number: "YECL-2022" });
     expect(b.journals.filter(closingJournalTest(b.accounts)).map(j => j.effective_date)).toEqual(["2022-12-31"]);
     const o = await (await serve(b)).overview("2022-12");
     expect(o.profit).toMatchObject({ revenue: 400, net_result: 400 });
