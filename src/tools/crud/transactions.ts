@@ -1002,7 +1002,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
           interAccountExtra.exchange_differing_journal_ids = exchangeJournalIds;
           interAccountWarnings.push(
             `POSSIBLE duplicate: journal(s) ${exchangeJournalIds.join(", ")} already move a close EUR amount between these bank accounts, ` +
-            "and one side is in another currency, so the two banks can state different EUR values. If this is the same transfer, confirming books it twice: compare both statements. If this row was confirmed, invalidate it after the owner approves.",
+            "and one side is in another currency, so the two banks can state different EUR values. If this is the same transfer, confirming books it twice: compare both statements. If this row was confirmed, invalidate one of the two rows after the owner approves and keep the EUR row, which carries its own bank's amount.",
           );
         }
         if (suspects.length > 0) {

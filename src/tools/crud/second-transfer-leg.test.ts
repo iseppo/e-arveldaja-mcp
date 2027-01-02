@@ -282,6 +282,7 @@ describe("one side in another currency", () => {
     await w.confirm(usd, [{ dim: LHV, amount: 92.41 }]);
     const answer = await w.confirm(await w.row(LHV, -92.45), [{ dim: WISE, amount: 92.45 }]);
     expect(answer.exchange_differing_journal_ids).toEqual([w.journalOf(usd)]);
+    expect(answer.warnings?.join(" ")).toContain("invalidate one of the two rows after the owner approves and keep the EUR row");
   });
 
   it("names nothing beyond 3 %, for a transfer back, beyond 7 days or between two EUR rows", async () => {

@@ -99,6 +99,7 @@ describe("a currency exchange between own accounts", () => {
     expect(dry.matched_one_sided).toBe(0);
     expect(dry.ambiguous_refless).toEqual([expect.objectContaining({ transaction_ids: [usd], code: "conflicting_transfer_amounts" })]);
     expect(dry.ambiguous_refless[0]!.reason).toContain("one side is in another currency");
+    expect(dry.ambiguous_refless[0]!.reason).toContain("never confirm this row, delete it after the owner approves");
     expect(await w.analyze()).toContain("one side is in another currency");
   });
 
@@ -106,7 +107,13 @@ describe("a currency exchange between own accounts", () => {
     const w = setup();
     await w.confirmInUi(await w.row(WISE, LHV_A, 92.41, { usd: 100 }), LHV_A, 92.41);
     const eur = await w.row(LHV_A, WISE, -92.45);
-    expect((await w.dry()).ambiguous_refless.map(row => row.transaction_ids)).toEqual([[eur]]);
+    const held = (await w.dry()).ambiguous_refless;
+    expect(held.map(row => row.transaction_ids)).toEqual([[eur]]);
+    // The EUR account must show what its bank shows: 92.45, not the 92.41 of the other bank.
+    for (const text of [held[0]!.reason, await w.analyze()]) {
+      expect(text).toContain(`invalidate that row, confirm transaction ${eur} (the EUR bank's own amount), then delete the foreign-currency row`);
+      expect(text).not.toContain("delete it after the owner approves");
+    }
     const again = setup();
     await again.confirmInUi(await again.row(WISE, LHV_A, 92.41, { usd: 100 }), LHV_A, 92.41);
     await again.row(WISE, LHV_A, 92.38, { usd: 100 });

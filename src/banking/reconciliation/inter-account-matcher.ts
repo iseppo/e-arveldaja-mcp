@@ -599,7 +599,11 @@ export function journalRegistersForeignRow(transactions: readonly Transaction[])
 
 /** Why a row is held on {@link exchangeDifferingTransferJournals}. */
 export function exchangeDifferingJournalReason(tx: Transaction, amountEur: number, account: string, otherAccount: string, journalIds: readonly number[]): string {
-  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a close EUR amount between ${account} and ${otherAccount} in this direction, and one side is in another currency, so the two banks can state different EUR values: transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer. Compare both bank statements. If it is the same transfer, it is already booked: never confirm this row, delete it after the owner approves (importing the statement again may bring it back: then delete it again). Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
+  // The EUR account must carry the amount its own bank states, so a EUR row replaces the foreign row's registration.
+  const sameTransfer = (tx.cl_currencies_id ?? "EUR").toUpperCase() === "EUR"
+    ? `it is booked at the other bank's EUR value, which leaves ${account} off its statement. Never confirm this row beside it: after the owner approves, find the foreign-currency row that the journal registers, invalidate that row, confirm transaction ${tx.id} (the EUR bank's own amount), then delete the foreign-currency row`
+    : "it is already booked: never confirm this row, delete it after the owner approves";
+  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a close EUR amount between ${account} and ${otherAccount} in this direction, and one side is in another currency, so the two banks can state different EUR values: transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer. Compare both bank statements. If it is the same transfer, ${sameTransfer} (importing the statement again may bring a deleted row back: then delete it again). Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
 }
 
 /** One side of an own transfer, as {@link feeDifferingTransferJournals} looks for its booking. */
