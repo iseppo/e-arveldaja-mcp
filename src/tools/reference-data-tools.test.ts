@@ -77,6 +77,16 @@ describe("list_account_dimensions", () => {
 describe("reference-data edit tools", () => {
   beforeEach(() => vi.clearAllMocks());
 
+  it.each([
+    ["create_invoice_series", "createInvoiceSeries", { number_prefix: "27-", number_start_value: 1, term_days: 7, is_active: true, is_default: false }, "list_invoice_series"],
+    ["create_bank_account", "createBankAccount", { account_name_est: "LHV", account_no: "EE000000000000000001" }, "list_bank_accounts"],
+  ])("%s does not report a record that e-arveldaja gave no ID for", async (tool, method, args, find) => {
+    vi.mocked(logAudit).mockClear();
+    const readonly = { ...makeReadonly(), [method]: vi.fn().mockResolvedValue({ code: 200, messages: [] }) };
+    await expect(register(readonly)[tool]!(args)).rejects.toMatchObject({ category: "mutation_indeterminate", message: expect.stringContaining(find) });
+    expect(logAudit).not.toHaveBeenCalled();
+  });
+
   it("update_invoice_info forwards only the set fields and audits the changed keys", async () => {
     const readonly = makeReadonly();
     const handlers = register(readonly);

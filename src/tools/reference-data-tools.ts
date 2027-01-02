@@ -5,6 +5,7 @@ import { toMcpJson } from "../mcp-json.js";
 import { create, readOnly, mutate, destructive } from "../annotations.js";
 import { logAudit } from "../audit-log.js";
 import { desandboxAllStrings } from "../external-text-renderer.js";
+import { requireCreatedId } from "../mutation-outcome.js";
 import { toolError } from "../tool-error.js";
 import { toolResponse } from "../tool-response.js";
 import { lifecycleHandler } from "./crud/lifecycle-handler.js";
@@ -146,6 +147,7 @@ export function registerReferenceDataTools(
   }, { ...create, title: "Create Invoice Series" }, async (rawParams) => {
     const params = desandboxAllStrings(rawParams);
     const result = await api.readonly.createInvoiceSeries(params);
+    requireCreatedId(result, "invoice series", "Look for it with list_invoice_series (same prefix).");
     logAudit({
       tool: "create_invoice_series", action: "CREATED", entity_type: "invoice_series",
       entity_id: result.created_object_id,
@@ -215,6 +217,7 @@ export function registerReferenceDataTools(
   }, { ...create, title: "Create Bank Account" }, async (rawParams) => {
     const params = desandboxAllStrings(rawParams);
     const result = await api.readonly.createBankAccount(params);
+    requireCreatedId(result, "bank account", "Look for it with list_bank_accounts (same account number).");
     logAudit({
       tool: "create_bank_account", action: "CREATED", entity_type: "bank_account",
       entity_id: result.created_object_id,
