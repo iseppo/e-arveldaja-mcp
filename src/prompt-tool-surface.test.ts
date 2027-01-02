@@ -9,6 +9,8 @@ import { promptToolAvailability, PROMPT_REGISTRY } from "./prompt-registry.js";
 import { TOOL_SURFACE_SETUP_INFO } from "./__fixtures__/tool-surface.js";
 import { parseToolPayload } from "./__fixtures__/mcp-response.js";
 import { firstText } from "./__fixtures__/mcp-result.js";
+import { lightyearStatementCsv } from "./__fixtures__/lightyear-rows.js";
+import { twinOrder } from "./__fixtures__/lightyear-twin.js";
 import type { CompactWorkflow } from "./tools/workflow-recommendations.js";
 import type { WorkflowEnvelope } from "./workflow-response.js";
 import { MAXIMUM_VALID_PROMPT_ARGUMENTS } from "../scripts/prompt-surface-files.js";
@@ -250,4 +252,20 @@ describe("profile-specific prompt content", () => {
       }
     }
   });
+});
+
+it("reads a Lightyear statement file without e-arveldaja credentials, and asks for setup before reading activity of a company", async () => {
+  const { server } = await createMcpServer({ configs: [], setupInfo: TOOL_SURFACE_SETUP_INFO, toolExposure: DEFAULT_EXPOSURE, toolProfile: "full", connect: false });
+  const client = new Client({ name: "prompt-surface-test", version: "1.0.0" }), [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const file_path = "base64:csv:" + Buffer.from(lightyearStatementCsv(twinOrder("2026-03-03T10:00:00Z", "Buy", "SAP", 2, 100).rows)).toString("base64");
+  try {
+    for (const name of ["parse_lightyear_statement", "lightyear_portfolio_summary"]) {
+      const result = await client.callTool({ name, arguments: { file_path } });
+      expect(result.isError, `${name}: ${firstText(result)}`).not.toBe(true);
+      expect(firstText(result)).toContain("SAP");
+    }
+    const compared = await client.callTool({ name: "lightyear_portfolio_summary", arguments: { mcp_activity: { activity_ref: "LYA-" + "0".repeat(32) } } });
+    expect(firstText(compared)).toContain("get_setup_instructions");
+  } finally { await client.close(); }
 });
