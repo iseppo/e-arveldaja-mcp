@@ -255,15 +255,15 @@ describe("month_overview with partial data", () => {
       const o = await overviewOf(b);
       expect(listed(o.overdue.receivables, inv.id)).toMatchObject({ open: 120, settled_later: "unknown" });
     });
-  it("adds a draft stored as CREDIT_INVOICE as a sale and subtracts a real credit note", async () => {
+  it.each([-50, 50])("adds a draft stored as CREDIT_INVOICE as a sale and subtracts a real credit note of %i", async net => {
     const b = serviceCompany();
     b.sale(LAST + "-08", 100, 12, { status: "PROJECT", sale_invoice_type: "CREDIT_INVOICE" });
-    b.sale(LAST + "-09", -50, 12, { status: "PROJECT", sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: 1 });
+    b.sale(LAST + "-09", net, 12, { status: "PROJECT", sale_invoice_type: "CREDIT-INVOICE", credit_sale_invoices_id: 1 });
     expect(question(await overviewOf(b), "sale_drafts")).toMatchObject({ count: 2, gross: 60 });
   });
   it("leaves an unpaid overdue invoice without a settlement", async () => {
     const b = serviceCompany();
-    const inv = b.sale(LAST + "-01", 100, 12, { payment_status: "" as SaleInvoice["payment_status"] });
+    const inv = b.sale(LAST + "-01", 100, 12, { payment_status: "" });
     expect(listed((await overviewOf(b)).overdue.receivables, inv.id)).not.toHaveProperty("settled_later");
   });
   it("shows a purchase draft as an open question and not as a cost", async () => {
@@ -899,6 +899,11 @@ describe("cash and operating figures", () => {
     });
     it("still asks when a real receipt carries an exchange gain", async () => {
       expect(await flowOf(b => [b.d(1010, 100), b.c(3100, 99), b.c(8500, 1), b.d(5200, 20), b.c(1020, 20)])).toMatchObject({ mixed: { count: 1, amount: 20 } });
+    });
+    it("still asks when the exchange difference is large against the transfer", async () => {
+      expect(await flowOf(b => [b.d(1010, 500), b.c(3100, 500), b.d(8500, 100), b.c(1020, 100)]))
+        .toMatchObject({ mixed: { count: 1, amount: 100 }, flow: { money_in: 500, money_out: 100, own_transfers: 0 } });
+      expect(await flowOf(b => [b.d(1010, 50), b.c(8500, 50), b.d(8500, 30), b.c(1020, 30)])).toMatchObject({ mixed: { count: 1, amount: 30 } });
     });
     it("asks about an entry that may be either", async () => {
       const postings = (b: B) => [b.d(1010, 500), b.c(3100, 500), b.d(5200, 100), b.c(1020, 100)];

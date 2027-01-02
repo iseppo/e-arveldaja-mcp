@@ -1,5 +1,6 @@
 import { EurValuationError, listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { positiveEurAmount } from "../banking/eur-amount-proof.js";
+import { fxLineLimitCents } from "../banking/reconciliation/fx-settlement.js";
 import { englishName } from "../account-names.js";
 import { resolveFxAccount } from "../account-resolution.js";
 import { payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
@@ -129,8 +130,8 @@ interface CashFlow { opening: number; closing: number; accounts: number[]; note?
   mixed?: { count: number; amount: number } }
 
 /** Own transfers of one entry, in cents. At least what its other accounts cannot explain, at most what
- * can move between different cash accounts. Equal in an ordinary transfer, also with a fee. An exchange
- * difference alone on its side explains nothing: it is no money from or to anybody. */
+ * can move between different cash accounts. Equal in an ordinary transfer, also with a fee. A small
+ * exchange difference alone on its side explains nothing: it is no money from or to anybody. */
 function ownTransfer(j: Journal, cashRows: readonly { place: string; debit: boolean; cents: number }[], cash: ReadonlySet<number>, fxAccount: number) {
   const places = new Map<string, number>();
   const side = { D: 0, C: 0 }, other = { D: 0, C: 0 };
@@ -146,7 +147,9 @@ function ownTransfer(j: Journal, cashRows: readonly { place: string; debit: bool
     other[p.type] += toCents(verifiedPostingEurAmount(p, j));
     if (p.accounts_id !== fxAccount) outside[p.type] = true;
   }
-  const own = Math.min(both, Math.max(0, side.D - (outside.C ? other.C : 0), side.C - (outside.D ? other.D : 0)));
+  const limit = fxLineLimitCents(euros(both));
+  const explained = (type: "D" | "C") => outside[type] || other[type] > limit ? other[type] : 0;
+  const own = Math.min(both, Math.max(0, side.D - explained("C"), side.C - explained("D")));
   return { own, unsure: Math.max(0, Math.min(both, side.D + side.C - Math.max(...places.values())) - own) };
 }
 
