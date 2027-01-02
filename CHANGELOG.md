@@ -2,6 +2,70 @@
 
 ## [Unreleased]
 
+## [0.83.0] - 2027-01-02
+
+<!-- recheck -->
+- **You decide how share purchase fees are booked.** The fee on a purchase goes either into the price of the shares or into expenses. With the micro-enterprise abridged report, where shares are kept at cost, it goes into the price. With a fuller report and listed shares at fair value, it is an expense. Before, it became an expense if nobody said otherwise. Now nothing with a fee is booked until you have answered once, and your answer is remembered. At cost, the fee for exchanging money for one purchase also goes into the price. If it is not clear which purchase the exchange was for, you see why. Say for example: "We file the micro-enterprise abridged report, so add purchase fees to the share's price." The note [Purchase fees on shares](docs/share-purchase-fees.md) has an example.
+
+  You can change the method from a given day, for example: "From 1 January 2027 add purchase fees to the share's price." Entries already booked stay as they are, and the effect on earlier years is not calculated for you. You confirm that it is too small to matter or agreed with your accountant. You are warned if the change falls in the middle of a financial year.
+
+  Details: `book_lightyear_trades` stops with `lightyear_reporting_method` until `reporting_method` is given or saved. The values are `efs_micro_abridged_cost` (into cost) and `efs_fair_value` (into expenses). `reporting_method_change` takes `from`, `first_day`, `reason` and `owner_confirmed`. In dollars, exactly one share purchase must follow the exchange 0 or 1 second later. A data export that contains the saved method cannot be imported into an older version.
+
+<!-- recheck -->
+- **The yearly check tells you if shares are booked in a way your annual report does not allow.** You see which entries are affected, the broker's and exchange fees in them, and the rule with a link. It also asks about entries you made yourself. Say for example: "Check whether our shares are booked the right way for the micro-enterprise abridged report for 2026." Nothing is changed, and the year-end close is not blocked. When an entry does not show what a fee was for, the check says so instead of guessing. Financial years that began before 2024 get no conclusion.
+
+  Details: `share_method` in the worksheet of `generate_annual_report_data`, in `annual_review` and in `prepare_year_end_close`, with the status `compatible`, `conflict` or `needs_answer`.
+
+- **See which parts and notes your annual report must contain.** Choose the report type (micro, small or full). The assistant then lists what is compulsory, what is needed only if the company has such an item, such as a loan to a board member, and what is not on the compulsory list. It shows what the books reveal and asks about what they cannot show, such as guarantees. It also explains the two-year rule: one year over the size limits does not change your category, a second year in a row does. A micro company no longer gets a request for a management report just because it files a longer report. If its net assets are too low, the assistant still asks for one. Say for example: "Which notes does our annual report for 2026 need?"
+
+  This covers ordinary Estonian private limited companies (OÜ) outside a group, for financial years that began in 2024 or later. The lists are minimums, and for a full report only the main notes are listed. Years ending in 2027 or later are not checked against the size limits yet.
+
+  Details: `generate_annual_report_data` with `worksheet` returns `report_contents`, with `category_rule_et` when the two-year rule matters. Rows in `questions` have `level` (replaces `basis`), `rule` and, for conditional notes, `seen_in_books`. `worksheet.notes` accepts eight more topics. Available on the standard and full profiles. Accounting Act § 2 (6) and § 14 (1¹).
+
+<!-- recheck -->
+- **The rest of a partly paid purchase invoice can be settled with the next bank payment.** The open amount is worked out from the bank payments already linked to the invoice. A larger payment is refused and you see how much is open. You approve each such payment yourself; automatic reconciliation never makes it. If the same amount was already booked from that account within 7 days, the assistant stops and names the other payment or entry. If your bank statement shows two separate payments, you can approve an entry made by hand and go on. Say for example: "Confirm this bank payment as the rest of the supplier's invoice."
+
+  This works only for purchase invoices in euros. Sales invoices, other currencies and invoices with a credit note, a settlement, a cash payment or an unproven earlier payment still go through e-arveldaja's web interface. A credit booked by hand on the payables account is not seen, so check the supplier's balance. Two payments confirmed at the same moment are checked one after the other only within one running server. Do not confirm payments of one invoice from two assistants at once.
+
+  Details: `confirm_transaction` with a `purchase_invoices` row, on the standard and full profiles. Refusals are `possible_duplicate_payment` (another bank transaction) and `possible_duplicate_posting` (an entry, with `conflicting_journal_ids`, released by `acknowledged_duplicate_journal_ids` after your approval). `material_read_unavailable` names what could not be read and the next step. (#69)
+
+- **Equal transfers between your own accounts are no longer confused.** A second transfer of the same amount was reported as already booked, even when it was not. It is now shown for review and you can confirm it. When several bookings could match a waiting row, the assistant no longer offers to delete the row. It asks you to count the equal transfers on both bank statements. A transfer booked by hand after the preview is not booked again. This protection against booking at the same moment works within one running server.
+
+  Details: a possible booking up to 7 days away is named. Reconciliation stops and asks for a new preview if the books changed. After a transfer where the incoming row was kept, the result names the confirmed row.
+
+- **A currency exchange between your own accounts is not booked twice.** This could happen when the two banks gave different euro values. Both rows now go to review. If the exchange is already booked from the foreign-currency row, the advice is to replace that booking with the euro row, so that your euro account matches its statement.
+
+  Details: with the strict duplicate setting, nothing is booked until the other currency can be checked. A foreign-currency invoice without a EUR total is compared with bank postings at its own rate.
+
+- **Invoices with VAT-free rows are no longer held by mistake.** A correct draft made from a PDF was stopped, because e-arveldaja returns the VAT fields of such rows empty.
+
+  Details: empty VAT fields on a VAT-free purchase row are accepted when the saved draft is read back. (#68)
+
+- **The annual report and cash flow statement ask instead of guessing.** If the year's result was already booked by hand in another way, the assistant names that entry and does not propose it again. A payment for equipment booked without its invoice is left for review instead of counting as operating cash flow. Unpaid invoices no longer show as "unknown". Related-party purchases without a net amount are worked out where possible, and otherwise the total is marked incomplete. The micro-company exemption waits until documents that could change total assets are confirmed.
+
+  Details: an entry that closes another year should be numbered `YEC-RESULT-<year>`. A wrong "Current year profit account" rule is refused. Registered entries without rows are named and stop closing proposals. Stated service periods are checked on all of the year's entries. One-cent rounding differences in stock and currency values are fixed.
+
+- **The monthly overview and invoice balances are more accurate.** Cash sales and purchases in one entry are shown in full, not as a transfer. A Lightyear currency revaluation is no longer shown as money received. Asset sale clearing no longer changes the operating result. Invoices settled in the books but still unpaid in e-arveldaja are now reported, except those closed by a write-off. The VAT registration check names a sales invoice without an amount instead of saying "ok".
+
+  Details: an unconfirmed cash-paid invoice makes the cash figures provisional. Payment splits are read fresh after a payment is confirmed again, so the first report after the update reads the payments once more. Sales invoices stored with the wrong type `CREDIT_INVOICE` count as the ordinary sales e-arveldaja booked. Real credit notes still reduce the totals.
+
+- **Long lists are read again if they change while being read.** If someone deleted or confirmed an entry at that moment, another entry could be missing from the result. Two assistants open for the same company now also see each other's saved bank statement checks and balances.
+
+  Details: the list is read again when the change is noticed. On a busy computer, the limit of requests per minute now holds.
+
+- **Sales invoices for new customers and private persons.** If a new company's registry code is missing, the preview asks for it before you approve, not afterwards. A private person needs no code. Say for example: "Make a sales invoice to Mari Maasikas, a private person."
+
+  Details: `is_physical_entity: true` in the customer's data.
+
+<!-- recheck -->
+- **Lightyear bookkeeping catches more mistakes.** A trade already booked is not offered again when the CSV file and Lightyear write the ticker differently, such as SAP.DE and SAP. A possible share split is noticed before a sale also after you switch from the CSV file to Lightyear itself. A trade once booked to an income or expense account is no longer accepted as correct. If you confirm your own month-end dollar valuation, you are told when it differs from the European Central Bank rate.
+
+  Details: the month and year comparison has `usd_residual_eur_cents` for euros left from an earlier zero dollar balance, and names movements of the earlier period that settled in this one. It also works after a change from FIFO to weighted average cost. The closed-period review accepts purchases booked by these tools and withheld tax booked as a receivable. A company can return to FIFO when the position comes from one purchase. A reverse split is accepted when the shares still held divide exactly. A statement file can be read before e-arveldaja is connected.
+
+- **Smaller fixes.** If e-arveldaja accepts a new record without giving its number, the assistant says the result is unknown and where to check. A document upload repeated after a lost connection does not overwrite someone else's file. Importing company data shows a conflicting supplier rule and lets you decide. The receipt approval says which receipts will be left for review.
+
+  Details: a damaged VAT start date is refused. Two rules for the same supplier and category in one import file are both left out and named. An export is refused while the company cannot be identified. Filtering an old activity log stays with the chosen log.
+
 ## [0.82.1] - 2027-01-01
 
 - **Instructions in English now use e-arveldaja's own English names.** Before, English answers sent you to Estonian menus such as "Personal → Väljamaksete arvestus", even if you use e-arveldaja in English. Now you see "Personnel → Salary calculation" first, with the Estonian name in brackets. The README, this changelog and the English web pages use the English names too.

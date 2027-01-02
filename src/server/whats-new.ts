@@ -4,19 +4,19 @@ import { RESPONSE_BUDGETS } from "../response-budget.js";
 
 // Keep editorial highlights in the installed package. Never fetch instructions
 // or marketing copy during initialization or an accounting call.
-const version = "0.82.1";
+const version = "0.83.0";
 const news = {
   year: {
-    et: "Profiilides standard ja full saad koostada raamatupidajale aastaaruande võrdluse koos selgituste, tõendiviidete ja lahtiste küsimustega.",
-    en: "On standard and full profiles, prepare an annual report handover for your accountant with explanations, evidence references and open questions.",
+    et: "Profiilides standard ja full näed, millised osad ja lisad peavad sinu aastaaruandes olema. Assistent selgitab ka, mida tähendab üks aasta üle piirmäärade.",
+    en: "On standard and full profiles, see which parts and notes your annual report must contain, and what one year over the size limits means.",
   },
   month: {
-    et: "Küsi juhi kuuülevaadet: kuu tulemus, raha liikumine, tähtaja ületanud arved ja ebatavaliselt suured kulud ühes vastuses. Näed ka, mis võib neid arve veel muuta.",
-    en: "Ask for a monthly overview for the manager: result, money in and out, overdue invoices and unusually high costs in one answer. It also shows what may still change the figures.",
+    et: "Teist sama suurt ülekannet oma kontode vahel ei peeta enam kohe korduseks. Vaata see üle ja kinnita ise.",
+    en: "A second equal transfer between your own accounts is no longer treated as a repeat straight away. Review it and confirm it yourself.",
   },
   forms: {
-    et: "Profiilides standard ja full näed enne võrdlust, millistele aruanderidadele eelmise aasta tabeli summad paigutuvad.",
-    en: "On standard and full profiles, preview how the previous year’s spreadsheet figures map to report rows before comparing years.",
+    et: "Kui ettevõttel on aktsiaid, näed profiilides standard ja full, kas nende ostutasud on kirjendatud nii, nagu valitud aastaaruanne nõuab.",
+    en: "If the company holds shares, standard and full profiles show whether purchase fees are booked the way the chosen annual report requires.",
   },
 };
 
