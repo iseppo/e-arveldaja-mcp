@@ -259,8 +259,8 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
       for (const fee of loose) if (planned.has(fee.conversion.reference)) {
         // Reconciled lots hold the fee unless the lot of this purchase shows its own value only.
         const { purchase, conversion, cents } = fee, lot = opening!.lots.find(({ reference }) => reference === purchase.reference);
-        const isInLots = purchase.date <= opening!.as_of && !(lot && Number(lot.quantity) === purchase.quantity && lot.carrying_cents === debitOf(purchase));
-        if (!isInLots && replayPositions({ ...params, exchangeFeeOf: trade => trade === purchase ? cents : exchangeFeeOf(trade) }).gap >= positions.gap) continue;
+        const isInLots = purchase.date <= opening!.as_of && !(lot && Number(lot.quantity) === purchase.quantity && lot.carrying_cents === fees.debitOf(purchase));
+        if (!isInLots && replayPositions({ ...params, exchangeFeeOf: trade => trade === purchase ? cents : fees.exchangeFeeOf(trade) }).gap >= positions.gap) continue;
         fee.unknown = `The cost of ${wrap(purchase.reference)} has already counted the fee of exchange ${wrap(conversion.reference)} (${(cents / 100).toFixed(2)} EUR), but the entry of that exchange is not there. ` +
           "Restore the original entry. If it cannot be restored, book the same entry by hand, with the fee on the investment account, and answer own_entries.";
         held.set(conversion.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: fee.unknown });
