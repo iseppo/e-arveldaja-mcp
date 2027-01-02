@@ -3,7 +3,7 @@ import { dayBefore } from "../financial-period.js";
 import { isStrictDate } from "../strict-date.js";
 import { evidenceDigest, type ClosedPeriodProof } from "./account-facts.js";
 import { checkCashJournals, checkFundOffsets, closedCashDifferences } from "./closed-cash.js";
-import { checkLink, checkOffset, checkSurvivingPurchase, closedLedger, fundAggregate, isTransfer, statementIdentities, type ClosedEntry, type ClosedLedgerContext } from "./closed-ledger.js";
+import { checkLink, checkOffset, checkSurvivingPurchase, closedLedger, exchangeFeeEntries, fundAggregate, isTransfer, statementIdentities, type ClosedEntry, type ClosedLedgerContext } from "./closed-ledger.js";
 import { unrelatedInvestments } from "./closed-period.js";
 import { CostBasisError, holdingsSchema, lotsDigest } from "./cost-basis.js";
 import { refuseUnexplainedSplit, withSplits } from "./cost-comparison.js";
@@ -111,17 +111,22 @@ function assignments(input: Proposal, context: Context, entries: Entries, offset
     if (fundAggregate(entry) && entry.document && links.get(entry.document)?.document !== entry.document)
       throw new CostBasisError("Identify the separate order sharing the combined cash-fund number on journal " + id + ".");
   }
+  const exchangeFees = exchangeFeeEntries(context, entries.values());
+  for (const { id } of exchangeFees.values()) {
+    if (used.has(id)) throw new CostBasisError("Use the exchange fee before a purchase only as its cost. Check journal " + id + ".");
+    used.add(id);
+  }
   for (const entry of entries.values()) if (entry.investment && !used.has(entry.id))
     throw new CostBasisError("Identify every investment posting. Check journal " + entry.id + ".");
   for (const group of input.offsets) checkFundOffsets(context.rows, group.journal_ids.map(id => entries.get(id)!));
   const transfer_count = checkCashJournals(context, entries.values(), links, numbers, offsets);
-  return { documents, numbers, links, missing, transfer_count };
+  return { documents, numbers, links, missing, exchangeFees, transfer_count };
 }
 
-/** Replay every order with the registered purchase debits. A sale never takes
+/** Replay every order with the registered purchase debits and exchange fees. A sale never takes
  * its cost from the original sale journal, even if the ending total agrees. */
 function recordedFifo(input: Proposal, context: Context, assigned: ReturnType<typeof assignments>) {
-  const { positions } = input, { documents, numbers, links, missing } = assigned;
+  const { positions } = input, { documents, numbers, links, missing, exchangeFees } = assigned;
   const history = historicalOrders(positions, context);
   const adjusted = withSplits(history.orders, history.throughClose);
   refuseUnexplainedSplit(adjusted, new Map(history.orders.map(row => [row.row_index, row])),
@@ -134,6 +139,7 @@ function recordedFifo(input: Proposal, context: Context, assigned: ReturnType<ty
     planned: new Set(rows.keys()), held: new Map(),
     opening: { as_of: dayBefore(HISTORY_FROM), method: "fifo", reconciliation_id: positions.cost_basis.reconciliation_id, lots: [] },
     debitOf: trade => links.get(numbers.get(trade.reference)!)?.investment,
+    exchangeFeeOf: trade => exchangeFees.get(trade.reference)?.investment ?? 0,
   });
   if (replay.open || orders.length !== history.orders.length)
     throw new CostBasisError("Cannot replay all FIFO trades. Check original order times, splits, fees and registered purchase debits.");
@@ -151,7 +157,7 @@ function recordedFifo(input: Proposal, context: Context, assigned: ReturnType<ty
   }
   const closing = replay.lots.map(lot => {
     const doc = numbers.get(lot.reference)!;
-    checkSurvivingPurchase(documents.get(doc)!, doc, links.get(doc)!);
+    checkSurvivingPurchase(context, documents.get(doc)!, doc, links.get(doc)!);
     return { ...lot, reference: doc };
   });
   const verified = checkedOpening(positions, history, closing);

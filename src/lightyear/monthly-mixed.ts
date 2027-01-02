@@ -13,7 +13,7 @@ import type { LightyearActivity } from "./mcp-activity.js";
 import { MONTH_NUMBER, monthReference } from "./movement-key.js";
 import type { LyPosting } from "./projection-types.js";
 import type { Run } from "./run.js";
-import type { TradeCommand, TradesProjection } from "./trade-projection.js";
+import { purchaseFees, type TradeCommand, type TradesProjection } from "./trade-projection.js";
 
 export const monthlyMixedSchema = z.object({
   month: z.string().regex(/^\d{4}-\d{2}$/),
@@ -93,7 +93,7 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   if (`${month}-01` <= run.since) {
     const review = run.start.historical_review;
     // openRun already checked the full ledger, lots and original activity digest.
-    if (run.since >= date || !review?.closed_period || review.as_of !== run.since || review.reporting_method !== reporting_method ||
+    if (run.since >= date || !review?.closed_period || review.as_of !== run.since ||
         !activity || activity.cached || !activity.reconciled || !activity.evidence.eligible_for_mixed_draft ||
         activity.period.from !== month + "-01" || activity.period.to !== date || activity.evidence.account_digest !== review.account_digest ||
         run.startIssue || run.odd.length || run.outdated.length ||
@@ -122,8 +122,11 @@ export function groupMonth(projection: TradesProjection, options: unknown, run: 
   const evidence = monthlyEvidence(projection.commands, run.rows, account, month, reporting_method);
   if (typeof evidence === "string") return evidence;
   const { reference, postings, rows, details_sha256, sells, gains_method, title } = evidence;
+  const inCost = reporting_method === "efs_micro_abridged_cost", goesTo = inCost ? "share_cost" : "expenses";
+  // The fee of an exchange that an earlier entry left in expenses is not in the cost of this month's purchase.
+  const fee = (kind: "order_fee" | "exchange_fee") => projection.commands.reduce((sum, { resultRow: { purchase_fees } }) => sum + (purchase_fees?.[`${kind}_to`] === goesTo ? Math.round((purchase_fees[`${kind}_eur`] ?? 0) * 100) : 0), 0) / 100;
   const count = (type: string) => rows.filter(row => row.type === type).length;
-  const summary = { month, lightyear_account: account, reporting_method, reconciliation_id: parsed.data.reconciliation_id, buys: count("Buy"), sells: count("Sell"), conversions: count("Conversion"), details_sha256 };
+  const summary = { month, lightyear_account: account, reporting_method, reconciliation_id: parsed.data.reconciliation_id, buys: count("Buy"), sells: count("Sell"), conversions: count("Conversion"), ...purchaseFees(fee("order_fee"), inCost, fee("exchange_fee"), inCost), details_sha256 };
   const command: TradeCommand = {
     ...(gains_method ? { gains_method } : {}),
     // Only cash funds sold at par: nothing in the month shows a cost method.

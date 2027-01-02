@@ -433,8 +433,17 @@ describe("book_lightyear_fx_revaluation (C5)", () => {
       expect(dry.payload).toMatchObject({ status: "would_store_opening", usd_amount: 100, target_eur: 89, replay: { usd_cents: 10000, cash_cents: 4000, fund_units_cents: 6000 } });
       expect(dry.payload.note).toContain("never book a movement dated up to 2026-09-30");
       expect(exec.payload.status).toBe("opening_stored");
-      expect(factsOf("start")).toMatchObject([{ as_of: "2026-09-30", usd_cents: 10000, eur_cents: 8900, rate: "1.1236" }]);
+      expect(factsOf("start")).toMatchObject([{ as_of: "2026-09-30", usd_cents: 10000, usd_cash_cents: 4000, eur_cents: 8900, rate: "1.1236" }]);
       expect(env.create).not.toHaveBeenCalled();
+    });
+
+    it.each([[7000, 1000], [undefined, undefined]])("carries the proven USD cash of %s cents to a later start", async (usd_cash_cents, later) => {
+      mockedReadFileCapped.mockResolvedValue(Buffer.from(statement([["10/10/2026 10:00:00", "OR-TESTSWEEP9", "ICSUSSDP", "IE00B44QSF52", "Buy", "60", "USD", "1", "60.00", "0", "0", "60.00", "0"]]), "utf8"));
+      const env = setup({ pool: [{ ...opening(10000, 8900, "1.1236"), ...(usd_cash_cents === undefined ? {} : { usd_cash_cents }) }], journals: [] });
+      const { exec } = await env.book({ mode: "opening", as_of: "2026-10-15", expected_usd_holding: 100 });
+      expect(exec.payload.status, JSON.stringify(exec.payload)).toBe("opening_stored");
+      const [start] = factsOf("start");
+      expect([start!.as_of, start!.usd_cents, start!.usd_cash_cents]).toEqual(["2026-10-15", 10000, later]);
     });
 
     const brokerJournal = (id: number, date: string, cents: number, registered = true): Journal => ({

@@ -3,20 +3,20 @@
 ## Read-only Lightyear review
 
 Verify company, account and period. Ask if ambiguous.
-- Connected: use authorised listAccounts, balances by currency and paged listActivity. Compare via `lightyear_portfolio_summary` with verified opening figures and accounts. Use `simulate_month` or `simulate_year` (full fiscal year, prior-day lots and USD balances, one method, before revaluation). For a long first year ask for the start and pass simulate_year.period_start. Reconcile opening_settlements against the prior period. For reviewed shared balances read from 2020-01-01. Only independent later bank entries for other holdings belong in `simulate_month.unrelated_journal_ids` (up to 50) or `simulate_year.unrelated_journal_ids` (up to 500). Show deficits as `needs_review` with raw balance. If disconnected, offer [Lightyear’s setup guide](https://lightyear.com/docs/mcp/connect). Owner grants read access separately.
+- Connected: use authorised listAccounts, balances by currency and paged listActivity. Compare via `lightyear_portfolio_summary` with verified opening figures and accounts. This needs an e-arveldaja connection. Without one, report only what Lightyear shows. Use `simulate_month` or `simulate_year` (full fiscal year, prior-day lots and USD balances, one method, before revaluation). For a long first year ask for the start and pass simulate_year.period_start. Reconcile opening_settlements against the prior period. For reviewed shared balances read from 2020-01-01. Only independent later bank entries for other holdings belong in `simulate_month.unrelated_journal_ids` (up to 50) or `simulate_year.unrelated_journal_ids` (up to 500). Show deficits as `needs_review` with raw balance. If disconnected, offer [Lightyear’s setup guide](https://lightyear.com/docs/mcp/connect). Owner grants read access separately.
 - CSV: offline, read only the authorised local file. Otherwise `parse_lightyear_statement` may query ECB and ledger.
 
-Report coverage and gaps. No closed month or ledger required. Never place orders or change the account. Stop before booking.
+Report coverage and gaps. No closed month required. Never place orders or change the account. Stop before booking.
 
 ## Booking frequency: ask once
 
 Check `bookable.history` in `parse_lightyear_statement` using `lightyear_account` or the original CSV name. If unset, ask the owner once. Save `per_trade` for immediate detail or `monthly` for frequent trades with `save_lightyear_booking_frequency`, `effective_from` at month start and `broker_account`. Both support CSV and MCP. Income stays separate.
 
-Earlier entries stay. A partly booked month is finished with its old frequency. For a mid-month start, unless Step 4 allows grouping, set `per_trade` from that month’s first day and `monthly` from the next. Book remaining trades individually from a reading ending at month-end (CSV requires owner-confirmed `statement_exported_on`). The first MCP sale needs a one-time opening-holdings reconciliation. Fee policy changes are best started at the start of a financial year. Cost method changes require that boundary. Never offer to rebook months in a closed or locked period. Rebook open months only if the owner explicitly asks and prior entries have been deleted.
+Earlier entries stay. A partly booked month is finished with its old frequency. For a mid-month start, unless Step 4 allows grouping, set `per_trade` from that month’s first day and `monthly` from the next. Book remaining trades individually from a reading ending at month-end (CSV requires owner-confirmed `statement_exported_on`). The first MCP sale needs a one-time opening-holdings reconciliation. Purchase fee changes are best started at the start of a financial year. Cost method changes require that boundary. Never offer to rebook months in a closed or locked period. Rebook open months only if the owner explicitly asks and prior entries have been deleted.
 
 **Start line: confirmed once by the owner.** Set it per Lightyear account and broker account or dimension, including after a 0.64 upgrade. Preview USD and EUR at the date suggested by `lightyear_start_missing` with `book_lightyear_fx_revaluation` in `mode: "opening"` (Step 7). The tools book only later movements.
 
-**One name per movement.** The source can change at any time except after a `closed_period` opening. CSV and MCP share references. Journal numbers include a digest of date and balance-sheet postings. On 7 April, data is complete through 31 March. Start by the inbox `read_from` or earlier `lightyear_reading_start`. Show all `warnings`, including late, changed, repeated and open movements outside the period.
+**One name per movement.** The source can change at any time except after a `closed_period` opening. CSV and MCP share references if tickers match. Journal numbers include a digest of date and balance-sheet postings. On 7 April, data is complete through 31 March. Start by the inbox `read_from` or earlier `lightyear_reading_start`. Show all `warnings`, including late, changed, repeated and open movements outside the period.
 
 **Hand entries.** Show each `lightyear_own_entry` in `needs_decision` with possible movements and existing, changed or copied journals. Treat `adds_up` as a hint. Ask the owner what each books. Pass exact `own_entries: [{ journal_id, question_id, books: [references] }]`. Several entries can cover a movement. Use `books: []` to exclude unrelated entries or summaries wholly in the start until changed, even drafts. Wait for settlement. Execute the reviewed plan to save answers. Recheck changed evidence before booking.
 
@@ -126,7 +126,7 @@ Use decimal points and optional US thousands separators. Request a corrected exp
 
 Call `parse_lightyear_capital_gains { "file_path": "<capital_gains_path>" }` or use `file_ref`. If filename-based `method` is null, ask which export method the owner chose. Pass `capital_gains_method` when booking. Never guess.
 - Use gains-file costs only if they match the books and purchase fees are expensed. Otherwise reconcile the affected holdings.
-- Name-resolved defaults are **gain → 8330** "Income from stocks and shares" (Estonian: "Tulu aktsiatelt ja osadelt") and **loss and expensed Buy/Sell fees → 8335** "Expense from stocks and shares" (Estonian: "Kulu aktsiatelt ja osadelt"). Override via `gain_loss_account`, `loss_account` or `fee_account`. Verify `fee_policy`. Monthly cost-method purchases capitalise direct fees.
+- Name-resolved defaults are **gain → 8330** "Income from stocks and shares" (Estonian: "Tulu aktsiatelt ja osadelt") and **loss and expensed Buy/Sell fees → 8335** "Expense from stocks and shares" (Estonian: "Kulu aktsiatelt ja osadelt"). Override via `gain_loss_account`, `loss_account` or `fee_account`. Purchase fees: see Step 4. Verify `fee_policy`.
 
 ### Step 3: Preview analytical weighted-average-cost (WAC) estimate
 
@@ -136,10 +136,13 @@ Call `lightyear_portfolio_summary` with the account statement's `file_path` or m
 
 ### Step 4: Preview trades
 
-Check the company's reporting framework, report format and investment policy first. Use the company's own approved rules and ask only for missing facts. Do not infer the method from its size, VAT status or broker. Explain why the purchase fee matters. For a €1,000 listed equity purchase with a €5 transaction fee, cash falls by €1,005 under either method.
+Ask which annual report the company files. That decides where purchase fees go under the Estonian financial reporting standard, not size, VAT status or broker. An earlier wrong booking does not set the method. Example: €1,000 of listed shares and a €5 fee.
 
-- Under the Estonian financial reporting standard (EFS), a micro-enterprise using the micro abridged annual report records €1,005 at cost and reviews impairment. Select `efs_micro_abridged_cost` explicitly. For sales, use reconciled `cost_basis` including capitalised fees and impairment. Resolve any held USD sale before dependent entries.
-- For EFS equities measured at fair value, record €1,000 in investments and €5 in expenses. Select `efs_fair_value`. Check the reporting-date valuation separately. A micro-enterprise using another report format can also follow this method when applicable. Stop for review if the framework, instrument or applicable method is uncertain.
+- **Micro-enterprise abridged report** (Estonian: mikroettevõtja lühendatud aastaaruanne): `efs_micro_abridged_cost`. Shares stay at cost, even listed ones: €1,005. Review impairment. Sales need reconciled `cost_basis` with capitalised fees.
+- **Small-enterprise abridged or full report, listed shares**: `efs_fair_value`. €1,000 in investments, €5 in expenses. Check the reporting-date valuation separately. Stop for review of IFRS, unlisted shares or other instruments.
+- **Exchange fee** follows the order fee if made for one purchase (USD: the only share purchase 0–1 s later, pro rata if more was exchanged). Otherwise an expense. Show `purchase_fees`, `conversion_fee` and its warnings.
+
+Show `purchase_fee_method`. The choice is saved with the first approved plan using it, or an opening with positions. Omit `reporting_method` afterwards. If none is saved, ask the owner. To change it on the owner's decision, add `reporting_method_change` with `from`, `first_day`, the owner's `reason` and `owner_confirmed: true`. Earlier entries and lots stay unchanged. The owner confirms that this is immaterial or agreed with the accountant. Later sales need `cost_basis`, not the gains file.
 
 **Switching frequency.** Follow the month-boundary rules above. Keep dated orders with each monthly journal. Check deadlines and company procedures. Never offer one annual journal.
 
@@ -162,7 +165,7 @@ For gains-file changes first allow 14 days’ overlap or as requested (minimum 7
 
 Continue on other accounts and later periods with reconciled lots under the new method. Omit `method_change`. Known lots need no new start solely for a method change. Switching back follows the same rules.
 
-**One monthly journal.** For a full month after the start use `monthly_mixed` with `month`, `reconciliation_id`, `complete_statement_confirmed: true` and `balances_and_fees_reconciled: true` after verification. Supply `lightyear_account` and `reporting_method`. Omit ticker filters. Income, transfers and cash sweeps remain separate. Never group a partly booked or disputed month. Check existing monthly journals for the same Lightyear code or broker account and dimension, even drafts or changed timestamps. Stop on a possible duplicate even if every movement key changed.
+**One monthly journal.** For a full month after the start use `monthly_mixed` with `month`, `reconciliation_id`, `complete_statement_confirmed: true` and `balances_and_fees_reconciled: true` after verification. Supply `lightyear_account`. Omit ticker filters. Income, transfers and cash sweeps remain separate. Never group a partly booked or disputed month. Check existing monthly journals for the same Lightyear code or broker account and dimension, even drafts or changed timestamps. Stop on a possible duplicate even if every movement key changed.
 
 The mid-month exception requires a saved `closed_period` opening before month-end and fresh, reconciled, eligible MCP history for the whole month. Verify every earlier day of the month through the opening. Transfers may precede it. No conversions or securities trades qualify. Allow only identified cash fund sweeps at par in the matching currency without tax or fees. Check transfers separately. If proof fails, follow the per-trade rule above.
 
@@ -176,7 +179,7 @@ Call `book_lightyear_trades` with `mcp_activity` or the account statement's `fil
 - Map supplied trade fees to `"fee_account": <trade_fee_account>` or omit for default 8335. Never pass either workflow fee argument by its original name or use distribution fees here.
 - Present trades that would be booked, skipped entries, duplicate-detection basis, and warnings.
 - Pool USD cash and `ICSUSSDP` at average EUR cost. Book USD rows individually in time order. Never pair purchases with conversions. For `ecb_rate_day_missing` hold the trade and later USD spending. Retry later without guessing.
-  - EUR→USD costs the EUR exchanged before fees. Journal only the fee (`fee_account` against broker). Otherwise `no_entry_needed`.
+  - EUR→USD costs the EUR exchanged before fees. Journal only the fee (`fee_account` or investment against broker). Otherwise `no_entry_needed`.
   - Value USD purchases at trade-day ECB. Post the difference from average carrying cost to `fx_account` (default **8500** "Profit (loss) from exchange rate differences" (Estonian: "Kasum/kahjum valuutakursi muutustest")).
   - USD sale result equals trade-day ECB value less carrying amount. Broker costs require exact gains date, time, ticker and quantity or `pool_sell_gains_unmatched`.
   - USD→EUR realised FX equals EUR received before fees less average carrying cost. Show fees separately. No journal if both zero.

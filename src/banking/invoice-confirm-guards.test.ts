@@ -437,7 +437,8 @@ describe("a further payment on a partly paid purchase invoice", () => {
     const next = await p.pay(10);
     p.answer(`/transactions/${p.first}`, () => { throw new Error("read failed"); });
     for (const extra of [{}, { clients_id: 8 }]) {
-      expect((await p.w.confirm(next, p.link(10), extra)).payload).toMatchObject({ changed_fields: ["material_read_unavailable"], mutation_occurred: false });
+      expect((await p.w.confirm(next, p.link(10), extra)).payload).toMatchObject({ changed_fields: ["material_read_unavailable"], mutation_occurred: false,
+        error: expect.stringContaining(`transaction ${p.first}`), next_action: expect.stringMatching(/e-arveldaja web interface/) });
     }
     expect(p.patch).not.toHaveBeenCalled();
   });
@@ -509,6 +510,106 @@ describe("a further payment on a partly paid purchase invoice", () => {
     expect(results.map(result => result.isError).sort()).toEqual([false, true]);
     expect(results.find(result => result.isError)!.payload).toMatchObject(refused);
     expect(registered(p)).toBe(1);
+  });
+
+  /** A second invoice of 100 EUR, with 20 EUR paid. */
+  async function secondPartlyPaid(p: Awaited<ReturnType<typeof partlyPaid>>) {
+    const other = await p.w.purchase("P-2", 100);
+    expect((await p.w.confirm(await p.pay(20, { description: marked(20, "2026-03-12", "REF-20") }), [purchaseRow(other, 20)])).isError).toBe(false);
+    p.patch.mockClear();
+    return other;
+  }
+
+  it.each([["", {}], [" with a client to write", { clients_id: 8 }]] as [string, Json][])(
+    "books only one of two equal same-day rows confirmed at once to two partly paid invoices%s", async (_label, extra) => {
+      const p = await partlyPaid();
+      const other = await secondPartlyPaid(p);
+      const rows = [await p.pay(30, { date: "2026-03-20" }), await p.pay(30, { date: "2026-03-20" })];
+      const results = await Promise.all([p.w.confirm(rows[0]!, p.link(30), extra), p.w.confirm(rows[1]!, [purchaseRow(other, 30)])]);
+      expect(results.map(result => result.isError).sort()).toEqual([false, true]);
+      expect(results.find(result => result.isError)!.payload).toMatchObject({ changed_fields: ["possible_duplicate_payment"], mutation_occurred: false });
+      expect(registered(p)).toBe(1);
+    });
+
+  it("books an equal same-day row only once when the other goes to the payables account at the same time", async () => {
+    const p = await partlyPaid();
+    const rows = [await p.pay(30, { date: "2026-03-20", clients_id: 8 }), await p.pay(30, { date: "2026-03-20" })];
+    const results = await Promise.all([p.w.confirm(rows[0]!, [{ related_table: "accounts", related_id: 2310, amount: 30 }], { clients_id: 8 }), p.w.confirm(rows[1]!, p.link(30))]);
+    expect(results.map(result => result.isError)).toEqual([false, true]);
+    expect(registered(p)).toBe(1);
+  });
+
+  /** A registered hand-made entry: D 2310 / C 1020 on the bank's dimension. */
+  async function manualPayment(p: Awaited<ReturnType<typeof partlyPaid>>, amount: number, date: string, extra: Json = {}) {
+    const id = (await p.w.api.journals.create({ effective_date: date, clients_id: 8, title: "Payment by hand", cl_currencies_id: "EUR", ...extra,
+      postings: [{ accounts_id: 2310, type: "D", amount }, { accounts_id: 1020, accounts_dimensions_id: 7, type: "C", amount }] } as never)).created_object_id!;
+    await p.w.api.journals.confirm(id);
+    p.patch.mockClear();
+    return id;
+  }
+
+  it("refuses a payment already booked by a manual journal, until the owner says it is another one", async () => {
+    const p = await partlyPaid();
+    const journal = await manualPayment(p, 60, "2026-03-20");
+    const next = await p.pay(60, { date: "2026-03-20" });
+    for (const extra of [{}, { clients_id: 8 }, { acknowledged_duplicate_journal_ids: [journal + 999] }]) {
+      const { isError, payload } = await p.w.confirm(next, p.link(60), extra);
+      expect(isError).toBe(true);
+      expect(payload).toMatchObject({ changed_fields: ["possible_duplicate_posting"], conflicting_journal_ids: [journal], mutation_occurred: false,
+        error: expect.stringContaining(`journal ${journal}`), next_action: expect.stringContaining(`acknowledged_duplicate_journal_ids: [${journal}]`) });
+    }
+    expect(p.patch).not.toHaveBeenCalled();
+    const { isError, payload } = await p.w.confirm(next, p.link(60), { acknowledged_duplicate_journal_ids: [journal] });
+    expect(isError).toBe(false);
+    expect(payload).toMatchObject({ acknowledged_duplicate_journal_ids: [journal] });
+    expect((await p.w.api.purchaseInvoices.get(p.invoice)).payment_status).toBe("PAID");
+  });
+
+  it("sees a manual journal made or removed in the web interface since the last read", async () => {
+    const p = await partlyPaid();
+    const { client } = p.w.ledger;
+    const days = { start_date: "2026-03-13", end_date: "2026-03-27" };
+    const next = await p.pay(60, { date: "2026-03-20" });
+    await p.w.api.journals.listAllWithPostings(days);
+    // Straight to the server, so nothing here drops the cached list.
+    const journal = (await client.post<{ created_object_id: number }>("/journals", { effective_date: "2026-03-20", clients_id: 8, title: "Payment by hand", cl_currencies_id: "EUR",
+      postings: [{ accounts_id: 2310, type: "D", amount: 60 }, { accounts_id: 1020, accounts_dimensions_id: 7, type: "C", amount: 60 }] })).created_object_id;
+    await client.patch(`/journals/${journal}/register`, {});
+    p.patch.mockClear();
+    const held = await p.w.confirm(next, p.link(60));
+    expect(held.payload).toMatchObject({ changed_fields: ["possible_duplicate_posting"], conflicting_journal_ids: [journal] });
+    expect(registered(p)).toBe(0);
+    await client.patch(`/journals/${journal}/invalidate`, {});
+    await client.delete(`/journals/${journal}`);
+    expect((await p.w.confirm(next, p.link(60))).isError).toBe(false);
+  });
+
+  it.each([
+    ["of another amount", 59.99, "2026-03-20", {}],
+    ["more than a week away", 60, "2026-03-28", {}],
+  ] as [string, number, string, Json][])("does not hold a payment for a manual journal %s", async (_label, amount, date, extra) => {
+    const p = await partlyPaid();
+    await manualPayment(p, amount, date, extra);
+    expect((await p.w.confirm(await p.pay(60, { date: "2026-03-20" }), p.link(60))).isError).toBe(false);
+  });
+
+  it("refuses when the journals cannot be read, and reads none for an invoice without payments", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer("/journals", () => { throw new Error("read failed"); });
+    cache.invalidate();
+    expect((await p.w.confirm(next, p.link(10))).payload).toMatchObject({ changed_fields: ["material_read_unavailable"], mutation_occurred: false,
+      error: expect.stringMatching(/journals/), next_action: expect.stringMatching(/e-arveldaja web interface/) });
+    expect(p.patch).not.toHaveBeenCalled();
+    const unpaid = await p.w.purchase("P-3", 10);
+    expect((await p.w.confirm(next, [purchaseRow(unpaid, 10)])).isError).toBe(false);
+  });
+
+  it("does not take money in for the same bank payment", async () => {
+    const p = await partlyPaid();
+    const receipt = await p.w.sale(25);
+    expect((await p.w.confirm(await p.pay(25, { type: "D", date: "2026-03-19" }), [saleRow(receipt, 25)])).isError).toBe(false);
+    expect((await p.w.confirm(await p.pay(25, { date: "2026-03-20" }), p.link(25))).isError).toBe(false);
   });
 
   it("does not deadlock when two rows name the same invoices in opposite order", async () => {

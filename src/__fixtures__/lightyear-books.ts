@@ -11,7 +11,9 @@ import type { StartFact, SavedLot } from "../lightyear/account-facts.js";
 import { baseNumber, claimOf } from "../lightyear/numbers.js";
 import { memberHash } from "../lightyear/movement-key.js";
 import { replayPositions } from "../lightyear/positions.js";
-import { investmentDebit } from "../lightyear/trade-planner.js";
+import { dollarExchanges } from "../lightyear/exchange-fees.js";
+import { exchangeFees } from "../lightyear/trade-planner.js";
+import { extractPoolConversions } from "../lightyear/trade-valuation.js";
 import { extractTrades } from "../lightyear/trade-extraction.js";
 import { openRun } from "../lightyear/run.js";
 import { STATE_STORE_FILES } from "../tools/accounting-data-transfer.js";
@@ -250,10 +252,12 @@ export async function settled(env: Env, rows: readonly Row[], brokerDimension?: 
   const replay = run.replay(new Set()), { usd_cents: usd, eur_cents: eur } = replay.at("9999-12-31");
   const isFree = (row: Row) => { if (row.kind !== "in" && row.kind !== "out") return false; const key = keyOf(row), value = run.coverage.of(key).state === "open" ? replay.of(key) : undefined; return value?.ok === true && value.eur === -row.eur && row.fee === 0; };
   const opening = factsOf("lots", scope)[0];
+  const trades = extractTrades(run.rows).trades.filter(trade => !trade.cash_equivalent);
+  const { debitOf, exchangeFeeOf } = exchangeFees({ entries: run.coverage.groups, isInvestment: id => id === 1550 }, trades, dollarExchanges(trades, extractPoolConversions(run.rows)), run.rates, micro ? "efs_micro_abridged_cost" : "efs_fair_value");
   const positions = opening && replayPositions({
     opening, coverage: run.coverage, investment_account: 1550, through: run.covered, planned: new Set(), held: new Map(),
-    orders: extractTrades(run.rows).trades.filter(trade => !trade.cash_equivalent).map(trade => ({ trade, row: run.rows[trade.row_index]! })),
-    debitOf: trade => investmentDebit(trade, run.rates, micro), failed: replay.failed,
+    orders: trades.map(trade => ({ trade, row: run.rows[trade.row_index]! })),
+    debitOf, exchangeFeeOf, failed: replay.failed,
   }).lots;
   return { ...(positions ? { positions } : {}), held: { usd, eur }, answers: factsOf("answer"), free: new Set(rows.filter(isFree).map(keyOf)) };
 }

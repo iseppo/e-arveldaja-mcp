@@ -49,7 +49,7 @@ type Source = "csv" | "mcp";
 const both: Source[] = ["csv", "mcp"];
 const account = { lightyear_account: "TESTACCT1", broker_account: 1120 };
 const TOOLS = {
-  trades: ["book_lightyear_trades", { ...account, investment_account: 1550, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500 }],
+  trades: ["book_lightyear_trades", { ...account, investment_account: 1550, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500, reporting_method: "efs_fair_value" }],
   distributions: ["book_lightyear_distributions", { ...account, income_account: 8320, tax_account: 8610 }],
   revaluation: ["book_lightyear_fx_revaluation", { ...account, fx_account: 8500 }],
   summary: ["lightyear_portfolio_summary", {}],

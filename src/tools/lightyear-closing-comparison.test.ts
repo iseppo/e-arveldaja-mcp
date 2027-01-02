@@ -387,6 +387,17 @@ describe("Lightyear registered close comparison", () => {
     expect(await tool.run()).toMatchObject({ category: "lightyear_simulation_refused" });
   });
 
+  it("uses the cost method approved from the day after the reviewed FIFO close", async () => {
+    const tool = reviewedSummary([opening, firstSale(20), receipt, outside]), average = { ...reviewedArgs, method: "weighted_average" };
+    await reviewedOpening(tool);
+    savePeriods([{ method: "fifo", from: null }, { method: "weighted_average", from: "2026-10-01", reason: "New accounting policy", comparatives_considered: true }], new Date().toISOString());
+    const payload = await tool.run({ simulate_month: average });
+    expect(payload, JSON.stringify(payload)).toMatchObject({ method: "weighted_average", reconciliation: { status: "matches" } });
+    const swapped = args.lots.map((lot, i) => ({ ...lot, carrying_cents: args.lots[1 - i]!.carrying_cents }));
+    for (const change of [{ method: "fifo" }, { lots: swapped }, { lots: [{ ...args.lots[0]!, quantity: "2", carrying_cents: 4000 }] }])
+      expect(await tool.run({ simulate_month: { ...average, ...change } })).toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+
   it("rechecks bank and chart roles before applying the reviewed allocation in a simulation", async () => {
     const tool = reviewedSummary([opening, firstSale(), receipt, outside]), api = tool.api.readonly;
     const { chart, dimensions } = await reviewedOpening(tool);

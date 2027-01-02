@@ -15,8 +15,8 @@ const news = {
     en: "A second equal transfer between your own accounts is no longer treated as a repeat straight away. Review it and confirm it yourself.",
   },
   forms: {
-    et: "Kui ettevõttel on aktsiaid, näed profiilides standard ja full, kas nende ostutasud on kirjendatud nii, nagu valitud aastaaruanne nõuab.",
-    en: "If the company holds shares, standard and full profiles show whether purchase fees are booked the way the chosen annual report requires.",
+    et: "Kui ettevõttel on aktsiaid, saad profiilides standard ja full kontrollida, kas nende ostutasud on kirjendatud nii, nagu valitud aastaaruanne nõuab.",
+    en: "If the company holds shares, use standard and full profiles to check whether purchase fees are booked the way the chosen annual report requires.",
   },
 };
 

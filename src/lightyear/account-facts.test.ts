@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { forgetBooks, freshBooks } from "../__fixtures__/lightyear-books.js";
 import type { Journal } from "../types/api.js";
-import { accountFacts, beginWrite, endWrite, factsOf, openWrites, openWritesText, type AccountFact } from "./account-facts.js";
+import { accountFacts, beginWrite, endWrite, factsOf, isAccountFact, openWrites, openWritesText, type AccountFact } from "./account-facts.js";
 import { coveredAccounts, withDigest } from "./numbers.js";
 
 const SCOPE = { lightyear_account: "ACC1", broker_account: 1120, broker_dimension_id: null }, covered = coveredAccounts([]);
@@ -39,4 +39,17 @@ it("keeps one fact of a kind and name per account, and refuses a damaged one", (
   accountFacts.upsert([reading("soon")]);
   accountFacts.reset();
   expect(() => accountFacts.read()).toThrow("Invalid Lightyear account facts");
+});
+
+it.each([
+  [[], false],
+  [[{ method: "efs_fair_value", from: "2026-01-01" }], true],
+  [[{ method: "cost", from: "2026-01-01" }], false],
+  [[{ method: "efs_fair_value", from: "soon" }], false],
+  [[{ method: "efs_micro_abridged_cost", from: "2026-01-01", changed_from: "efs_fair_value", reason: "Abridged report" }], true],
+  [[{ method: "efs_micro_abridged_cost", from: "2026-01-01", changed_from: "efs_fair_value" }], false],
+  [[{ method: "efs_fair_value", from: "2026-01-01" }, { method: "efs_micro_abridged_cost", from: "2026-02-01" }], false],
+  [[{ method: "efs_fair_value", from: "2026-02-01" }, { method: "efs_micro_abridged_cost", from: "2026-01-01", changed_from: "efs_fair_value", reason: "Abridged report" }], false],
+])("checks the saved treatment of purchase fees %#", (periods, valid) => {
+  expect(isAccountFact({ ...SCOPE, kind: "fee_method", periods } as AccountFact)).toBe(valid);
 });

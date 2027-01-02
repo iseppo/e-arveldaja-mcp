@@ -44,7 +44,7 @@ const WORKED_JOURNALS = [bookedIncome(DISTRIBUTIONS, 501, "IN-TESTFUND01", 686),
 
 function setup(options: Parameters<typeof setupPoolTool>[2] = {}) {
   return setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", {
-    file_path: STATEMENT_PATH, investment_account: 1550, broker_account: 1120, statement_exported_on: "2026-11-10",
+    file_path: STATEMENT_PATH, investment_account: 1550, broker_account: 1120, statement_exported_on: "2026-11-10", reporting_method: "efs_fair_value",
   }, { pool: [opening(10000, 8900, "1.1236")], ...options });
 }
 

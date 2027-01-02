@@ -88,18 +88,18 @@ async function main(): Promise<void> {
     const readonly = new ReferenceDataApi(new GetOnlyHttpClient(selected.config));
     chart = { accounts: await readonly.getAccounts(), dimensions: await readonly.getAccountDimensions() };
   }
+  const books = selected ? await new JournalsApi(new GetOnlyHttpClient(selected.config)).listAllWithPostings() : undefined;
   const sim = await simulateLightyearYear({
     statementCsv: readFileSync(args.statement, "utf8"), gainsCsv: args.gains === null ? null : readFileSync(args.gains, "utf8"),
     from: args.from, to: args.to, lightyearAccount, opening, accounts, ecb,
     // The export's own coverage from its file name; without one the rows must prove it.
     statementPeriod: statementPeriodFromFileName(basename(args.statement)),
-    ...(chart ? { chart } : {}),
+    ...(chart ? { chart } : {}), ...(books ? { books } : {}), ...(args.reportingMethod ? { reportingMethod: args.reportingMethod } : {}),
   });
 
   let compare = null;
-  if (selected) {
-    const journals = await new JournalsApi(new GetOnlyHttpClient(selected.config)).listAllWithPostings();
-    compare = compareWithBooks(sim.journals, journals, {
+  if (books) {
+    compare = compareWithBooks(sim.journals, books, {
       from: args.from, to: args.to, accounts: COMPARED_ACCOUNTS,
       broker_account: accounts.broker_account, investment_account: accounts.investment_account,
       ...(accounts.broker_dimension_id !== undefined ? { broker_dimension_id: accounts.broker_dimension_id } : {}),

@@ -13,6 +13,7 @@ import { canonicalPoolPostings } from "./journal-evidence.js";
 import { accountFacts } from "./account-facts.js";
 import { bookedIncome, refOf } from "../__fixtures__/lightyear-pool-view.js";
 import { baseNumber } from "./numbers.js";
+import type { ReportingMethod } from "./cost-basis.js";
 import { GetOnlyHttpClient, compareWithBooks, parseRebuildArgs, renderRebuildReport, safeDocumentNumber, simulateLightyearYear, type ProposedJournal, type RebuildAccounts, type RebuildOpening } from "./rebuild.js";
 
 vi.mock("../bounded-read.js", async () => {
@@ -33,7 +34,7 @@ const ACCOUNTS: RebuildAccounts = {
   broker_account: 1120, investment_account: 1550, income_account: 8320, interest_account: 8400, fund_distribution_account: 8320,
   reward_account: 8600, tax_account: 8610, trade_fee_account: 8335, distribution_fee_account: 8610, gain_account: 8330, loss_account: 8335, fx_account: 8500,
 };
-const TOOL_ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
+const TOOL_ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500, reporting_method: "efs_fair_value" };
 
 const buy = (ts: string, ref: string, gross: string, fee = "0", ccy = "USD"): string[] =>
   [ts, ref, "NVDA", "US67066G1040", "Buy", "1", ccy, (Number(gross) - Number(fee)).toFixed(2), gross, "0", fee, (Number(gross) - Number(fee)).toFixed(2), "0"];
@@ -58,12 +59,12 @@ function reviewCode(warnings: readonly string[] | undefined, reference: string):
   return text ? /FX review \[([a-z_]+)\]/.exec(text)?.[1] : undefined;
 }
 
-function simulate(rows: string[][], opening: RebuildOpening, options: { gains?: string[][]; fetch?: FetchMock } = {}) {
+function simulate(rows: string[][], opening: RebuildOpening, options: { gains?: string[][]; fetch?: FetchMock; reportingMethod?: ReportingMethod | null } = {}) {
   return simulateLightyearYear({
     statementCsv: lightyearStatementCsv(rows), gainsCsv: options.gains ? gainsCsv(options.gains) : null,
     // These fixtures stand for a complete export: from the day after the opening through --to.
     statementPeriod: { from: new Date(Date.parse(`${opening.as_of}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10), to: "2026-10-30" },
-    from: "2026-01-01", to: "2026-10-30", lightyearAccount: "TESTACCT1", opening, accounts: ACCOUNTS,
+    from: "2026-01-01", to: "2026-10-30", lightyearAccount: "TESTACCT1", opening, accounts: ACCOUNTS, ...(options.reportingMethod === null ? {} : { reportingMethod: options.reportingMethod ?? "efs_fair_value" }),
     ecb: { fetch: options.fetch ?? rateFetch(), today: () => "2026-10-31", now: () => new Date("2026-10-31T08:00:00Z"), cache: new Map() },
   });
 }
@@ -265,6 +266,15 @@ describe("simulateLightyearYear (plan Q5)", () => {
     });
   });
 
+  it("asks for the treatment of purchase fees, and uses the one that is given", async () => {
+    const opening = { as_of: "2025-12-31", usd_cents: 0, eur_cents: 0, rate: "1" }, rows = [buy("31/03/2026 12:00:00", "OR-TESTFEEM", "11.00", "1", "EUR")];
+    const cost = async (reportingMethod: ReportingMethod | null) => (await simulate(rows, opening, { reportingMethod })).journals[0]!.postings.find(p => p.accounts_id === ACCOUNTS.investment_account)!.amount_cents;
+    await expect(cost(null)).rejects.toThrow(/--reporting-method/);
+    expect([await cost("efs_micro_abridged_cost"), await cost("efs_fair_value")]).toEqual([1100, 1000]);
+    // Nothing to decide without a fee.
+    expect((await simulate([buy("31/03/2026 12:00:00", "OR-TESTFREE", "11.00", "0", "EUR")], opening, { reportingMethod: null })).journals).toHaveLength(1);
+  });
+
   it("statement days set the month: 31/03 23:59:59 is March, 01/04 00:00:00 is April", async () => {
     const rows = [buy("31/03/2026 23:59:59", "OR-TESTMB1", "10.00", "0", "EUR"), buy("01/04/2026 00:00:00", "OR-TESTMB2", "11.00", "0", "EUR")];
     const sim = await simulate(rows, { as_of: "2025-12-31", usd_cents: 0, eur_cents: 0, rate: "1" });
@@ -405,7 +415,8 @@ describe("lightyear:rebuild-compare arguments and report", () => {
   const base = ["--statement", "s.csv", "--from", "2026-01-01", "--to", "2026-10-30", "--opening-as-of", "2025-12-31", "--start-usd-holding", "0.37"];
 
   it("parses a complete argument list", () => {
-    expect(parseRebuildArgs([...base, "--gains", "g.csv", "--broker-dimension", "11", "--no-books"])).toMatchObject({
+    expect(parseRebuildArgs([...base, "--gains", "g.csv", "--broker-dimension", "11", "--no-books", "--reporting-method", "efs_fair_value"])).toMatchObject({
+      reportingMethod: "efs_fair_value",
       statement: "s.csv", gains: "g.csv", from: "2026-01-01", to: "2026-10-30", openingAsOf: "2025-12-31", startUsdHolding: 0.37, brokerDimension: 11, noBooks: true,
     });
   });
@@ -418,6 +429,7 @@ describe("lightyear:rebuild-compare arguments and report", () => {
     ["to before from", base.map(value => value === "2026-10-30" ? "2025-06-30" : value)],
     ["opening not before from", base.map(value => value === "2025-12-31" ? "2026-01-01" : value)],
     ["holding with 3 decimals", base.map(value => value === "0.37" ? "0.375" : value)],
+    ["unknown reporting method", [...base, "--reporting-method", "cost"]],
     ["non-integer dimension", [...base, "--broker-dimension", "x1"]],
   ])("%s throws before any file or API access", (_label, argv) => {
     expect(() => parseRebuildArgs(argv)).toThrow();

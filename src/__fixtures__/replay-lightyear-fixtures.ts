@@ -118,10 +118,10 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     const mixedFile = statementFile(folder, "2026-02-01_2026-02-28", [
       row("10/02/2026 11:15:16", "OR-FIRST", "AMD", "US0079031078", "Buy", "1", "EUR", "10", "10.50", "", "0.50", "10", "0"),
       row("11/02/2026 10:00:00", "OR-CASH", "BRICEKSP", "IE000GWTNRJ7", "Buy", "1", "EUR", "1", "1", "", "0", "1", "0"),
-      row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "EUR", "0", "-50.50", "1.188119", "0", "-50.50", "0"),
+      row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "EUR", "0", "-50.80", "1.188119", "0.30", "-50.50", "0"),
       row("12/02/2026 15:00:00", "CN-USD1", "", "", "Conversion", "0", "USD", "0", "60", "0.841667", "0", "60", "0"),
       row("12/02/2026 15:00:01", "OR-USD", "NVDA", "US67066G1040", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
-      row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "EUR", "0", "-58.20", "0.859107", "0", "-58.20", "0"),
+      row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "EUR", "0", "-58.50", "0.859107", "0.30", "-58.20", "0"),
       row("13/02/2026 15:00:00", "CN-GBP1", "", "", "Conversion", "0", "GBP", "0", "50", "1.164", "0", "50", "0"),
       row("13/02/2026 15:00:01", "OR-GBP", "SHEL", "GB00BP6MXD84", "Buy", "1", "GBP", "49.50", "50", "", "0.50", "49.50", "0"),
       row("18/02/2026 12:15:16", "OR-USDPOOL", "AMD", "US0079031078", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
@@ -134,6 +134,24 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       { monthly_mixed: { month: "2026-02", ...signoff }, cost_basis: { method: "fifo", ...signoff, as_of: "2026-01-31",
         lots: [{ isin: "DE0007164600", reference: "OR-OPEN", acquired_on: "2026-01-12", quantity: "1", carrying_cents: 3000 }] } },
       withBrokerDimension));
+
+    // A free order whose only fee is that of its own exchange.
+    const poundsFile = statementFile(folder, "2026-02-01_2026-02-28", [
+      row("13/02/2026 15:00:00", "CN-GBP2", "", "", "Conversion", "0", "EUR", "0", "-58.50", "0.859107", "0.30", "-58.20", "0"),
+      row("13/02/2026 15:00:00", "CN-GBP2", "", "", "Conversion", "0", "GBP", "0", "50", "1.164", "0", "50", "0"),
+      row("13/02/2026 15:00:01", "OR-GBP2", "SHEL", "GB00BP6MXD84", "Buy", "1", "GBP", "50", "50", "", "0", "50", "0"),
+    ]);
+    trades("free order with the fee of its own exchange", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_micro_abridged_cost", file_path: poundsFile }, { pool: [poolOpening(0, 0, "1.2", "2026-01-31")] }));
+
+    // More dollars than the purchase took: one part of the fee is its cost, the rest an expense.
+    const dollarsFile = statementFile(folder, "2026-02-01_2026-02-28", [
+      row("13/02/2026 15:00:00", "CN-USD2", "", "", "Conversion", "0", "EUR", "0", "-75.30", "1.2", "0.30", "-75", "0"),
+      row("13/02/2026 15:00:00", "CN-USD2", "", "", "Conversion", "0", "USD", "0", "90", "0.833333", "0", "90", "0"),
+      row("13/02/2026 15:00:01", "OR-USD2", "NVDA", "US67066G1040", "Buy", "1", "USD", "59.40", "60", "", "0.60", "59.40", "0"),
+    ]);
+    trades("dollars exchanged for one purchase", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_micro_abridged_cost", file_path: dollarsFile }, { pool: [poolOpening(0, 0, "1.2", "2026-01-31")], fetch: rateFetch("1.2") }));
 
     // A USD→EUR conversion with no fee and no FX needs no entry.
     const journalFreeFile = statementFile(folder, "2026-01-01_2026-01-31", [
@@ -195,14 +213,17 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
       verified({ ...poolJournal(502, "IN-20261002T100000-DIVIDEND-USD-NVDA", 116), effective_date: "2026-10-02" }),
     ];
     trades("pool-funded USD buy", await dryRun("book_lightyear_trades",
-      { ...TRADE_ACCOUNTS, file_path: fundedFile }, { pool: workedPool, journals: workedJournals }));
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_fair_value", file_path: fundedFile }, { pool: workedPool, journals: workedJournals }));
+    trades("a purchase after a change of the treatment of purchase fees", await dryRun("book_lightyear_trades",
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_micro_abridged_cost", file_path: fundedFile }, { pool: workedPool, journals: workedJournals },
+      { reporting_method_change: { from: "efs_fair_value", first_day: "2026-10-01", reason: "The abridged report requires cost", owner_confirmed: true } }));
     trades("USD rows on another broker dimension", await dryRun("book_lightyear_trades",
-      { ...TRADE_ACCOUNTS, file_path: fundedFile, broker_dimension_id: 77 }, { pool: [], journals: workedJournals }, {}, withBrokerDimension));
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_fair_value", file_path: fundedFile, broker_dimension_id: 77 }, { pool: [], journals: workedJournals }, {}, withBrokerDimension));
     // The owner answers that the purchase was booked by hand, and a later conversion follows.
     const handBooked: Journal = { id: 503, document_number: "KD-503", effective_date: "2026-10-19", registered: true, is_deleted: false,
       postings: [{ accounts_id: 1550, type: "D", amount: 356.35 }, { accounts_id: 1120, type: "C", amount: 356.35 }] };
     trades("a purchase booked by hand, with the owner's answer", await dryRun("book_lightyear_trades",
-      { ...TRADE_ACCOUNTS, file_path: statementFile(folder, "2026-09-01_2026-10-30", [...fundedRows,
+      { ...TRADE_ACCOUNTS, reporting_method: "efs_fair_value", file_path: statementFile(folder, "2026-09-01_2026-10-30", [...fundedRows,
         row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "EUR", "0", "-89.19", "1.121201", "0", "-89.19", "0"),
         row("20/10/2026 10:00:00", "CN-TESTLATER1", "", "", "Conversion", "0", "USD", "0", "100.00", "0.8919", "0", "100.00", "0")]) },
       { pool: workedPool, journals: [...workedJournals, handBooked] }, { own_entries: [{ journal_id: 503, books: ["OR-20261019T144349-BUY-USD-NVDA-2"] }] }));
@@ -243,7 +264,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     ];
     for (const [variant, detail] of heldVariants) {
       freshRules();
-      const funded = withBrokerDimension(setupPoolTool<unknown>("book_lightyear_trades", { ...TRADE_ACCOUNTS, file_path: fundedFile, broker_dimension_id: 77 },
+      const funded = withBrokerDimension(setupPoolTool<unknown>("book_lightyear_trades", { ...TRADE_ACCOUNTS, reporting_method: "efs_fair_value", file_path: fundedFile, broker_dimension_id: 77 },
         { pool: workedPool.map(record => ({ ...record, ...dimensionKey })), journals: workedJournals.map(onDimension).map(verified) }));
       await funded.book();
       const listedDetail = funded.api.journals.get.getMockImplementation()!;
@@ -309,7 +330,7 @@ export async function lightyearFixtures(): Promise<RouteFixture[]> {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-03-20T12:00:00Z"));
     try {
-      const mcpDefaults = { ...TRADE_ACCOUNTS, file_path: undefined, lightyear_account: "TESTACCT1" };
+      const mcpDefaults = { ...TRADE_ACCOUNTS, file_path: undefined, lightyear_account: "TESTACCT1", reporting_method: "efs_fair_value" };
       trades("MCP activity with a held USD buy", await dryRun("book_lightyear_trades", mcpDefaults, {}, {
         mcp_activity: mcpActivity([mcpOrder("2026-03-10T10:00:00Z", "BUY", 100, 1), mcpOrder("2026-03-16T15:00:01Z", "BUY", 100, 1, "USD", "usd")]),
       }));

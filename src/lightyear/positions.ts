@@ -21,6 +21,10 @@ export interface Positions {
   lots: Lot[];
   open?: string;
   notes: string[];
+  /** EUR cents between what booked sales took and what their shares cost here. */
+  gap: number;
+  /** Securities with a booked sale whose cost could not be compared. */
+  unproven: ReadonlySet<string>;
 }
 
 /** Do two openings hold the same? The names of the lots are not compared: a file and Lightyear itself named the orders differently before. */
@@ -48,6 +52,8 @@ interface PositionInput {
   orders: ReadonlyArray<{ trade: InvestmentTrade; row: AccountStatementRow }>;
   /** EUR cents that a purchase adds to the investment account. Undefined when they are not known. */
   debitOf(trade: InvestmentTrade): number | undefined;
+  /** EUR cents of a purchase's exchange fee that another entry adds to the investment account, or why they are not known. */
+  exchangeFeeOf?(trade: InvestmentTrade): number | string;
   coverage: Pick<Coverage, "of" | "groups"> & Partial<Pick<Coverage, "ledger" | "unsettled" | "monthlyOf">>;
   planned: ReadonlySet<string>;
   /** Why an order cannot be booked, whatever is before it. */
@@ -106,6 +112,8 @@ export function replayPositions(input: PositionInput): Positions {
   for (const lot of opening?.lots ?? []) add({ ...lot, quantity: decimal(units(lot.quantity)) });
 
   const changed: number[] = [];
+  let gap = 0;
+  const uncompared = new Map<string, string>();
   const purchases = new Set<string>(), reviewMonths = new Set<number>();
   const snapshot = () => {
     const lots = [...positions.values()].flat().map(lot => ({ ...lot }));
@@ -123,6 +131,7 @@ export function replayPositions(input: PositionInput): Positions {
     const stop = (message: string) => { costs.set(reference, { ok: false, message }); block(message); };
     const before = blocked.get(isin), isOdd = !validStatementOrder(row) || Number(quantityOf(row)) !== row.quantity;
     if (state.state === "booked") {
+      if (!isBuy && source && trade.date > as_of) uncompared.set(reference, isin);
       const cents = amount(trade, isBuy ? input.debitOf(trade) : undefined);
       if (typeof cents === "string") { block(cents); continue; }
       if (!isBuy && state.by === "tool" && purchases.has(isin)) {
@@ -132,17 +141,20 @@ export function replayPositions(input: PositionInput): Positions {
       if (!source || trade.date <= as_of) continue;
       if (isOdd) { block("Check its quantity, price and fee against the original statement."); continue; }
       if (isBuy) {
-        if (!cents || cents <= 0) { block(reconcile); continue; }
+        const fee = input.exchangeFeeOf?.(trade) ?? 0;
+        if (!cents || cents <= 0 || typeof fee === "string") { block(typeof fee === "string" ? fee : reconcile); continue; }
         acquired.set(reference, trade.datetime);
-        add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents });
+        add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents + fee });
       } else if (before === undefined) {
         const relief = relieve(isin, quantityOf(row));
         if (typeof relief === "string") { block(relief); continue; }
         if (cents === undefined) amount(trade, -relief.carrying_cents);
         const ledger = cents ?? -relief.carrying_cents;
+        uncompared.delete(reference);
         const difference = -ledger - relief.carrying_cents, next = positions.get(isin)?.[0];
         if (difference === 0) continue;
         changed.push(...state.ids);
+        gap += Math.abs(difference);
         if (next && next.carrying_cents >= difference) next.carrying_cents -= difference;
         else block(`Entry ${state.ids.join(" and ")} takes ${euros(-ledger)} EUR from the investment account, but the sold ${isin} cost ${euros(relief.carrying_cents)} EUR. ${reconcile}`);
       }
@@ -167,8 +179,9 @@ export function replayPositions(input: PositionInput): Positions {
     if (isOdd) { stop(`Check order identity, price, quantity and fees on statement row ${(row.file_row ?? row.row_index) + 2}.`); continue; }
     if (seconds.get(isin + trade.datetime)! > 1) { stop("Two orders in one security have the same second. Book them by hand, identify them with own_entries and confirm the ordered lots with cost_basis after that day."); continue; }
     if (isBuy) {
-      const cents = input.debitOf(trade);
-      if (!cents || cents <= 0) { stop("Check the purchase amount."); continue; }
+      const debit = input.debitOf(trade), fee = input.exchangeFeeOf?.(trade) ?? 0;
+      if (!debit || debit <= 0 || typeof fee === "string") { stop(typeof fee === "string" ? fee : "Check the purchase amount."); continue; }
+      const cents = debit + fee;
       add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents });
       costs.set(reference, { ok: true, basis: { ...source, quantity: decimal(units(quantityOf(row))), carrying_cents: cents, allocations: [] } });
     } else {
@@ -181,5 +194,5 @@ export function replayPositions(input: PositionInput): Positions {
   if (failed) return replayPositions({ ...input, failed });
   if (reviewMonths.size) notes.push(`A planned purchase precedes a sale of the same security in monthly ${reviewMonths.size === 1 ? "entry" : "entries"} ${[...reviewMonths].join(", ")}. Check the gains and losses on individual sales even if the total cost agrees. Existing entries stay unchanged.`);
   if (changed.length) notes.push(`Sales in ${changed.length > 5 ? `${changed.length} entries` : `entry ${changed.join(", ")}`} were booked at another cost than all orders give now. They stay as they are, and the difference stays in the remaining positions of the security.`);
-  return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes };
+  return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes, gap, unproven: new Set(uncompared.values()) };
 }

@@ -5,12 +5,15 @@ import type { AccountScope } from "./account-facts.js";
 import { CostBasisError, units, validStatementOrder } from "./cost-basis.js";
 import type { Coverage } from "./coverage.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import { dollarExchanges } from "./exchange-fees.js";
 import { moneyToSafeCents } from "./fx.js";
 import { changedIncomeAmounts } from "./income-deductions.js";
 import { balancedEuroPostings, hasCorrectionMarker, isEurJournal, isPosting } from "./journal-evidence.js";
 import { movementKey } from "./movement-key.js";
-import { baseNumber, claimOf, hasStatementPrefix } from "./numbers.js";
+import { baseNumber, claimOf, hasStatementPrefix, isUnchanged } from "./numbers.js";
 import { tradeTitle } from "./opening-anomalies.js";
+import { extractTrades } from "./trade-extraction.js";
+import { extractPoolConversions } from "./trade-valuation.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
 
 type Row = AccountStatementRow;
@@ -30,6 +33,7 @@ export interface ClosedLedgerContext {
   banks: ReadonlySet<string>;
   income: ReadonlySet<number>;
   profitLoss: ReadonlySet<number>;
+  assets: ReadonlySet<number>;
   receiptRates: FrozenFxOutcomes;
   blocking: readonly number[];
   coverage: Pick<Coverage, "of" | "groups" | "journalStates">;
@@ -42,11 +46,19 @@ export interface ClosedEntry {
   document: string;
   investment: number;
   cash: number;
+  /** Withheld tax that a receipt books as a receivable. Only its original document can confirm it. */
+  receivable?: number;
 }
 
 const signed = (line?: Posting) => line ? (line.type === "D" ? 1 : -1) * Math.round(line.amount * 100) : 0;
 export const isTransfer = (row: Row) => row.type === "Deposit" || row.type === "Withdrawal";
 const security = (row: Row) => (row.type === "Buy" || row.type === "Sell") && !isCashEquivalentTicker(row.ticker);
+
+/** An unchanged entry that these tools made for this movement. Its digest covers every asset posting. */
+export function isToolEntry(context: ClosedLedgerContext, row: Row, { journal }: ClosedEntry) {
+  const claim = claimOf(journal.document_number ?? "");
+  return claim?.kind === "movement" && claim.key === row.reference && isUnchanged(journal, id => !context.profitLoss.has(id));
+}
 
 /** Every active posting on either target matters, including non-cash adjustments.
  * A missing dimension or a linked correction prevents an isolated reading. */
@@ -69,13 +81,20 @@ export function closedLedger(context: ClosedLedgerContext, target: { investment_
     const broker = lines.filter(p => isPosting(p, scope.broker_account, scope.broker_dimension_id));
     const selected = lines.filter(p => isPosting(p, asset, dimension));
     if (!broker.length && !selected.length) continue;
+    const counterparts = lines.filter(p => !broker.includes(p) && !selected.includes(p) && !context.profitLoss.has(p.accounts_id));
+    const [asset_line] = counterparts;
+    const isReceivable = counterparts.length === 1 && !selected.length && broker[0]?.type === "D" && asset_line!.type === "D" &&
+      context.assets.has(asset_line!.accounts_id) && asset_line!.accounts_id !== scope.broker_account &&
+      ![...context.banks].some(key => key.startsWith(asset_line!.accounts_id + "/")) &&
+      lines.every(p => p.type === "D" || context.income.has(p.accounts_id));
     if (journal.registered !== true || hasCorrectionMarker(journal) || corrected.has(id) ||
         !isEurJournal(journal) || !balancedEuroPostings(lines) || lines.some(p => !p.amount) ||
         selected.length > 1 || broker.length > 1 || lines.some(p => investments.has(p.accounts_id) && !selected.includes(p)) ||
-        (journal.operation_type === "ENTRY" && lines.some(p => !broker.includes(p) && !selected.includes(p) && !context.profitLoss.has(p.accounts_id))))
+        (journal.operation_type === "ENTRY" && counterparts.length && !isReceivable))
       throw new CostBasisError("Check registration, currency, correction links and all counterpart accounts of journal " + id + ".");
     entries.set(id, { id, day, journal, document: baseNumber(journal.document_number ?? "").replace(/^LY:/i, "").toUpperCase(),
-      cash: signed(broker[0]), investment: signed(selected[0]) });
+      cash: signed(broker[0]), investment: signed(selected[0]),
+      ...(journal.operation_type === "ENTRY" && isReceivable ? { receivable: signed(asset_line) } : {}) });
   }
   return entries;
 }
@@ -104,6 +123,18 @@ export function statementIdentities(context: ClosedLedgerContext, wanted: Readon
   if (context.rows.some(row => security(row) && !numbers.has(row.reference)))
     throw new CostBasisError("The original Account Statement must include every securities order up to the reviewed close.");
   return { documents, numbers };
+}
+
+/** The entry of an exchange into dollars that holds its fee as the cost of the purchase right after it, by purchase. */
+export function exchangeFeeEntries({ rows }: ClosedLedgerContext, entries: Iterable<ClosedEntry>) {
+  const { linked } = dollarExchanges(extractTrades([...rows]).trades, extractPoolConversions([...rows])), found = new Map<string, ClosedEntry>();
+  const links = new Map(linked.map(link => [link.conversion.reference, link]));
+  for (const entry of entries) {
+    const claim = claimOf(entry.journal.document_number ?? ""), link = claim?.kind === "movement" ? links.get(claim.key) : undefined;
+    if (link && entry.investment > 0 && entry.investment <= -entry.cash && -entry.cash === link.conversion.fee_eur_cents && entry.day === link.conversion.date &&
+        entry.journal.operation_type === "ENTRY" && !found.has(link.purchase.reference)) found.set(link.purchase.reference, entry);
+  }
+  return found;
 }
 
 /** A bank posting can lack a required dimension. It still cannot be used to
@@ -154,6 +185,10 @@ function receiptMatches(context: ClosedLedgerContext, row: Row, entry: ClosedEnt
   const lines = entry.journal.postings.filter(p => !p.is_deleted);
   for (const p of lines) {
     if (isPosting(p, scope.broker_account, scope.broker_dimension_id)) continue;
+    if (entry.receivable !== undefined && !profitLoss.has(p.accounts_id)) {
+      if (!tax || entry.receivable !== (row.ccy === "EUR" ? tax : rate.ok ? usdCentsToEurCents(tax, rate.rate.rate) : undefined)) return false;
+      continue;
+    }
     if (!profitLoss.has(p.accounts_id) || p.accounts_id === 8500 || income.has(p.accounts_id) !== (p.type === "C")) return false;
   }
   const changed = changedIncomeAmounts(entry.journal, { reference: row.reference, kind: "income", date, gross,
@@ -232,11 +267,12 @@ function orderTitle(entry: ClosedEntry) {
   return tradeTitle(text) ?? tradeTitle(text.match(/^Lightyear (?:Buy|Sell): \d+(?:\.\d+)? [A-Z0-9._-]+(?=\s)/i)?.[0] ?? "");
 }
 
-/** A surviving purchase needs its own original document. Historical titles
+/** A surviving purchase needs its own original document or the unchanged entry
+ * that these tools made for the same order. Historical titles
  * often print fewer decimals than the statement. Compare at printed precision. */
-export function checkSurvivingPurchase(row: Row, doc: string, entry: ClosedEntry) {
+export function checkSurvivingPurchase(context: ClosedLedgerContext, row: Row, doc: string, entry: ClosedEntry) {
   const title = orderTitle(entry);
-  if (entry.document !== doc || (entry.day !== parseLightyearDate(row.date) && entry.day !== row.booked_on) ||
+  if ((entry.document !== doc && !isToolEntry(context, row, entry)) || (entry.day !== parseLightyearDate(row.date) && entry.day !== row.booked_on) ||
       (title && (!title.buy || title.ticker !== row.ticker || (title.units && !printedUnitsAgree(row, title.units)))))
     throw new CostBasisError("A surviving FIFO lot needs the original purchase document, date and security. Check journal " + entry.id + ".");
 }

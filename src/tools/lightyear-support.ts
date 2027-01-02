@@ -70,8 +70,8 @@ export const fileInputSource = (filePath: string | undefined, fileRef: string | 
 export const readCsvSnapshot = (source: FileInputSource, operation: string, runtimeSafetyContext: RuntimeSafetyContext, binding?: unknown): Promise<FileInputSnapshot> =>
   capturePlanBoundFileInputSnapshot(source, binding, { runtimeSafetyContext, operation, allowedExtensions: [...CSV.allowedExtensions], maxSize: CSV.maxSize });
 
-/** mcp_activity as given: pages, page files or an activity_ref of this company. */
-export const readActivity = (api: ApiContext, runtimeSafetyContext: RuntimeSafetyContext, raw: unknown) => openActivity(raw, String(api.journals?.connectionFingerprint), async path =>
+/** mcp_activity as given: pages, page files or an activity_ref of this company. A file alone needs no connection. */
+export const readActivity = (api: ApiContext, runtimeSafetyContext: RuntimeSafetyContext, raw: unknown) => openActivity(raw, raw === undefined ? "" : String(api.journals?.connectionFingerprint), async path =>
   (await captureFileInputSnapshot({ file_path: path }, { runtimeSafetyContext, operation: FILE_REFERENCE_OPERATIONS.lightyearStatement, allowedExtensions: [".json"], maxSize: LIGHTYEAR_MAX_CSV_SIZE })).text());
 
 /** One statement or activity, as a booking tool got it. */

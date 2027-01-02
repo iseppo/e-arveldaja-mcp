@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, type Twin } from "../__fixtures__/lightyear-twin.js";
+import { accountFacts } from "../lightyear/account-facts.js";
+import { baseNumber, withDigest } from "../lightyear/numbers.js";
 import type { LightyearMonthSimulationPayload } from "./lightyear-investments.js";
 
 const today = "2026-10-31";
@@ -47,6 +49,37 @@ describe("Lightyear month simulation", () => {
     expect(tool.store.read()).toEqual(before);
   });
 
+  it("follows a recorded change of the treatment of purchase fees, and says when it is another one than given", async () => {
+    const tool = setupPoolTool<LightyearMonthSimulationPayload>("lightyear_portfolio_summary", { file_path: undefined,
+      simulate_month: { ...args, lots: [] }, mcp_activity: input(["06", "12"].map(day => twinOrder(`2026-10-${day}T10:00:00Z`, "Buy", "SAP", 1, 70, 1))) },
+    { fetch: rateFetch("1.25") });
+    accountFacts.replace([poolOpening(10000, 8000, "1.25", args.as_of), { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null, kind: "fee_method", periods: [
+      { method: "efs_fair_value", from: "2026-10-01" }, { method: "efs_micro_abridged_cost", from: "2026-10-10", changed_from: "efs_fair_value", reason: "Abridged report" }] }]);
+    const carrying = (payload: LightyearMonthSimulationPayload) => ("simulated_close" in payload ? payload.simulated_close?.holdings[0]?.carrying_cents : undefined);
+    const micro = (await tool.run({ simulate_month: { ...args, lots: [], reporting_method: "efs_micro_abridged_cost" } })).payload;
+    expect([carrying(micro), micro.note], JSON.stringify(micro)).toEqual([14100, expect.not.stringContaining("The saved choice")]);
+    const fair = (await tool.run()).payload;
+    accountFacts.replace([]);
+    expect([carrying(fair), fair.note]).toEqual([14000, expect.stringContaining("The saved choice for purchase fees is efs_micro_abridged_cost")]);
+  });
+
+  it.each([["nothing", undefined, 8110, {}], ["the cost", 1550, 8110, { matches: 2 }], ["expenses", 8335, 8080, { matches: 2 }]] as const)("keeps the exchange fee of a dollar purchase where the books have it: %s", async (_, account, carrying_cents, entries) => {
+    const day = "2026-10-08", reporting_method = "efs_micro_abridged_cost", twins = [twinConversion(day + "T10:00:00Z", "EUR", 81.1, 101, 0.3), twinOrder(day + "T10:00:01.5Z", "Buy", "AMD", 1, 100, 1)];
+    const book = setupPoolTool("book_lightyear_trades", { file_path: undefined, lightyear_account: args.lightyear_account, investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335, fx_account: 8500, reporting_method },
+      { pool: [poolOpening(0, 0, "1.25", args.as_of)], fetch: rateFetch("1.25") });
+    await book.book({ mcp_activity: { ...input(twins), read_from: "2026-09-15", reconciled: true } });
+    expect(book.created.map(j => j.postings!.map(p => [p.accounts_id, p.type, p.amount]))).toEqual([[[1550, "D", 0.3], [1120, "C", 0.3]], [[1550, "D", 80.8], [1120, "C", 80.8]]]);
+    const tool = summary();
+    if (account) for (const journal of book.ledger.values()) {
+      const postings = journal.postings!.map(p => p.amount === 0.3 && p.type === "D" ? { ...p, accounts_id: account } : p);
+      tool.ledger.set(journal.id!, { ...journal, postings, registered: true, operation_type: journal.operation_type ?? "ENTRY", document_number: journal.document_number && withDigest(baseNumber(journal.document_number), journal.effective_date, postings, () => true) });
+    }
+    const closing = { date: "2026-10-20", account_id: "acct-example", cash: [{ currency: "EUR", amount: 18.9 }, { currency: "USD", amount: 0 }], holdings: [{ isin: "US0079031078", quantity: "1" }], savings: [] };
+    const { payload } = await tool.run({ mcp_activity: { ...input(twins), through: "2026-10-20", read_from: "2026-09-15" }, simulate_month: { ...args, lots: [], usd_cents: 0, usd_carrying_eur_cents: 0, reporting_method, ...(account ? { closing } : {}) } });
+    if (account) expect(payload.reconciliation, JSON.stringify(payload.reconciliation)).toMatchObject({ investment_balance: { status: "matches" } });
+    expect(payload, JSON.stringify(payload)).toMatchObject({ review_count: 0, simulated_close: { usd_cents: 0, holdings: [{ isin: "US0079031078", quantity: "1", carrying_cents }] }, reconciliation: { entries } });
+  });
+
   it("refreshes ledger coverage without double-counting existing journals in the simulation", async () => {
     const tool = summary(), first = await tool.run();
     tool.ledger.set(5, hand(5, "2026-10-08", posting(1120, 140), posting(1550, -100), posting(8330, -40)));
@@ -56,6 +89,31 @@ describe("Lightyear month simulation", () => {
     if (!("simulated_close" in first.payload)) throw new Error("Initial simulation failed");
     expect(payload).toMatchObject({ simulated_close: first.payload.simulated_close });
     expect(tool.api.journals.listAllWithPostings).toHaveBeenLastCalledWith(undefined, { fresh: true });
+  });
+
+  it("keeps EUR left at zero USD apart from the cost of new USD, as the bookings do", async () => {
+    // EUR 90 is held for 100 USD, EUR 10 of it from an earlier position. A purchase of 100 USD costs EUR 80.
+    const day = "2026-10-08", opening = { ...args, lots: [], usd_cents: 10000, usd_carrying_eur_cents: 9000, usd_residual_eur_cents: 1000 };
+    const run = async (simulate_month: object, twins: Twin[]) => (await summary().run({ simulate_month, mcp_activity: input(twins) })).payload;
+    const buy = twinOrder(day + "T10:00:00Z", "Buy", "AMD", 1, 100), bought = await run(opening, [buy]);
+    const lines = (payload: LightyearMonthSimulationPayload) => payload.movements[0]?.simulated_postings?.map(p => [p.accounts_id, p.type, p.amount_cents]);
+    expect(lines(bought), JSON.stringify(bought)).toEqual([[1120, "C", 8000], [1550, "D", 8000]]);
+    expect(bought).toMatchObject({ simulated_close: { usd_cents: 0, usd_carrying_eur_cents: 1000, usd_residual_eur_cents: 1000 } });
+    // That closing balance opens the next simulation, and new USD keeps a cost of its own.
+    const income = twinIncome(day + "T09:00:00Z", "Dividend", "USD", 100);
+    const next = await run({ ...opening, usd_cents: 0, usd_carrying_eur_cents: 1000 }, [income]);
+    expect(next, JSON.stringify(next)).toMatchObject({ simulated_close: { usd_cents: 10000, usd_carrying_eur_cents: 9000, usd_residual_eur_cents: 1000 } });
+    const loss = await run({ ...opening, usd_cents: 0, usd_carrying_eur_cents: -100, usd_residual_eur_cents: -100 }, [income]);
+    expect(loss, JSON.stringify(loss)).toMatchObject({ simulated_close: { usd_carrying_eur_cents: 7900, usd_residual_eur_cents: -100 } });
+    for (const wrong of [{ usd_residual_eur_cents: 9001 }, { usd_cents: 0, usd_residual_eur_cents: 1000 }])
+      expect(await run({ ...opening, ...wrong }, [buy])).toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+
+  it("names USD movements and conversions of the period before that settle in this one", async () => {
+    const late = (twin: Twin) => { twin.item.bookedTime = "2026-10-02T10:00:00Z"; return twin; };
+    const { payload } = await summary().run({ mcp_activity: input([sale, late(twinOrder("2026-09-30T10:00:00Z", "Buy", "AMD", 1, 100)),
+      late(twinIncome("2026-09-30T11:00:00Z", "Dividend", "USD", 30)), late(twinConversion("2026-09-30T12:00:00Z", "EUR", 80, 100))]) });
+    expect(payload, JSON.stringify(payload)).toMatchObject({ movement_count: 1, opening_settlements: { count: 3 } });
   });
 
   it("identifies a previously booked receipt, including an unregistered draft", async () => {

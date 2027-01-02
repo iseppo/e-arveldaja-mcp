@@ -251,6 +251,19 @@ describe("accounting_data_transfer export → import", () => {
     expect(movementStore.read()).toHaveLength(1);
   });
 
+  it.each([true, false])("carries the choice for purchase fees, and takes an export without one (saved: %s)", async saved => {
+    useMachine("a", "fp-a");
+    const fees = { ...scope, kind: "fee_method" as const, periods: [{ method: "efs_fair_value" as const, from: "2026-01-02" },
+      { method: "efs_micro_abridged_cost" as const, from: "2026-03-01", changed_from: "efs_fair_value" as const, reason: "The abridged report requires cost" }] };
+    accountFacts.upsert([usdOpening(), ...(saved ? [fees] : [])]);
+    const file_path = await exportFrom(ACME);
+    useMachine("b", "fp-b");
+    const { tool, text } = await dryRun(ACME, { file_path });
+    const { plan_handle } = parseToolPayload<AccountingDataImportPreviewPayload>(text);
+    expect((await tool.call({ mode: "import", file_path, execute: true, plan_handle })).result.isError).toBeFalsy();
+    expect([factsOf("start"), factsOf("fee_method")]).toEqual([[usdOpening()], saved ? [fees] : []]);
+  });
+
   it("uses the same USD history after verified company migration and key rotation", () => {
     useMachine("a", "fp-old");
     accountFacts.upsert([usdOpening()]);

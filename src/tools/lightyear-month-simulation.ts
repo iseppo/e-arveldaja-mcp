@@ -12,6 +12,7 @@ import { costBasisSchema, CostBasisError, holdingsFromLots, lotsDigest, units, v
 import { periodAt, storedPeriods } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, reviewedLedgerDigest } from "../lightyear/coverage.js";
 import { parseLightyearDate } from "../lightyear/csv.js";
+import { feeMethodAt, savedFeeMethods, type FeePolicy } from "../lightyear/fee-method.js";
 import { HISTORY_FROM, wholeHistory, wholeReading, type ActivityInput, type LightyearActivity } from "../lightyear/mcp-activity.js";
 import { neutralTradePrefix } from "../lightyear/monthly-mixed.js";
 import { movements } from "../lightyear/movements.js";
@@ -24,11 +25,13 @@ import { LIGHTYEAR_ACCOUNT_RE, type LightyearToolContext } from "./lightyear-sup
 
 const id = z.number().int().positive();
 const cents = z.number().int().min(0).max(1_000_000_000_000_000);
+const signedCents = z.number().int().min(-1_000_000_000_000_000).max(1_000_000_000_000_000);
 export const simulateMonthSchema = costBasisSchema.pick({ as_of: true, method: true, lots: true }).extend({
   lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE),
   usd_cents: cents,
-  usd_carrying_eur_cents: cents.describe("EUR carrying cost of the opening USD, including savings. Both balances are in cents."),
-  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]),
+  usd_carrying_eur_cents: signedCents.describe("EUR carrying cost of the opening USD, including savings. Both balances are in cents."),
+  usd_residual_eur_cents: signedCents.optional().describe("Part of usd_carrying_eur_cents left when USD last reached zero and still awaiting valuation, signed. At zero USD give the whole amount."),
+  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).describe("efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner."),
   accounts: z.object({
     broker_account: id, broker_dimension_id: id.optional(), investment_account: id, investment_dimension_id: id.optional(),
     income_account: id, interest_account: id, fund_distribution_account: id, reward_account: id,
@@ -52,15 +55,15 @@ export type LightyearMonthSimulationPayload = Awaited<ReturnType<typeof simulate
 function checkedAllocation(start: StartFact | undefined, { activity, input }: Reading, options: z.infer<typeof simulateMonthSchema>,
   ledger: Journal[], { banks, chart, dimensions, coverage, scanAvailable }: Awaited<ReturnType<typeof openingCoverage>>) {
   const { as_of, accounts, lots, method, reporting_method, unrelated_journal_ids: ids = [] } = options;
-  const review = start?.historical_review, closed = review?.closed_period;
+  const review = start?.historical_review, closed = review?.closed_period, fees = start ? savedFeeMethods(start, start) : [];
   if (!start || !review || !closed) {
     if (ids.length) throw new CostBasisError("Use unrelated_journal_ids only with a reviewed shared investment balance.");
     return;
   }
   if (!scanAvailable) throw new CostBasisError("Bank accounts are unavailable. Recheck them before comparing a reviewed opening.");
-  if (as_of < review.as_of || reporting_method !== review.reporting_method || accounts.investment_account !== review.investment_account ||
+  if (as_of < review.as_of || reporting_method !== feeMethodAt(fees, activity.period.to) || accounts.investment_account !== review.investment_account ||
       (accounts.investment_dimension_id ?? null) !== review.investment_dimension_id)
-    throw new CostBasisError("Use the investment account, dimension and reporting method of the reviewed opening, from that cutoff onwards.");
+    throw new CostBasisError("Use the investment account, dimension and reporting method saved for the reviewed opening, from that cutoff onwards.");
   if (closedActivityDigest(activity, input, review.as_of, { readOnly: true }) !== closed.activity_sha256 ||
       reviewedLedgerDigest(ledger, start, review.as_of, review) !== review.ledger_sha256)
     throw new CostBasisError("Activity or journals through the reviewed opening changed. Repeat the historical review.");
@@ -71,9 +74,9 @@ function checkedAllocation(start: StartFact | undefined, { activity, input }: Re
   const lotsIssue = closedLotsIssue(start, saved, ledger, { chart, banks, dimensions }, day => closedActivityDigest(activity, input, day, { readOnly: true }));
   if (lotsIssue) throw new CostBasisError(lotsIssue);
   if (periodAt(periods, review.as_of)?.method !== "fifo" ||
-      opening && (method !== "fifo" || lotsDigest(lots) !== closed.opening_lots_sha256 ||
+      opening && (periodAt(periods, activity.period.from)?.method !== method || lotsDigest(lots) !== closed.opening_lots_sha256 ||
       options.usd_cents !== start.usd_cents || options.usd_carrying_eur_cents !== start.eur_cents))
-    throw new CostBasisError("Use the exact reviewed FIFO lots, USD and EUR carrying amount at the opening.");
+    throw new CostBasisError("Use the exact reviewed FIFO lots, USD and EUR carrying amount at the opening, and the cost method saved for the day after it.");
   const later = unrelatedInvestments({ ...review, scope: start, as_of: activity.period.to }, ledger, banks, ids, closed.unrelated_cents);
   if (!later.ok) throw new CostBasisError(later.message);
   const remaining = closed.unrelated_cents + later.cents;
@@ -105,13 +108,20 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
   const prior = sourceRows.filter(row => parseLightyearDate(row.date) < from);
   if (!annual && prior.length)
     throw new CostBasisError("A late settlement predates the opening. Check the opening and include that movement in its own period.");
+  // The booking window leaves out earlier USD movements and conversions. The opening has to include them all the same.
+  // A later movement that cannot be read does not stop the comparison of this period.
+  let whole = prior;
+  try { whole = wholeReading(reading.activity, reading.input, from); } catch (error) { if (!(error instanceof CostBasisError)) throw error; }
+  const settled = whole === prior ? prior : whole.filter(row => parseLightyearDate(row.date) < from &&
+    row.booked_on !== undefined && row.booked_on >= from && row.booked_on <= to && !(row.type === "Conversion" && row.gross_amount > 0));
   // Keep the original MCP pages for opening and closing evidence. Only replay
   // movements dated in this year, even when last year's orders settled in it.
   const rows = prior.length ? sourceRows.filter(row => parseLightyearDate(row.date) >= from)
     .map((row, row_index) => ({ ...row, row_index })) : sourceRows;
   validateOpeningLots(options);
-  if ((!usd_cents && usd_carrying_eur_cents) || !Number.isSafeInteger(lots.reduce((sum, lot) => sum + lot.carrying_cents, 0)))
-    throw new CostBasisError("Check the opening cost totals and the EUR carrying amount of USD.");
+  const residual = options.usd_residual_eur_cents ?? 0;
+  if ((usd_cents ? usd_carrying_eur_cents < residual : residual !== usd_carrying_eur_cents) || !Number.isSafeInteger(lots.reduce((sum, lot) => sum + lot.carrying_cents, 0)))
+    throw new CostBasisError("Check the opening cost totals, the EUR carrying amount of USD and usd_residual_eur_cents. At zero USD all of the carrying amount is residual.");
   if (options.closing) {
     const { account_id, date, holdings } = options.closing;
     if (account_id !== reading.input.account_id || date !== to)
@@ -145,6 +155,9 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
   if (targetIssue) throw new CostBasisError(targetIssue);
   if (review && review.account_digest !== evidence.account_digest)
     throw new CostBasisError("Use the same Lightyear account as the reviewed opening.");
+  // A recorded change inside the period applies from its own day, as in the bookings.
+  const fees = savedFeeMethods(scope, start), agrees = !fees.length || reporting_method === feeMethodAt(fees, to);
+  const policy: FeePolicy = agrees && fees.some(p => p.changed_from && p.from > from && p.from <= to) ? day => feeMethodAt(fees, day) : reporting_method;
   const ledger = await api.journals.listAllWithPostings(undefined, { fresh: true });
   let financialYear: FinancialPeriod | undefined;
   if (annual) {
@@ -176,32 +189,36 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
   const result = await simulateLightyearBookings({
     rows, period: { from, to }, accounts: resolved, lightyearAccount: lightyear_account, gainsRows: null,
     // The pool starts from exact carrying cents. The simulator never converts the opening at a market rate.
-    opening: { as_of, usd_cents, eur_cents: usd_carrying_eur_cents, rate: "1" },
+    opening: { as_of, usd_cents, eur_cents: usd_carrying_eur_cents, ...(residual && { residual_cents: residual }), rate: "1" },
     opening_lots: { method, as_of, lots, reconciliation_id: "SIMULATION" },
-    reporting_method, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
+    reporting_method: policy, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
+    // Entries keep the exchange fee where they have it.
+    booked: { entries: comparison.coverage.groups, isInvestment: account => account === resolved.investment_account },
   });
   return {
     ...simulationPage({ ...reading, activity: { ...reading.activity, rows } }, { ...options, accounts: resolved },
-      { ...comparison, ledger, allocation }, result, api.journals.connectionFingerprint, financialYear),
-    ...(prior.length && { opening_settlements: {
-      count: prior.length, sample: prior.slice(0, 5).map(row => ({ date: parseLightyearDate(row.date), reference: sandboxExternalText(row.reference) })),
+      { ...comparison, ledger, allocation, fees, agrees, policy }, result, api.journals.connectionFingerprint, financialYear),
+    ...(settled.length && { opening_settlements: {
+      count: settled.length, sample: settled.slice(0, 5).map(row => ({ date: parseLightyearDate(row.date), reference: sandboxExternalText(row.reference) })),
       note: "Settled in this year but dated earlier. Excluded from replay. Check that the supplied opening includes them.",
     } }),
   };
 }
 
 function simulationPage({ activity, input, activity_ref }: Reading, options: z.infer<typeof simulateMonthSchema>,
-  comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[]; allocation: ReturnType<typeof checkedAllocation> }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
+  comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[]; allocation: ReturnType<typeof checkedAllocation>;
+    fees: ReturnType<typeof savedFeeMethods>; agrees: boolean; policy: FeePolicy }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
   connection: string, financialYear?: FinancialPeriod) {
   const { page = 1, as_of, method, reporting_method } = options;
   const { rows, evidence, period: { from, to } } = activity;
-  const { coverage, ledger, allocation } = comparison;
+  const { coverage, ledger, allocation, fees, agrees, policy } = comparison;
   const projected = new Map(result.journals.map(j => [j.document_number, j]));
   const drafts = new Set(comparison.evidence.journals.filter(j => !j.registered).map(j => j.id));
   const held = new Set(activity.perTradeHeld.map(m => m.reference));
   const reviews = new Map(result.reviews.map(r => [r.reference, r]));
   const cutoff = completeThroughOf(evidence.booked_through);
   const balance = result.replay.at(to);
+  const residual = balance.usd_cents ? balance.residual_cents : balance.eur_cents;
   const closing = result.trades.cost_basis?.closing_lots;
   const complete = !!closing && !result.reviews.length && !balance.open;
   const holdings = complete ? holdingsFromLots(closing) : [];
@@ -211,7 +228,7 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
     coverage.groups.some(group => group.monthly) && wholeHistory(activity, input, as_of).rows.length === 0;
   const { checks, reconciliation, corrections } = compareClosing({ activity, input, ledger, coverage, projected, movements: list, allocation,
     annual: financialYear && { journals: result.journals, chart: comparison.chart },
-    banks: comparison.scanAvailable ? comparison.banks : new Set<string>(), monthly: { account: options.lightyear_account, reporting_method, commands: result.trades.commands,
+    banks: comparison.scanAvailable ? comparison.banks : new Set<string>(), monthly: { account: options.lightyear_account, reporting_method: policy, commands: result.trades.commands,
       verifiedPrefix: allocation?.verifiedPrefix || emptyPrefix, complete: complete && to <= cutoff },
     accounts: options.accounts, provisional: to > cutoff, closing: options.closing, simulated: complete ? { holdings, pool: balance } : undefined });
   const items = list.map(({ reference, date, kind, transfer, is_cash_fund, part_of }, index) => {
@@ -236,17 +253,19 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
   return {
     status: "simulation_only" as const, from, to, as_of, method, reporting_method, activity_ref, reused_activity: !!activity.cached,
     reconciliation, ...(financialYear && { financial_year: financialYear }),
-    comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined, financialYear },
+    comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined, financialYear, ...(fees.length && { fees }) },
       reviewedLedgerDigest(ledger, comparison.start, to, options.accounts), allocation, reconciliation, checks, corrections,
-      [...brokerSnapshot(comparison.evidence)], result.journals, result.trades.cost_basis?.closing_sha256, balance.usd_cents, balance.eur_cents,
+      [...brokerSnapshot(comparison.evidence)], result.journals, result.trades.cost_basis?.closing_sha256, balance.usd_cents, balance.eur_cents, ...(balance.residual_cents ? [balance.residual_cents] : []),
       items.map(item => [item.coverage, item.journal_ids, item.journal_count]), result.reviews.map(r => [r.reference, r.status])]),
-    note: "Replay includes booked and held rows. Booked includes drafts. Open means no verified link. Agreement assumes the supplied opening, method and fee policy before revaluation. Bank matches compare signed EUR amounts and dates only. Check unresolved transfers and grouped entries separately. Compare only pages with the same comparison_id. No booking or approval.",
+    note: "Replay includes booked and held rows. Booked includes drafts. Open means no verified link. Agreement assumes the supplied opening, method and fee policy before revaluation. Bank matches compare signed EUR amounts and dates only. Check unresolved transfers and grouped entries separately. Compare only pages with the same comparison_id. No booking or approval." +
+      (agrees ? "" : ` The saved choice for purchase fees is ${feeMethodAt(fees, to)}, not ${reporting_method}, so the fees can differ from the books.`),
     complete_through: cutoff, provisional: to > cutoff, page, pages, movement_count: items.length, movements: slice(items),
     review_count: result.reviews.length, warning_count: result.warnings.length,
     warnings: result.warnings.slice(0, 3).map(text => sandboxExternalText(text.slice(0, 240))),
     ...(balance.open && { close_issue: { reference: sandboxExternalText(balance.open.key),
       code: balance.open.reason.code, message: sandboxExternalText(balance.open.reason.message.slice(0, 240)) } }),
     ...(complete ? { simulated_close: { usd_cents: balance.usd_cents, usd_carrying_eur_cents: balance.eur_cents,
+      ...(residual && { usd_residual_eur_cents: residual }),
       lot_count: closing.length, holding_count: holdings.length, holdings: slice(holdings) } } : { close_unavailable: true }),
   };
 }
