@@ -308,7 +308,8 @@ describe("as_of_date membership", () => {
 
 describe("CREDIT_INVOICE sign normalization", () => {
   // RIK returns CREDIT-INVOICE with a negative gross; a positive one must subtract too, and a negative one only once.
-  it.each([["CREDIT_INVOICE", 200], ["CREDIT-INVOICE", -200], ["CREDIT-INVOICE", 200]])("a %s of %i reduces the total", async (sale_invoice_type, gross_price) => {
+  // It books the old underscore type as an ordinary sale, so that one is owed by the customer.
+  it.each([["CREDIT_INVOICE", 200, 700], ["CREDIT-INVOICE", -200, 300], ["CREDIT-INVOICE", 200, 300]])("a %s of %i gives a total of %i", async (sale_invoice_type, gross_price, total) => {
     const invoices = [
       invoice({ id: 1, gross_price: 500 }),
       invoice({ id: 2, sale_invoice_type, gross_price }),
@@ -316,7 +317,7 @@ describe("CREDIT_INVOICE sign normalization", () => {
     const handler = setupReceivables(invoices);
     const result = await handler({ as_of_date: "2024-01-31" });
     const data = parse((result.content[0] as { text: string }).text);
-    expect(data.total_unpaid_face_value).toBe(300);
+    expect(data.total_unpaid_face_value).toBe(total);
   });
 });
 
