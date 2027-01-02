@@ -22,7 +22,7 @@ function nativeGetSetup(itemPatch:Record<string,unknown>={},journalMode="valid")
     {accounts_id:1020,accounts_dimensions_id:12762251,type:"D",amount:.03,base_amount:.03,cl_currencies_id:"EUR"},
   ]};
   const api:any={transactions:{invalidateListCache:vi.fn(),listAll:vi.fn(async()=>[source,mirror]),get:vi.fn(async(id:number)=>id===14318149?source:mirror),
-    confirm:vi.fn(async()=>{source={...original,status:"CONFIRMED",items:[item]};return{};}),delete:vi.fn(async()=>({}))},
+    withConfirmLock:async(_key:unknown,run:()=>Promise<unknown>)=>run(),confirm:vi.fn(async()=>{source={...original,status:"CONFIRMED",items:[item]};return{};}),delete:vi.fn(async()=>({}))},
     journals:{invalidateListCache:vi.fn(),listAllWithPostings:vi.fn(async()=>source.status!=="CONFIRMED"||journalMode==="missing"?[]:journalMode==="ambiguous"?[journal,{...journal,id:29608401}]:[journal])},
     clients:{findByName:vi.fn(async()=>[{id:2025557,name:"Test OÜ"}])},readonly:{
       getBankAccounts:vi.fn(async()=>[{accounts_dimensions_id:12637392,iban_code:"EE123456789012345678"},{accounts_dimensions_id:12762251,iban_code:"BE08905767222113"}]),
@@ -84,7 +84,7 @@ function setup(kind: "signed" | "native" | "fx" | "one_in" | "one_out" = "signed
   const afterConfirm=vi.fn(); const afterUpdate=vi.fn();
   const api: any={transactions:{invalidateListCache:vi.fn(),listAll:vi.fn(async()=>kind.startsWith("one_")?[source]:[source,mirror]),
     get:vi.fn(async(id:number)=>id===1?source:mirror),update:vi.fn(async(_id:number,body:any)=>{source={...source,...body};afterUpdate();return{};}),
-    confirm:vi.fn(async()=>{source={...source,status:"CONFIRMED",items:[{accounts_id:1020,accounts_dimensions_id:200,
+    withConfirmLock:async(_key:unknown,run:()=>Promise<unknown>)=>run(),confirm:vi.fn(async()=>{source={...source,status:"CONFIRMED",items:[{accounts_id:1020,accounts_dimensions_id:200,
       amount:fx?108:100,base_amount:100,cl_currencies_id:fx?"USD":"EUR",...(fx?{currency_rate:1.08}:{})}]};afterConfirm();return{};}),delete:vi.fn(async()=>({}))},
     journals:{invalidateListCache:vi.fn(),listAllWithPostings:vi.fn(async()=>source.status==="CONFIRMED"?[journal]:[])},
     clients:{findByName:vi.fn(async()=>[{id:99,name:"Test OÜ"}])},readonly:{getBankAccounts:vi.fn(async()=>bankAccounts),getAccountDimensions:vi.fn(async()=>dimensions),getInvoiceInfo:vi.fn(async()=>({invoice_company_name:"Test OÜ"}))}};
@@ -143,8 +143,9 @@ it("rereads only the days around the pair before the delete, with both legs insi
   const f=setup();await f.execute();
   expect(f.api.transactions.delete).toHaveBeenCalledExactlyOnceWith(2);
   const ranges=f.api.journals.listAllWithPostings.mock.calls.map((call:unknown[])=>call[0] as {start_date:string;end_date:string}|undefined).filter((range:{start_date:string}|undefined)=>range?.start_date);
-  expect(ranges).toHaveLength(1);
-  expect(ranges[0].start_date<"2026-10-01"&&ranges[0].end_date>"2026-10-01").toBe(true);
+  // Once under the confirm lock (cached in the real API unless something was written) and once before the delete.
+  expect(ranges).toHaveLength(2);
+  for(const range of ranges) expect(range.start_date<"2026-10-01"&&range.end_date>"2026-10-01").toBe(true);
 });
 it("keeps the mirror when another journal changed state during the run",async()=>{
   const f=setup();let confirmed=false;f.afterConfirm.mockImplementation(()=>{confirmed=true;});

@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 313650,
-    "descriptionsBytes": 38033,
-    "inputSchemasBytes": 238635,
+    "toolsListBytes": 314044,
+    "descriptionsBytes": 38226,
+    "inputSchemasBytes": 238836,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -1710,7 +1710,7 @@
         "openWorldHint": false,
         "readOnlyHint": false
       },
-      "description": "Confirm a bank transaction by providing distribution rows. If the transaction has no clients_id (common for CAMT imports), pass clients_id — otherwise the API rejects with 'buyer or supplier is missing'. A clients_id that differs from the client already on the transaction is refused unless replace_client is true. For invoice distributions, clients_id is auto-resolved from the invoice. A transaction whose client differs from the linked invoice's client is refused (linked_invoice_client_mismatch) because the journal takes its client from the transaction; approve the swap with reassign_client_to_invoice. The second bank row of an own transfer that a journal already books is refused (possible_duplicate_posting). After an invoice-linked confirm the resulting registration journal is re-read and checked against the invoice client and both postings.",
+      "description": "Confirm a bank transaction by providing distribution rows. If the transaction has no clients_id (common for CAMT imports), pass clients_id — otherwise the API rejects with 'buyer or supplier is missing'. A clients_id that differs from the client already on the transaction is refused unless replace_client is true. For invoice distributions, clients_id is auto-resolved from the invoice. A transaction whose client differs from the linked invoice's client is refused (linked_invoice_client_mismatch) because the journal takes its client from the transaction; approve the swap with reassign_client_to_invoice. The second bank row of an own transfer is refused (possible_duplicate_posting) when a journal up to 3 days away books the same amount; 4-7 days away, or a fee or exchange-rate difference, only warns after booking: use reconcile_inter_account_transfers or block_on_duplicate: true to check those first. After an invoice-linked confirm the resulting registration journal is re-read and checked against the invoice client and both postings.",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -1729,7 +1729,7 @@
             "type": "array"
           },
           "block_on_duplicate": {
-            "description": "Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the transfer's second row is refused, weaker matches warn).",
+            "description": "Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the same amount within 3 days is refused; a journal 4-7 days away or a fee or exchange-rate difference warns after booking).",
             "type": "boolean"
           },
           "camt_review_digest": {
@@ -11977,7 +11977,7 @@
                 "type": "string"
               }
             ],
-            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Omit number_suffix to get the next free number of the default invoice series (or of number_prefix) proposed in the preview; a given number_suffix is used as is, with number_prefix if given (not for a credit note: it takes the original's number + K). Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?}); on any identity conflict the create is refused and neither the client nor the invoice is created."
+            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Omit number_suffix to get the next free number of the default invoice series (or of number_prefix) proposed in the preview; a given number_suffix is used as is, with number_prefix if given (not for a credit note: it takes the original's number + K). Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?, is_physical_entity?}; a new Estonian company needs reg_code, a private person is_physical_entity: true, set only when the owner says so); on any identity conflict the create is refused and neither the client nor the invoice is created."
           },
           "payment_status": {
             "description": "read=list: PAID|PARTIALLY_PAID|NOT_PAID (unpaid rows read back with payment_status \"\" or null).",

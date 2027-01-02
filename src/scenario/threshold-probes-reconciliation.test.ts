@@ -102,7 +102,7 @@ function oneSidedSetup() {
     accounts_id: 1020, accounts_dimensions_id: 100, clients_id: 5, bank_account_name: "Test OÜ", bank_account_no: "EE987654321098765432" };
   hooks.bankAccountReads = 0;
   const api = {
-    transactions: { listAll: vi.fn().mockResolvedValue([row]), invalidateListCache: vi.fn(), get: vi.fn(async () => ({ ...row })), update: vi.fn(), confirm: vi.fn(async () => ({})), delete: vi.fn() },
+    transactions: { listAll: vi.fn().mockResolvedValue([row]), invalidateListCache: vi.fn(), get: vi.fn(async () => ({ ...row })), update: vi.fn(), withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(async () => ({})), delete: vi.fn() },
     saleInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), invalidateListCache: vi.fn() },
     purchaseInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), invalidateListCache: vi.fn() },
     journals: { listAll: vi.fn().mockResolvedValue([]), listAllWithPostings: vi.fn().mockResolvedValue([]), invalidateListCache: vi.fn() },

@@ -51,7 +51,7 @@ export const INTER_ACCOUNT_REVIEW_SPECS = {
   counterpart_lacks_own_origin: reconciliation("counterpart_lacks_own_origin",
     confirmOrDeleteInline("The mirror leg lacks own-origin evidence, so it is not deleted automatically: delete it inline after the owner approves.")),
   conflicting_transfer_amounts: reconciliation("conflicting_transfer_amounts",
-    confirmOrDeleteInline("The legs' EUR amounts conflict: check both statements and book the transfer once at the correct EUR amount; verify the mirror and get the owner's approval before removing it.")),
+    confirmOrDeleteInline("The EUR amounts of the legs, or of a leg and an existing journal, conflict (each bank states its own value of a currency exchange): check both statements and book the transfer once at the correct EUR amount, never beside a journal that already books it; verify the mirror and get the owner's approval before removing it.")),
   instruction_id_conflict: reconciliation("instruction_id_conflict",
     confirmOrDeleteInline(`The payment instruction id names another candidate: ${CONFIRM_ONE_LEG_INLINE}.`)),
   instruction_id_unavailable: reconciliation("instruction_id_unavailable",

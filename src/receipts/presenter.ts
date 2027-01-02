@@ -819,6 +819,8 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
       }
     : undefined;
 
+  const previews = result.results.filter(row => row.status === "dry_run_preview");
+  const everyConfirmHeld = previews.length > 0 && previews.every(row => row.confirm_hold !== undefined);
   const summaryInput = {
     status,
     message,
@@ -830,7 +832,10 @@ export function renderReceiptBatchCompact(input: ReceiptBatchCompactInput): { su
     samples,
     ...(next_action !== undefined ? { next_action } : {}),
     ...(next_action !== undefined && result.planHandles?.create_and_confirm !== undefined ? {
-      next_action_note: "This profile cannot later confirm drafts made with mode='create'. Recommend mode='create_and_confirm' with " +
+      next_action_note: everyConfirmHeld
+        ? "Do not recommend mode='create_and_confirm': it would leave every receipt for review and create nothing (results[].confirm_hold). " +
+          "mode='create' makes drafts after the owner approves; this profile cannot confirm them, so the owner checks and confirms them in e-arveldaja."
+        : "This profile cannot later confirm drafts made with mode='create'. Recommend mode='create_and_confirm' with " +
         "plan_handles.create_and_confirm and the other next_action args unchanged, but only after the owner approves its complete effects " +
         "(get_execution_plan_page, section='reviews', detail='full'). A plan handle is not approval.",
     } : {}),

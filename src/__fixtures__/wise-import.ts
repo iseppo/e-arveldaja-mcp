@@ -107,7 +107,7 @@ export function createWiseImportFixture(
           if (row && typeof row === "object") Object.assign(row, patch);
           return {};
         }),
-        confirm: vi.fn<(id: number) => Promise<unknown>>().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn<(id: number) => Promise<unknown>>().mockResolvedValue({}),
       },
       purchaseInvoices: options.purchaseInvoices === undefined ? undefined : {
         invalidateListCache: vi.fn<() => void>(),

@@ -689,7 +689,7 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const runtime = createTestRuntimeSafetyContext();
     const ops = createSaleInvoiceOperations(api, runtime);
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Brand New Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Brand New Buyer OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     expect(prepared.value.projection.client_resolution).toBe("would_create");
@@ -994,9 +994,9 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const clientCreate = vi.fn();
     const api = makeApi({ create }, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Client A OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Client A OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
-    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { ...DATES, client: { name: "Client B OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    const outcome = await ops.run({ mode: "execute", action: "create", planHandle: prepared.value.planHandle, payload: { ...DATES, client: { name: "Client B OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(outcome.ok).toBe(false);
     if (outcome.ok) return;
     expect(outcome.error.code).toBe("plan_drift");
@@ -1073,11 +1073,23 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     expect(create).not.toHaveBeenCalled();
   });
 
+  it("prepare create asks for the identity of a new customer given by name alone, before any approval", async () => {
+    const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]), create: vi.fn() });
+    const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
+    const outcome = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Brand New Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    // The owner sees which customer the question is about; there is no plan to approve.
+    expect(outcome).toMatchObject({ ok: true, value: {
+      mode: "refused_preview", category: "legal_entity_identity_required",
+      preview: { client_resolution: "would_create", client_name: expect.stringContaining("Brand New Buyer"), error: expect.stringContaining("registry code") },
+    } });
+    expect(outcome).not.toHaveProperty("value.planHandle");
+  });
+
   it("FixB: prepare create with a would_create client STILL issues a plan handle (positive control)", async () => {
     const clientCreate = vi.fn();
     const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
-    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Brand New Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    const prepared = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Brand New Buyer OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     expect(prepared.ok).toBe(true);
     if (!prepared.ok || prepared.value.mode !== "prepare") throw new Error("prepare failed");
     expect(typeof prepared.value.planHandle).toBe("string");

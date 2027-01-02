@@ -9,6 +9,7 @@ import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { desandboxAllStrings, renderExternalEntity } from "../external-text-renderer.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { isRecord } from "../record-utils.js";
+import { validateLegalEntityIdentity } from "../legal-entity-identity.js";
 import { resolveSupplierInternal } from "../tools/supplier-resolution.js";
 import { resolveOwnCompanyIdentifiers } from "../tools/own-company-identity.js";
 import { decodeApiResponseCritical, decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
@@ -100,6 +101,8 @@ interface InvoiceClientInput {
   readonly vat_no?: string;
   readonly iban?: string;
   readonly country?: string;
+  /** The owner's own statement that the customer is a private person: no registry code is needed. */
+  readonly is_physical_entity?: boolean;
 }
 
 /** Extract the inline `client` object from a create payload. Returns undefined
@@ -119,6 +122,7 @@ function parseClientInput(payload: Record<string, unknown> | undefined): Invoice
     ...(str(client.vat_no) !== undefined ? { vat_no: str(client.vat_no) } : {}),
     ...(str(client.iban) !== undefined ? { iban: str(client.iban) } : {}),
     ...(str(client.country) !== undefined ? { country: str(client.country) } : {}),
+    ...(typeof client.is_physical_entity === "boolean" ? { is_physical_entity: client.is_physical_entity } : {}),
   };
 }
 
@@ -152,7 +156,7 @@ function clientInputConflict(payload: Record<string, unknown> | undefined): Oper
     return fail<never>("client_input_conflict", "Provide EITHER clients_id OR an inline client object, not both.");
   }
   if (!hasClientsId && hasClientKey && parseClientInput(payload) === undefined) {
-    return fail<never>("client_invalid", "The inline client object is missing a non-blank name. Provide { name, reg_code?, vat_no?, iban?, country? } or a clients_id.");
+    return fail<never>("client_invalid", "The inline client object is missing a non-blank name. Provide { name, reg_code?, vat_no?, iban?, country?, is_physical_entity? } or a clients_id.");
   }
   return undefined;
 }
@@ -260,7 +264,9 @@ function boundPayloadProjection(fp: PlanRecord): Record<string, string | number 
 type InvoiceClientResolution =
   | { readonly status: "existing"; readonly clients_id: number }
   | { readonly status: "created"; readonly clients_id: number }
-  | { readonly status: "would_create"; readonly preview_name?: string; readonly reg_code?: string }
+  /** `refusal`: the create would refuse this customer until the owner gives its identity. */
+  | { readonly status: "would_create"; readonly preview_name?: string; readonly reg_code?: string; readonly is_physical_entity?: boolean
+      readonly refusal?: { readonly code: string; readonly message: string } }
   | { readonly status: "needs_input"; readonly code: string; readonly message: string };
 
 // Keep caller-supplied payload fields separate from the operation identity.
@@ -528,6 +534,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (clientPreview.kind === "needs_input") {
       return fail(clientPreview.code, clientPreview.message);
     }
+    if (clientPreview.kind === "refused") {
+      return ok({ mode: "refused_preview", action: "create", category: clientPreview.code, preview: { ...clientPreview.projection, error: clientPreview.message } });
+    }
     const { client_resolution, clients_id } = clientPreview.projection;
     let credit: SaleCreditNote | undefined;
     let number: SaleInvoiceNumber | undefined;
@@ -576,10 +585,13 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
   /** Read-only projection add-on describing how the inline `client` on a create
    * would resolve. `kind:"display"` (empty for non-create actions or a
    * clients_id-only payload) carries the projection; `kind:"needs_input"` is the
-   * P17 refusal (H13 conflict / self-match) — the caller must issue no handle. */
+   * P17 refusal (H13 conflict / self-match) — the caller must issue no handle.
+   * `kind:"refused"`: a new customer without a verified identity — no handle
+   * either, but the projection names the customer the question is about. */
   private async prepareClientPreview(input: SaleInvoicePrepareInput): Promise<
     | { readonly kind: "display"; readonly projection: Record<string, string | number | boolean> }
     | { readonly kind: "needs_input"; readonly code: string; readonly message: string }
+    | { readonly kind: "refused"; readonly code: string; readonly message: string; readonly projection: Record<string, string | number | boolean> }
   > {
     if (input.action !== "create") return { kind: "display", projection: {} };
     const hasClientsId = input.payload?.clients_id !== undefined && input.payload?.clients_id !== null;
@@ -594,14 +606,13 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     }
     if (resolved.status === "would_create") {
       const wrapped = wrapUntrustedOcr(resolved.preview_name ?? clientInput.name);
-      return {
-        kind: "display",
-        projection: {
-          client_resolution: "would_create",
-          ...(wrapped !== undefined ? { client_name: wrapped } : {}),
-          ...(resolved.reg_code !== undefined ? { client_reg_code: resolved.reg_code } : {}),
-        },
+      const projection = {
+        client_resolution: "would_create",
+        ...(wrapped !== undefined ? { client_name: wrapped } : {}),
+        ...(resolved.reg_code !== undefined ? { client_reg_code: resolved.reg_code } : {}),
+        ...(resolved.is_physical_entity === true ? { client_is_private_person: true } : {}),
       };
+      return resolved.refusal ? { kind: "refused", ...resolved.refusal, projection } : { kind: "display", projection };
     }
     return { kind: "display", projection: {} };
   }
@@ -782,7 +793,8 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         operatorSuppliedName: true,
         // A sales-created customer is a CLIENT, not a supplier — invert the
         // resolver's supplier-only default so it appears in customer lists.
-        _resolveSupplierOverrides: { country: clientInput.country ?? "EST", role: { is_client: true, is_supplier: false } },
+        _resolveSupplierOverrides: { country: clientInput.country ?? "EST", role: { is_client: true, is_supplier: false },
+          ...(clientInput.is_physical_entity !== undefined ? { is_physical_entity: clientInput.is_physical_entity } : {}) },
       },
     );
 
@@ -803,10 +815,16 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       return { status: "created", clients_id: resolution.client.id };
     }
     if (!execute) {
+      // The create refuses an unverified identity, so say it before the owner approves.
+      const preview = resolution.preview_client;
+      const identity = validateLegalEntityIdentity({ reg_code: preview?.code, vat_no: preview?.invoice_vat_no, country: preview?.cl_code_country,
+        is_physical_entity: clientInput.is_physical_entity });
       return {
         status: "would_create",
         ...(resolution.preview_client?.name !== undefined ? { preview_name: resolution.preview_client.name } : {}),
         ...(clientInput.reg_code !== undefined ? { reg_code: clientInput.reg_code } : {}),
+        ...(clientInput.is_physical_entity !== undefined ? { is_physical_entity: clientInput.is_physical_entity } : {}),
+        ...(identity.ok ? {} : { refusal: { code: identity.code, message: `${identity.reason} Ask the owner: for an Estonian company supply client.reg_code (registry code), for a private person client.is_physical_entity: true (only when the owner says so). A customer already in e-arveldaja, and any other foreign company, is given by clients_id. No plan was issued.` } }),
       };
     }
     return { status: "needs_input", code: "client_unresolved", message: "Could not resolve or create the customer from the provided client fields — supply a clients_id or a verified identity." };

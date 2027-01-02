@@ -1448,7 +1448,7 @@ describe("pdf workflow tools", () => {
       expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
     });
 
-    it("USD invoice without base_gross_price: skipped note, no false duplicate warning", async () => {
+    it("USD invoice without base_gross_price: compared at its own rate, no false duplicate warning", async () => {
       const filePath = createTempInvoiceFile("usd.pdf", "%PDF-pdf-bytes");
       mockedResolveFileInput.mockResolvedValue({ path: filePath });
       const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
@@ -1463,17 +1463,38 @@ describe("pdf workflow tools", () => {
         currency: "USD",
         currency_rate: 1.1,
         gross_price: 124,
-        // no base_gross_price — no EUR figure available.
+        // no base_gross_price: 112.73 EUR at the invoice's rate
       }));
       const payload = parseToolPayload<CreatePurchaseInvoiceFromPdfPayload>(response.content[0]!.text);
 
       expect(response.isError).not.toBe(true);
       expect(api.purchaseInvoices.createAndSetTotals).toHaveBeenCalledTimes(1);
-      expect(payload.warnings?.some((w: string) => w.includes("no EUR-equivalent gross amount"))).toBe(true);
-      expect(payload.warnings?.some((w: string) => w.includes("POSSIBLE duplicate"))).toBe(false);
+      expect(payload.warnings?.some((w: string) => w.includes("no EUR-equivalent gross amount"))).not.toBe(true);
+      expect(payload.warnings?.some((w: string) => w.includes("POSSIBLE duplicate"))).not.toBe(true);
       expect(payload.possible_duplicate_postings).toBeUndefined();
-      // The journals lister was never consulted — the scan was skipped, not run.
-      expect(api.journals.listAllWithPostings).not.toHaveBeenCalled();
+      expect(api.journals.listAllWithPostings).toHaveBeenCalled();
+    });
+
+    it("USD invoice without base_gross_price: block_on_duplicate refuses a posting of its EUR value at its own rate", async () => {
+      const filePath = createTempInvoiceFile("usd.pdf", "%PDF-pdf-bytes");
+      mockedResolveFileInput.mockResolvedValue({ path: filePath });
+      const { handler, api } = setupPdfWorkflowTool("create_purchase_invoice_from_pdf", {
+        readonly: {
+          getBankAccounts: vi.fn().mockResolvedValue(bankAccounts),
+          getAccountDimensions: vi.fn().mockResolvedValue(accountDimensions),
+        },
+        journals: { listAllWithPostings: vi.fn().mockResolvedValue([JSON.parse(JSON.stringify(duplicateJournal).replaceAll("124", "112.73"))]) },
+      });
+
+      const response = await handler(baseArgs(filePath, {
+        currency: "USD",
+        currency_rate: 1.1,
+        gross_price: 124, // 112.73 EUR
+        block_on_duplicate: true,
+      }));
+      expect(response.isError).toBe(true);
+      expect(parseToolPayload<{ category: string }>(response.content[0]!.text).category).toBe("possible_duplicate_posting");
+      expect(api.purchaseInvoices.createAndSetTotals).not.toHaveBeenCalled();
     });
 
     it("blocks and explains both verified and unverified postings on one journal", async () => {

@@ -38,7 +38,7 @@ function setup() {
       listAll: vi.fn().mockResolvedValue([matchingTx]),
       get: vi.fn().mockResolvedValue({ ...matchingTx }),
       update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockResolvedValue({}),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
     },
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([matchingSale]) },
     purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },

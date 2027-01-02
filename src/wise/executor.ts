@@ -2139,15 +2139,18 @@ async function runWiseImport(
             return snapshotBankTransaction(detail);
           };
           try {
-            let expectedTransaction = await guardInterAccount();
-            if (command.client_update) {
-              await api.transactions.update(apiId, command.client_update);
-              clientUpdated = true;
-              expectedTransaction = await guardInterAccount();
-            }
-            if (!command.confirmation_distribution) throw new Error("Inter-account confirmation distribution is missing");
-            await api.transactions.confirm(apiId, command.confirmation_distribution, {
-              expectedTransaction, expectedLinkedInvoices: {},
+            // The other bank's row confirmed at the same time waits for this check and confirm, or this one sees its journal.
+            await api.transactions.withConfirmLock("own_transfer", async () => {
+              let expectedTransaction = await guardInterAccount();
+              if (command.client_update) {
+                await api.transactions.update(apiId, command.client_update);
+                clientUpdated = true;
+                expectedTransaction = await guardInterAccount();
+              }
+              if (!command.confirmation_distribution) throw new Error("Inter-account confirmation distribution is missing");
+              await api.transactions.confirm(apiId, command.confirmation_distribution, {
+                expectedTransaction, expectedLinkedInvoices: {},
+              });
             });
             successfulCommands.add(command.row_key);
             const createdEntry = created.find(entry => entry.api_id === apiId);

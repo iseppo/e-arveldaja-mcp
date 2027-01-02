@@ -5,6 +5,7 @@ import {
   renderExactMatchCompact,
   renderExactMatchPayload,
   renderInterAccountCompact,
+  buildReconInterAccountResultDetailItems,
 } from "./presenter.js";
 import { renderDuplicatePostingSuspects } from "../../bank-posting-duplicate-guard.js";
 import { mcpPayloadBytes, RESPONSE_BUDGETS } from "../../response-budget.js";
@@ -957,5 +958,13 @@ describe("document_reference_candidates rendering (okt 2026 finding 5)", () => {
     expect(warning?.message).not.toContain("990011223344");
     expect(warning?.message).toContain("suggestion scores only rank candidates");
     expect(warning?.message).toContain("document_reference_exact");
+  });
+});
+
+describe("guided transfer results name the row that is confirmed", () => {
+  it("is the incoming row with keep_side incoming, else the outgoing one", () => {
+    const match = makeInterAccount(2);
+    match.matchedPairs[1] = { ...match.matchedPairs[1]!, date_in: "2026-03-04", incoming_action: "would_confirm", outgoing_action: "would_delete_duplicate", kept_side: "incoming" };
+    expect(buildReconInterAccountResultDetailItems(match)).toMatchObject([{ data: { id: 0, date: "2026-03-03" } }, { data: { id: 10001, date: "2026-03-04" } }]);
   });
 });

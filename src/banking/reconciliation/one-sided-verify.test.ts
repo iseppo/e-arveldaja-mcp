@@ -38,7 +38,7 @@ function setup() {
       invalidateListCache: vi.fn(),
       get: vi.fn(async () => ({ ...row })),
       update: vi.fn(),
-      confirm: vi.fn(async () => ({})),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(async () => ({})),
       delete: vi.fn(),
     },
     saleInvoices: { listAll: vi.fn().mockResolvedValue([]), get: vi.fn(), invalidateListCache: vi.fn() },

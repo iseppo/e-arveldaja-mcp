@@ -4422,6 +4422,12 @@ describe("mixed fixed-asset supplier history goes to review (Astra D3)", () => {
     expect(result.llm_fallback?.confidence).toBe("medium");
     expect(result.llm_fallback?.confidence_signals).toContain("booking_history_conflict");
     expect(result.notes).toContain(conflictNote);
+    // The approval says what execute will do: nothing in this mode, a draft in the other.
+    expect(result.confirm_hold).toContain("create nothing: confidence is medium");
+    const reviews = (handle: string) => (ops as unknown as { runtimeSafetyContext: ReturnType<typeof createTestRuntimeSafetyContext> })
+      .runtimeSafetyContext.planStore.inspect(handle).reviews;
+    expect(reviews(dry.value.planHandles!.create_and_confirm)).toMatchObject([{ create_invoice: false, confirm_invoice: false, upload_document: false, held_for_review: result.confirm_hold }]);
+    expect(reviews(dry.value.planHandles!.create)).toMatchObject([{ create_invoice: true, confirm_invoice: false }]);
     const executed = await ops.runBatch({ ...baseRun, executionMode: "create_and_confirm", dryRun: false, approvedManifest: dry.value.manifest, planHandle: dry.value.planHandles!.create_and_confirm });
     if (!executed.ok) throw new Error("execution failed");
     expect(executed.value.results[0]!.status).toBe("needs_review");

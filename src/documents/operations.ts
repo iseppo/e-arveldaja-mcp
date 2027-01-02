@@ -289,7 +289,7 @@ export async function computeEffectiveBooking(
   // predates this check (create recomputes this model before any write).
   const totalsPreview = previewPurchaseInvoiceTotals(invoiceData, booking.vatPrice, booking.grossPrice, isVatReg, accounts);
   if (!totalsPreview.ok) return fail(totalsPreview.code, totalsPreview.message, "never");
-  const grossAmountEur = currencyCode === "EUR" ? totalsPreview.gross : booking.baseGrossPrice;
+  const grossAmountEur = currencyCode === "EUR" ? totalsPreview.gross : booking.baseGrossPrice ?? totalsPreview.base?.gross;
 
   // Every material write value is bound: source identity, supplier id +
   // canonical name, number, dates, term, EFFECTIVE items (accounts,

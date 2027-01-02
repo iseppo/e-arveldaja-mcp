@@ -79,7 +79,7 @@ it("keeps the earlier sale invoice on a tie even when the future invoice is only
   const later = { ...matchingSale(), id: 502, number: "INV-2", create_date: "2026-01-12" };
   const row = withSignedCamtMarker(matchingTx(), "CRDT");
   const { operations } = setup({
-    transactions: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row), update: vi.fn(), confirm: vi.fn() },
+    transactions: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row), update: vi.fn(), withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn() },
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([later, earlier]) },
   });
   const outcome = await operations.suggestMatches({ minConfidence: undefined, blockOnDuplicate: undefined });
@@ -215,7 +215,7 @@ describe("transaction_ids limit", () => {
         listAll: vi.fn().mockResolvedValue(rows),
         get: vi.fn(async (id: number) => rows.find(row => row.id === id)),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
         delete: vi.fn().mockResolvedValue({}),
       },
       saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(sales) },
@@ -291,7 +291,7 @@ function setupThirdPartyPayer() {
       listAll: vi.fn().mockResolvedValue([thirdPartyTx()]),
       get: vi.fn().mockResolvedValue(thirdPartyTx()),
       update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockResolvedValue({}),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
       delete: vi.fn().mockResolvedValue({}),
     },
     saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([thirdPartySale()]) },
@@ -378,7 +378,7 @@ function setupTwoTxLedgerCheck() {
         ? confirmedTxWithInvoiceItem(id, id === LEDGER_TX_ID ? 501 : 502)
         : (id === LEDGER_TX_ID ? matchingTx() : secondTx()))),
       update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockImplementation(async (id: number) => {
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockImplementation(async (id: number) => {
         confirmedIds.add(id);
         return {};
       }),
@@ -570,7 +570,7 @@ describe("BankReconciliationOperations", () => {
         listAll: vi.fn().mockResolvedValue([refRuleTx()]),
         get: vi.fn().mockResolvedValue(refRuleTx()),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
         delete: vi.fn().mockResolvedValue({}),
       },
       saleInvoices: { invalidateListCache: vi.fn(), listAll: salesListAll },
@@ -624,7 +624,7 @@ describe("BankReconciliationOperations", () => {
       return setup({
         transactions: {
           invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([row]), get: vi.fn().mockResolvedValue(row),
-          update: vi.fn().mockResolvedValue({}), confirm: vi.fn().mockResolvedValue({}), delete: vi.fn().mockResolvedValue({}),
+          update: vi.fn().mockResolvedValue({}), withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}), delete: vi.fn().mockResolvedValue({}),
         },
         saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(sales) },
         purchaseInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue(purchases) },
@@ -673,7 +673,7 @@ describe("BankReconciliationOperations", () => {
         listAll: vi.fn().mockResolvedValue([thirdPartyTx()]),
         get: vi.fn().mockResolvedValue(thirdPartyTx()),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
         delete: vi.fn().mockResolvedValue({}),
       },
       saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([{ ...thirdPartySale(), payment_status: "PARTIALLY_PAID" }]) },
@@ -775,7 +775,7 @@ describe("BankReconciliationOperations", () => {
         listAll: vi.fn().mockResolvedValue([matchingTx()]),
         get: vi.fn().mockResolvedValue(matchingTx()),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockRejectedValue(indeterminate),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockRejectedValue(indeterminate),
         delete: vi.fn().mockResolvedValue({}),
       },
     });
@@ -826,7 +826,7 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
         listAll: vi.fn().mockResolvedValue(transactions),
         get: vi.fn(async (id: number) => transactions.find(row => row.id === id)),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
         delete: vi.fn().mockResolvedValue({}),
       },
       saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
@@ -1139,7 +1139,7 @@ describe("suggestMatches document_reference_candidates (okt 2026 finding 5)", ()
       transactions: {
         ...cachedResource([], [tx]),
         get: vi.fn(async () => tx),
-        update: vi.fn(), confirm: vi.fn(), delete: vi.fn(),
+        update: vi.fn(), withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn(), delete: vi.fn(),
       },
       saleInvoices: cachedResource([], []),
       purchaseInvoices: cachedResource([], [ticketInvoice(701, `Ostukorvi/tellimuse nr: ${CART}`)]),
@@ -1210,7 +1210,7 @@ describe("executeExactConfirm document_reference_exact", () => {
         listAll: vi.fn(async () => transactions),
         get: vi.fn(async (id: number) => transactions.find(row => row.id === id)),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
         delete: vi.fn().mockResolvedValue({}),
       },
       saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },
@@ -1355,7 +1355,7 @@ describe("exchange-difference line on a EUR payment of a foreign invoice", () =>
         listAll: vi.fn().mockResolvedValue([wiseFxRow(amount)]),
         get: vi.fn().mockResolvedValue(wiseFxRow(amount)),
         update: vi.fn().mockResolvedValue({}),
-        confirm: vi.fn().mockResolvedValue({}),
+        withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
         delete: vi.fn().mockResolvedValue({}),
       },
       saleInvoices: { invalidateListCache: vi.fn(), listAll: vi.fn().mockResolvedValue([]) },

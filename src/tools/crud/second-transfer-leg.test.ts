@@ -282,6 +282,7 @@ describe("one side in another currency", () => {
     await w.confirm(usd, [{ dim: LHV, amount: 92.41 }]);
     const answer = await w.confirm(await w.row(LHV, -92.45), [{ dim: WISE, amount: 92.45 }]);
     expect(answer.exchange_differing_journal_ids).toEqual([w.journalOf(usd)]);
+    expect(answer.warnings?.join(" ")).toContain("invalidate one of the two rows after the owner approves and keep the EUR row");
   });
 
   it("names nothing beyond 3 %, for a transfer back, beyond 7 days or between two EUR rows", async () => {
@@ -305,6 +306,17 @@ describe("one side in another currency", () => {
     const again = await w.row(WISE, 100, DAY, { usdRate: 1.0818 });
     const answer = await w.confirm(again, [{ dim: LHV, amount: Number(w.ledger.transactions.get(again)!.base_amount) }]);
     expect(answer.exchange_differing_journal_ids).toEqual(first.exchange_differing_journal_ids);
+  });
+
+  it("block_on_duplicate books nothing when the bank rows that could show the other currency cannot be read", async () => {
+    const w = world();
+    await w.confirm(await w.row(WISE, 100, DAY, { usdRate: 1.0821 }), [{ dim: LHV, amount: 92.41 }]);
+    const eur = await w.row(LHV, -92.45);
+    w.ledger.faults.push({ method: "GET", path: "/transactions", status: "timeout" });
+    expect(await w.confirm(eur, [{ dim: WISE, amount: 92.45 }], { block_on_duplicate: true }))
+      .toMatchObject({ category: "duplicate_scan_unavailable", mutation_occurred: false });
+    expect(w.status(eur)).toBe("PROJECT");
+    expect((await w.confirm(eur, [{ dim: WISE, amount: 92.45 }], { block_on_duplicate: true })).category).toBe("possible_duplicate_posting");
   });
 
   it("block_on_duplicate refuses it, as every weaker match", async () => {

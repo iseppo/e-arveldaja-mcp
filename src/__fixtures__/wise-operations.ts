@@ -43,7 +43,7 @@ export function setup(): {
       create,
       get: vi.fn(),
       update: vi.fn().mockResolvedValue({}),
-      confirm: vi.fn().mockResolvedValue({}),
+      withConfirmLock: async (_key: unknown, run: () => Promise<unknown>) => run(), confirm: vi.fn().mockResolvedValue({}),
     },
     purchaseInvoices: undefined,
   };

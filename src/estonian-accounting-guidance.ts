@@ -538,7 +538,7 @@ export function buildCamtDuplicateReviewGuidance(params: {
 }): ReviewGuidance {
   return params.hasConfirmedMatch
     ? {
-        recommendation: "Recommendation: by default keep the older, already confirmed entry, add the CAMT bank_ref_number and any other missing bank metadata to it, and do not duplicate the same bank movement with a new record.",
+        recommendation: "Recommendation: by default keep the older, already confirmed entry and do not duplicate the same bank movement with a new record. A missing payment reference, counterparty name or description can be added to it. The bank's own reference (bank_ref_number) and the counterparty IBAN cannot: they are read-only in e-arveldaja, and deleting the duplicate loses them if the kept entry lacks them.",
         compliance_basis: [
           BASIS_RPS_DOCUMENT,
           BASIS_RPS_SUBSTANCE,

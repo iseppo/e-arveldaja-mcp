@@ -197,11 +197,16 @@ export type UncoveredByNonMovingJournal = { status: "uncovered"; kind: "does_not
  * A Lane B outcome, or an `uncovered` review: a matched journal that does not
  * move the transfer (`does_not_move`), journals moving it under a label no leg
  * carries (`moves_transfer_other_label`), or several journals (or a draft)
- * claiming a leg's bank reference (`competing_claims`). The last two may
- * already book this transfer; `journal_ids` lists every one.
+ * claiming a leg's bank reference (`competing_claims`). Those two may
+ * already book this transfer; `journal_ids` lists every one. Or the journal
+ * registers another row of a leg's own account with another bank reference
+ * (`registers_other_row`): an equal transfer, not this one; `journal_ids` are
+ * the other journals that may book the leg. A pair whose two rows are booked by
+ * two journals also has the second row's (`counterpart_journal_id`).
  */
-export type TransferResolution = InterAccountResolution | UncoveredByNonMovingJournal
-  | { status: "uncovered"; kind: "moves_transfer_other_label" | "competing_claims"; journal_ids: number[] };
+export type TransferResolution = (InterAccountResolution & { counterpart_journal_id?: number }) | UncoveredByNonMovingJournal
+  | { status: "uncovered"; kind: "moves_transfer_other_label" | "competing_claims"; journal_ids: number[] }
+  | { status: "uncovered"; kind: "registers_other_row"; journal_id: number; row_id: number; leg_id: number; journal_ids: number[] };
 
 /**
  * The live journals (registered or not) whose document number carries the bank
@@ -541,6 +546,24 @@ export function nearbyTransferJournals(
 }
 
 /**
+ * The other journals that could book this row as well as `journalId` does: they
+ * move its amount the same way within `maxGap` days, and neither register nor
+ * name another row of its account, nor are `taken` by one. With any of them the
+ * row may be an equal transfer that is not booked, so it is never offered for
+ * deletion. None when `journalId` carries the row's own bank reference.
+ */
+export function otherPossibleBookings(
+  journals: readonly Journal[], rows: readonly Transaction[], tx: Transaction, targetDim: number, amountEur: number,
+  journalId: number, taken: ReadonlySet<number>, maxGap: number,
+): number[] {
+  if (journalsClaimingTransferReference([tx], journals.filter(journal => journal.id === journalId)).length > 0) return [];
+  const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, rows);
+  const namesAnotherRow = journalNamesAnotherRowOf(tx, rows);
+  return nearbyTransferJournals(journals, tx, targetDim, amountEur, journal => journal.id === journalId || taken.has(journal.id!) ||
+    registersOwnRow(journal) || namesAnotherRow(journal), maxGap);
+}
+
+/**
  * The journals that already book the transfer `tx` would book against
  * `targetDim`: {@link nearbyTransferJournals} within `maxGap` days at one of
  * `amountsEur`, moving the row's account the way the row does. A stored `D`
@@ -564,7 +587,8 @@ export function journalsBookingTransfer(
  * left LHV, the 100 USD that reached Wise are worth 92.41). "Close" is the limit
  * reconciliation uses for such a difference (`fxLineLimitCents`, max(1 EUR, 3 %),
  * the provider's fee included). `isForeign`: whether a journal's own bank row is
- * in another currency, asked only for a EUR row. Warning only.
+ * in another currency, asked only for a EUR row ({@link journalRegistersForeignRow}).
+ * confirm_transaction warns on them; reconciliation and the analysis hold the row.
  */
 export function exchangeDifferingTransferJournals(
   journals: readonly Journal[], tx: Transaction, targetDim: number, isForeign: (journal: Journal) => boolean, booksOther: (journal: Journal) => boolean,
@@ -583,6 +607,21 @@ export function exchangeDifferingTransferJournals(
       Math.abs(toUtcDay(journal.effective_date) - toUtcDay(tx.date)) / 86_400_000 <= DUPLICATE_SCAN_WINDOW_DAYS &&
       (foreignRow || isForeign(journal)) && !booksOther(journal) ? [journal.id] : [];
   });
+}
+
+/** Whether a journal registers a bank row in another currency than EUR. */
+export function journalRegistersForeignRow(transactions: readonly Transaction[]): (journal: Journal) => boolean {
+  return journal => journal.operation_type === "TRANSACTION" && journal.operations_id != null &&
+    (transactions.find(tx => tx.id === journal.operations_id)?.cl_currencies_id ?? "EUR").toUpperCase() !== "EUR";
+}
+
+/** Why a row is held on {@link exchangeDifferingTransferJournals}. */
+export function exchangeDifferingJournalReason(tx: Transaction, amountEur: number, account: string, otherAccount: string, journalIds: readonly number[]): string {
+  // The EUR account must carry the amount its own bank states, so a EUR row replaces the foreign row's registration.
+  const sameTransfer = (tx.cl_currencies_id ?? "EUR").toUpperCase() === "EUR"
+    ? `it is booked at the other bank's EUR value, which leaves ${account} off its statement. Never confirm this row beside it: after the owner approves, find the foreign-currency row that the journal registers, invalidate that row, confirm transaction ${tx.id} (the EUR bank's own amount), then delete the foreign-currency row`
+    : "it is already booked: never confirm this row, delete it after the owner approves";
+  return `Journal(s) ${journalIds.map(id => `#${id}`).join(", ")} already move a close EUR amount between ${account} and ${otherAccount} in this direction, and one side is in another currency, so the two banks can state different EUR values: transaction ${tx.id} (${amountEur} EUR) may be the other side of that transfer. Compare both bank statements. If it is the same transfer, ${sameTransfer} (importing the statement again may bring a deleted row back: then delete it again). Only if the statements show a separate transfer, confirm it inline after the owner approves.`;
 }
 
 /** One side of an own transfer, as {@link feeDifferingTransferJournals} looks for its booking. */
@@ -658,7 +697,8 @@ export function feeDifferingJournalReason(
  * the fee tolerance. A self-IBAN never proves a reciprocal transfer. With
  * `feeLimitGap` the wider {@link transferFeeLimitCents} applies: both rows are
  * known to name each other's account, so booking each alone books one transfer
- * twice. */
+ * twice. With a side in another currency each bank states its own EUR value, so
+ * more may arrive than left: `exchangeOnly`, which no fee explains. */
 export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, reciprocalIbans = false, feeLimitGap?: number) {
   const aAmount = comparableTransactionAmount(a);
   const bAmount = comparableTransactionAmount(b);
@@ -671,12 +711,15 @@ export function possibleFeePair(a: Transaction, b: Transaction, maxGap: number, 
   const [out, inc] = aDir === "incoming" || bDir === "outgoing" ? [b, a] : [a, b];
   const outCents = Math.abs(toCents(out === a ? aAmount : bAmount));
   const incCents = Math.abs(toCents(out === a ? bAmount : aAmount));
-  if (directionsProven && outCents < incCents) return undefined;
+  const foreign = [a, b].some(row => (row.cl_currencies_id ?? "EUR").toUpperCase() !== "EUR");
+  const exchangeOnly = directionsProven && outCents < incCents;
+  if (exchangeOnly && !foreign) return undefined;
   // Compare integer cents so exactly 2% (e.g. 100.50 minus 98.49) stays held.
   const larger = Math.max(outCents, incCents);
-  const tolerance = Math.max(100, larger / 50, feeLimitGap === undefined ? 0 : transferFeeLimitCents(larger, a.date, b.date, feeLimitGap));
-  if (!(reciprocalIbans && directionsProven) && Math.abs(outCents - incCents) > tolerance) return undefined;
-  return { out, inc, directionsProven, aAmount, bAmount };
+  const tolerance = Math.max(100, larger / 50, feeLimitGap === undefined ? 0 : transferFeeLimitCents(larger, a.date, b.date, feeLimitGap),
+    foreign ? fxLineLimitCents(larger / 100) : 0);
+  if (!(reciprocalIbans && directionsProven && !exchangeOnly) && Math.abs(outCents - incCents) > tolerance) return undefined;
+  return { out, inc, directionsProven, exchangeOnly, aAmount, bAmount };
 }
 
 /** Resolve holds across the full pending set before filtering or greedy pairing. */

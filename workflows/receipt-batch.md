@@ -131,7 +131,7 @@ The approval card must include:
 - for each `prepared_booking.ocr_decimal_shift_notes` entry, the receipt, field, original OCR amount and corrected amount. Check the printed net, VAT and gross before asking for approval
 - each `prepared_booking.input_vat_note`: why that receipt's VAT is or is not deducted
 - side effects: any listed new suppliers with their verified identity, then create and upload PROJECT purchase invoices
-- For `mode`: `create`, exclude invoice confirmation and bank transaction confirmation. For create_and_confirm, include both and any client changes explicitly.
+- For `mode`: `create`, exclude invoice confirmation and bank transaction confirmation. For create_and_confirm, include both and any client changes explicitly. A row with `held_for_review` creates nothing in that mode: say so.
 
 `mode: "create"` creates suppliers when needed and creates/uploads PROJECT purchase invoices, leaving them unconfirmed. The approval must include any supplier creation shown in the plan.
 
