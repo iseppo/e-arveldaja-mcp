@@ -21,6 +21,8 @@ export interface Positions {
   lots: Lot[];
   open?: string;
   notes: string[];
+  /** EUR cents between what booked sales took and what their shares cost here. */
+  gap: number;
 }
 
 /** Do two openings hold the same? The names of the lots are not compared: a file and Lightyear itself named the orders differently before. */
@@ -108,6 +110,7 @@ export function replayPositions(input: PositionInput): Positions {
   for (const lot of opening?.lots ?? []) add({ ...lot, quantity: decimal(units(lot.quantity)) });
 
   const changed: number[] = [];
+  let gap = 0;
   const purchases = new Set<string>(), reviewMonths = new Set<number>();
   const snapshot = () => {
     const lots = [...positions.values()].flat().map(lot => ({ ...lot }));
@@ -146,6 +149,7 @@ export function replayPositions(input: PositionInput): Positions {
         const difference = -ledger - relief.carrying_cents, next = positions.get(isin)?.[0];
         if (difference === 0) continue;
         changed.push(...state.ids);
+        gap += Math.abs(difference);
         if (next && next.carrying_cents >= difference) next.carrying_cents -= difference;
         else block(`Entry ${state.ids.join(" and ")} takes ${euros(-ledger)} EUR from the investment account, but the sold ${isin} cost ${euros(relief.carrying_cents)} EUR. ${reconcile}`);
       }
@@ -185,5 +189,5 @@ export function replayPositions(input: PositionInput): Positions {
   if (failed) return replayPositions({ ...input, failed });
   if (reviewMonths.size) notes.push(`A planned purchase precedes a sale of the same security in monthly ${reviewMonths.size === 1 ? "entry" : "entries"} ${[...reviewMonths].join(", ")}. Check the gains and losses on individual sales even if the total cost agrees. Existing entries stay unchanged.`);
   if (changed.length) notes.push(`Sales in ${changed.length > 5 ? `${changed.length} entries` : `entry ${changed.join(", ")}`} were booked at another cost than all orders give now. They stay as they are, and the difference stays in the remaining positions of the security.`);
-  return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes };
+  return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes, gap };
 }

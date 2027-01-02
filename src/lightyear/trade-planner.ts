@@ -96,8 +96,11 @@ export function exchangeFees({ entries, isInvestment }: BookedEntries, trades: r
   if (!linked.length && ![...buys.values()].some(isPaired)) return fees;
   const entryOf = new Map(entries.flatMap(entry => entry.keys.map(key => [key, entry] as const)));
   const debitsOf = ({ journals }: BookedEntry) => journals.flatMap(journal => isEurJournal(journal) ? canonicalPoolPostings(journal.postings ?? [], journal).filter(posting => posting.type === "D" && isInvestment(posting.accounts_id)) : []).map(posting => posting.amount_cents);
+  // Through 0.64 a monthly number did not name its members, and the fee of an exchange was always an expense.
+  const isOldMonth = ({ journals }: BookedEntry) => journals.some(({ document_number }) => { const number = baseNumber(document_number ?? ""); return MONTH_NUMBER.test(number) && !claimOf(number); });
   // An entry of several purchases shows one debit: with all the fees, or without them.
   const leavesOut = (entry: BookedEntry) => {
+    if (isOldMonth(entry)) return true;
     const members = entry.keys.flatMap(key => buys.get(key) ?? []), debits = new Set(debitsOf(entry));
     const exchanged = linked.reduce((sum, { conversion, purchase, cents }) => sum + (isMicro(purchase) && entryOf.get(conversion.reference) === entry && entryOf.get(purchase.reference) === entry ? cents : 0), 0);
     const sum = (isExpensed: boolean) => members.reduce((total, trade) => total + (investmentDebit(trade, rates, isMicro(trade), isExpensed) ?? Number.NaN), isExpensed ? 0 : exchanged);
@@ -111,6 +114,7 @@ export function exchangeFees({ entries, isInvestment }: BookedEntries, trades: r
     const entry = entryOf.get(link.conversion.reference), purchase = entryOf.get(link.purchase.reference);
     if (!entry) return { ...link, in_cost: purchase || !isMicro(link.purchase) ? 0 : link.cents, is_inside: false };
     if (entry === purchase) return { ...link, in_cost: isMicro(link.purchase) && !leavesOut(entry) ? link.cents : 0, is_inside: true };
+    if (isOldMonth(entry)) return { ...link, in_cost: 0, is_inside: false };
     const in_cost = debitsOf(entry).reduce((sum, cents) => sum + cents, 0);
     return { ...link, in_cost, is_inside: false, ...(in_cost > link.conversion.fee_eur_cents
       ? { unknown: `Entry ${entry.journals.map(journal => journal.id).join(" and ")} of the exchange before this purchase moves more than its fee on the investment account. Check it first.` } : {}) };
@@ -137,6 +141,19 @@ export function entriesOfPurchases(journals: readonly Journal[], trades: readonl
     return [...buys.filter(trade => trade.date === day && has("C", Math.round(roundMoney(trade.eur_amount + trade.fx_fee_eur) * 100))),
       ...dollars.filter(trade => trade.date === day && [true, false].some(isMicro => has("D", investmentDebit(trade, rates, isMicro))))].map(one);
   });
+}
+
+/** Entries on the day of a purchase that may hold it at another value, so that they do not show where its exchange fee went. */
+export function unclearEntries(journals: readonly Journal[], isInvestment: (account: number) => boolean, found: readonly BookedEntry[], trades: readonly InvestmentTrade[], { linked }: { linked: readonly DollarExchange[] }, policy: FeePolicy): string {
+  const keys = new Set(found.flatMap(entry => entry.keys)), known = new Set(found.flatMap(entry => entry.journals));
+  const fees = [...trades.filter(trade => trade.type === "Buy" && trade.fx_fee_eur > 0).map(trade => ({ trade, fee: trade.fx_fee_eur })), ...linked.map(link => ({ trade: link.purchase, fee: link.cents / 100 }))]
+    .filter(({ trade }) => !keys.has(trade.reference) && feeMethodOn(policy, trade.date) === "efs_micro_abridged_cost");
+  const notes = fees.flatMap(({ trade, fee }) => {
+    const ids = journals.filter(journal => !journal.is_deleted && !known.has(journal) && journal.effective_date?.slice(0, 10) === trade.date &&
+      journal.postings?.some(posting => !posting.is_deleted && posting.type === "D" && isInvestment(posting.accounts_id))).map(journal => journal.id);
+    return ids.length ? [`Entry ${ids.join(" and ")} of ${trade.date} may be purchase ${wrap(trade.reference)}, but its amount does not show where the exchange fee of ${fee.toFixed(2)} EUR went. Here it is in the cost. If the books have it in expenses, the cost there is that much lower.`] : [];
+  });
+  return [...notes.slice(0, 10), ...(notes.length > 10 ? [`${notes.length - 10} more purchases are as unclear.`] : [])].join(" ");
 }
 
 /** What each open movement is worth, which of them can be booked now, and their journals. */
@@ -216,6 +233,9 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
       "Read all activity again, or export the statement through today: the fee of that exchange belongs to the cost of this share. If Lightyear shows no such movement either, the same reading will not help. " +
       'Then book the purchase by hand and answer own_entries, or confirm a new start (book_lightyear_fx_revaluation, mode "opening") on or after its day.' });
   }
+  // The exchange of a purchase booked at cost has no entry: it was never booked, or its entry is gone.
+  const loose = new Set(input.booked || !opening ? [] : [...dollarFees.values()].filter(fee => !fee.is_inside && !fee.in_cost && isMicro(fee.purchase.date) &&
+    of(fee.purchase.reference).state === "booked" && of(fee.conversion.reference).state === "open"));
   const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
   let replay: Replay, positions: Positions | undefined;
   for (;;) {
@@ -233,8 +253,18 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     replay = run.replay(planned, held);
     for (const reference of planned) { const valued = replay.of(reference); if (valued?.ok === false) held.set(reference, valued.reason); }
     {
-      positions = replayPositions({ opening, since: run.since, orders, debitOf, exchangeFeeOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])),
-        ...accounts, through: period.to });
+      const params = { opening, since: run.since, orders, debitOf, exchangeFeeOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])),
+        ...accounts, through: period.to };
+      positions = replayPositions(params);
+      for (const fee of loose) if (planned.has(fee.conversion.reference)) {
+        // Reconciled lots hold the fee unless the lot of this purchase shows its own value only.
+        const { purchase, conversion, cents } = fee, lot = opening!.lots.find(({ reference }) => reference === purchase.reference);
+        const isInLots = purchase.date <= opening!.as_of && !(lot && Number(lot.quantity) === purchase.quantity && lot.carrying_cents === debitOf(purchase));
+        if (!isInLots && replayPositions({ ...params, exchangeFeeOf: trade => trade === purchase ? cents : exchangeFeeOf(trade) }).gap >= positions.gap) continue;
+        fee.unknown = `The cost of ${wrap(purchase.reference)} has already counted the fee of exchange ${wrap(conversion.reference)} (${(cents / 100).toFixed(2)} EUR), but the entry of that exchange is not there. ` +
+          "Restore the original entry. If it cannot be restored, book the same entry by hand, with the fee on the investment account, and answer own_entries.";
+        held.set(conversion.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: fee.unknown });
+      }
       for (const reference of planned) { const cost = positions.of(reference); if (cost?.ok === false && !held.has(reference)) held.set(reference, { ...fxReason("cost_basis_unresolved"), message: cost.message }); }
     }
     if (held.size === before) break;

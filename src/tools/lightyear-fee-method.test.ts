@@ -124,6 +124,7 @@ describe("the owner's choice for purchase fees", () => {
     const { payload } = await env.run({ reporting_method: fair });
     expect(payload).toMatchObject({ category: "lightyear_reporting_method", mutation_occurred: false });
     for (const text of [micro, fair, "2026-01-01", "reporting_method_change"]) expect(payload.error).toContain(text);
+    expect(payload.error).toContain("has used the choice yet, first_day is 2026-01-01");
     expect(env.create).toHaveBeenCalledOnce();
   });
 
@@ -530,6 +531,43 @@ describe("the fee of an exchange into dollars", () => {
     expect((await tool().run({ reporting_method: fair })).payload.results.find(row => row.type === "Conversion")).toMatchObject({ status: "would_create" });
   });
 
+  it.each([["too few dollars", { quantity: 5, converted: 101 }, false], ["no ECB rate", {}, true]] as const)("is not expensed before the owner has answered when its purchase is held (%s)", async (_, rows, isDown) => {
+    const env = tool(), working = rateFetch("1.2500");
+    if (isDown) env.fetch.mockImplementation(async () => { throw new Error("network"); });
+    load(...dollars("2026-06-10", rows));
+    const { payload } = await env.run();
+    expect(payload, JSON.stringify(payload)).toMatchObject({ category: "lightyear_reporting_method", error: expect.stringContaining("Nothing is booked") });
+    expect(env.create).not.toHaveBeenCalled();
+    if (!isDown) return;
+    env.fetch.mockImplementation(working);
+    env.ecbCache.clear();
+    await env.book({ reporting_method: micro });
+    expect(sums(env)).toEqual([-81.1, 81.1, 0]);
+  });
+
+  it.each([["the whole sale", 1, 1], ["a sale of a part", 2, 1]])("is not booked again when its entry is gone but %s has counted it", async (_, quantity, sold) => {
+    const env = tool();
+    load(...dollars("2026-06-10", { quantity }), sell("2026-06-20", sold));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    const lost = entryOf(env, "Conversion");
+    env.ledger.delete(lost.id!);
+    const { payload } = await env.run();
+    expect(payload.new_entries, JSON.stringify(payload)).toBe(0);
+    expect(payload.results.find(row => row.type === "Conversion")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/already counted[^]*Restore[^]*own_entries/) });
+    env.ledger.set(lost.id!, lost);
+    expect((await env.run()).payload).toMatchObject({ new_entries: 0, skipped: 0 });
+  });
+
+  it("is an expense when its entry is gone and nothing has counted it", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    env.ledger.delete(entryOf(env, "Conversion").id!);
+    const { exec } = await env.book();
+    expect(exec.payload, JSON.stringify(exec.payload)).toMatchObject({ created: 1, skipped: 0 });
+    expect(books(env)).toEqual([-81.1, 80.8, 0.3]);
+  });
+
   it("is in the cost of a sale that is read from a later file", async () => {
     const env = tool();
     load(...dollars("2026-06-10"));
@@ -586,6 +624,31 @@ describe("the fee of an exchange into dollars", () => {
     expect(compareWithBooks(simulated.journals, journals, { from: "2026-01-01", to: "2026-07-31", accounts: [1120, 1550, 8335], broker_account: 1120, investment_account: 1550 }).byRef)
       .toMatchObject({ matched_equal: [1, 2, 3, 4].map(() => expect.any(String)), matched_different: [], proposed_only: [] });
     await expect(simulateLightyearYear({ ...params, statementCsv: lightyearStatementCsv(dollars("2026-06-10", { fee: 0 })) })).rejects.toThrow("--reporting-method");
+  });
+});
+
+describe("an entry that does not show where the exchange fee went", () => {
+  const entry = (id: number, title: string, document_number: string, effective_date: string, ...postings: ReturnType<typeof line>[]) =>
+    ({ id, title, document_number, effective_date, operation_type: "ENTRY", registered: true, cl_currencies_id: "EUR", postings });
+  const compare = async (rate: string, journals: object[]) => {
+    const summary = setupPoolTool<{ total_carrying_amount?: object; note?: string }>("lightyear_portfolio_summary", {}, { journals: journals as never[], fetch: rateFetch(rate) });
+    summary.api.readonly.getAccounts.mockResolvedValue([1120, 1550].map(id => account(id, `Konto ${id}`, "Varad")).concat(account(8335, "Kulu", "Kulud")));
+    return (await summary.run({ file_path: "/tmp/AccountStatement-LY-TESTACCT1-2026-01-01_2026-10-30_en.csv", compare_cost_methods: {
+      to: "fifo", through: "2026-06-30", reporting_method: micro, complete_history_confirmed: true, no_valuation_adjustments_confirmed: true } })).payload;
+  };
+
+  it.each([["1.2500", "USD", 80.8], ["1.2000", "USD", 84.17], ["1.2000", "GBP", 80.8]])("a month from before 0.65 had it in expenses (ECB %s, %s)", async (rate, currency, cost) => {
+    load(...currency === "USD" ? dollars("2026-06-10") : paired("2026-06-10"));
+    const old = entry(77, `Lightyear 2026-06 trades (2) ${micro}`, "LY:MONTH:TESTACCT1:2026-06", "2026-06-30", line(1550, "D", 80.79), line(8335, "D", 0.31), line(1120, "C", 81.1));
+    expect((await compare(rate, [old])).total_carrying_amount).toMatchObject({ fifo_eur: cost });
+  });
+
+  it.each([["1.2500", 80.8, false], ["1.2000", 84.47, true]])("a hand entry at another rate is named with the fee (ECB %s)", async (rate, cost, isNamed) => {
+    load(...dollars("2026-06-10"));
+    const payload = await compare(rate, [entry(70, "AMD ost", "", "2026-06-10", line(1550, "D", 80.8), line(1120, "C", 80.8)), entry(71, "Vahetustasu", "", "2026-06-10", line(8335, "D", 0.3), line(1120, "C", 0.3))]);
+    expect(payload.total_carrying_amount, JSON.stringify(payload)).toMatchObject({ fifo_eur: cost });
+    if (isNamed) expect(payload.note).toMatch(/Entry 70 [^]*0\.30 EUR[^]*expenses/); else expect(payload.note).not.toContain("Entry 70");
+    expect((await compare(rate, [])).note).not.toMatch(/Entry \d/);
   });
 });
 

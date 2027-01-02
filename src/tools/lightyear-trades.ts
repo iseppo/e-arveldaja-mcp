@@ -330,7 +330,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
               opening_confirmation, holdings: opening.holdings.map(holding => ({ ...holding, ticker: wrapUntrustedOcr(holding.ticker) ?? "" })), total_carrying_eur: opening.total_carrying_eur, lots: opening.lots,
               ...splits, ...inBooks,
               ...(confirmed_opening ? { warning: "The holdings, their supporting journals or what they are used for changed. Reconcile them again." } : {}),
-              next_action: splitNote + (review?.differences ? "Individual investment postings differ from the calculated costs even if the closing total agrees. Check the entries and fee treatment. Correct the differences or supply explicit reconciled cost_basis.lots without opening_from_history." :
+              next_action: splitNote + (opening.unclear && opening.unclear + " ") + (review?.differences ? "Individual investment postings differ from the calculated costs even if the closing total agrees. Check the entries and fee treatment. Correct the differences or supply explicit reconciled cost_basis.lots without opening_from_history." :
                 !opening_confirmation ? 'First confirm the start with book_lightyear_fx_revaluation in mode "opening". Then repeat this preview.' :
                 (review?.unchecked ? "Review unchecked trades separately, including foreign, combined, missing or ambiguous entries. Tentative differences are only possible matches. " : "") +
                 `Show the owner these holdings at the end of ${as_of}, with their lots. Compare the quantities with Lightyear and the total with investment account ${named(investment_account, inBooks.investment_dimension_id)} in the books (compute_account_balance, date_to ${as_of}). ` +
@@ -444,6 +444,9 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           const buys = projection.commands.filter(command => command.tradeType === "Buy" && (feeOf.get(command.reference) !== 0 || command.resultRow.purchase_fees)).length;
           const sales = projection.commands.some(command => command.tradeType === "Sell" && !command.at_par) || (!hasGainsFile && args.skip_tickers === undefined && factsOf("lots", run.scope).length > 0 &&
             projection.planned.some(entry => entry.kind === "result" && entry.row.type === "Sell" && entry.row.status === "skipped" && run.coverage.of(entry.row.reference).state === "open"));
+          // The purchase of an exchange can be held while the exchange itself can be booked. That would settle its fee.
+          const exchanges = projection.commands.filter(({ resultRow: { conversion_fee } }) => conversion_fee?.purchase_reference && run.coverage.of(conversion_fee.purchase_reference).state !== "booked").length;
+          if (!buys && exchanges) return askFees(`${exchanges} exchange(s) into dollars in this plan were made for one purchase and have a fee.`);
           if (buys || sales) return askFees(buys ? `${buys} purchase(s) in this plan have a fee.` : "The cost of a sale in this plan depends on how the purchase fees were treated.");
         }
         if (run.start.historical_review?.closed_period && opening) {

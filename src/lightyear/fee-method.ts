@@ -61,7 +61,8 @@ export function planFeeMethod(saved: FeeMethodPeriod[], since: string, through: 
   if (given && given !== now) {
     const from = saved.filter(period => period.from <= through).at(-1)?.from;
     return { refused: `Nothing is booked. reporting_method says ${named(given)}, but the saved choice for this Lightyear account is ${named(now)}${from ? ` from ${from}` : ` before ${saved[0]!.from}`}. ` +
-      "Omit reporting_method to use the saved choice. Only if the owner has decided to change it, give the new treatment in reporting_method with reporting_method_change (from, first_day, reason, owner_confirmed). Earlier entries and lots then stay as they are." };
+      "Omit reporting_method to use the saved choice. Only if the owner has decided to change it, give the new treatment in reporting_method with reporting_method_change (from, first_day, reason, owner_confirmed). Earlier entries and lots then stay as they are." +
+      (saved.length === 1 && !last.changed_from ? ` To correct an answer when no entry has used the choice yet, first_day is ${last.from}.` : "") };
   }
   return { periods: saved, source: "saved" };
 }

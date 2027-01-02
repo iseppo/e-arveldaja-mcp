@@ -21,7 +21,7 @@ import { incomeRates } from "./run.js";
 import { openingReplayRows } from "./statement-cash.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades, tradeReservedConversionRefs, type InvestmentTrade } from "./trade-extraction.js";
-import { entriesOfPurchases } from "./trade-planner.js";
+import { entriesOfPurchases, unclearEntries } from "./trade-planner.js";
 import type { TradeCommand } from "./trade-projection.js";
 import { extractPoolConversions } from "./trade-valuation.js";
 import { replayUsdOpening } from "./usd-pool.js";
@@ -215,6 +215,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
   const exchanges = dollarExchanges(trades, extractPoolConversions(rows));
   const known = books && (exchanges.linked.length || trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0)) ? await books() : undefined;
   const booked = known && { isInvestment: known.isInvestment, entries: entriesOfPurchases(known.journals, trades, exchanges, pool.rates) };
+  const unclear = booked ? unclearEntries(known.journals, known.isInvestment, booked.entries, trades, exchanges, reporting_method) : "";
   const as_of = dayBefore(period.from);
   const run = async (method: CostMethod) => {
     const simulated = await simulateLightyearBookings({
@@ -230,7 +231,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
     const kept = simulated.replay.at(period.to);
     return { ...simulated.trades, pool: { usd: kept.usd_cents, eur: kept.eur_cents, exchange } };
   };
-  return { pool, run };
+  return { pool, run, unclear };
 }
 
 /**
@@ -264,6 +265,8 @@ export async function openingFromHistory(history: { rows: AccountStatementRow[];
     if (order.cost_basis || investment) investmentEntries.set(order.reference, { broker, investment });
   }
   return {
+    /** Entries that do not show where an exchange fee went. */
+    unclear: simulated?.unclear ?? "",
     lots, opening_sha256: lotsDigest(lots), fxOutcomes: simulated?.pool.rates ?? {}, investmentEntries,
     orderCosts: result?.commands.flatMap(command => command.cost_basis
       ? [{ reference: command.reference, cents: command.cost_basis.carrying_cents }] : []) ?? [],
@@ -291,7 +294,7 @@ export async function compareCostMethods(
   refuseUnexplainedSplit(selected, new Map(rows.map(row => [row.row_index, row])), options);
   const history = await simulatedHistory(selected, { from: period.from, to: through }, reporting_method, ecb, undefined, books);
   if (!history) throw new CostBasisError("The statement has no securities trades through this day.");
-  const { pool, run } = history;
+  const { pool, run, unclear } = history;
 
   const result = { fifo: await run("fifo"), weighted_average: await run("weighted_average") };
   const kept = result.fifo.pool;
@@ -358,7 +361,7 @@ export async function compareCostMethods(
       of_which_comparative_year_result_eur: comparatives / 100,
       of_which_earlier_years_eur: (difference - comparatives) / 100,
     } } : {}),
-    note: "Read-only comparison. Nothing was created and booked sales stay as they are. For equities measured at fair value the total carrying amount at year end does not depend on the method: only the split between realised gains and value changes differs. " +
+    note: (unclear && unclear + " ") + "Read-only comparison. Nothing was created and booked sales stay as they are. For equities measured at fair value the total carrying amount at year end does not depend on the method: only the split between realised gains and value changes differs. " +
       (!last ? `The books do not show which financial year ${through} belongs to, so no adjusting entry is suggested. Close the previous financial year with e-arveldaja's annual report first. `
         : atYearEnd ? "" : `${through} is not the last day of a financial year in the books, so no adjusting entry is suggested. The method can change only at the start of a financial year. `) +
       ([last, ...years].some(y => y?.source === "calendar") ? "The books name no other financial year, so the calendar year is assumed. Confirm it with the owner. " : "") +
