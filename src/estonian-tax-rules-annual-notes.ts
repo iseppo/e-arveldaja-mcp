@@ -212,7 +212,8 @@ export function categoryRuleText({ state, held, figures, exceeded, salesWithin }
   if (state === "smaller") return `Selle aasta näitajad mahuvad väiksemasse kategooriasse (${next}). Kategooria tingimused (RPS § 3 p 14–16) saavad täidetud juba esimesel aruandekuupäeval ja kahe aasta reegel (RPS § 2 lg 6) on kirjas ainult kategooria kaotamise kohta. Kontrolli üleminekut enne, kui valid väiksema kategooria. Seni jäta kategooriaks ${now}.`;
   if (!exceeded.length) return;
   const over = `Üle ${now} piirmäära on sel aastal ${exceeded.join("; ")}.`;
-  if (state === "same") return `${over} ${TWO_YEAR_RULE}`;
+  // The figures still fit the category held, so at most one limit is exceeded.
+  if (state === "same") return `${over} Üks ületatud piirmäär kolmest kategooriat ei muuda. ${TWO_YEAR_RULE}`;
   const sales = salesWithin
     ? ` Müügitulu (${salesWithin}) järgi jääks ettevõte piiridesse. Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu. Kui soovid seda, palu võrrelda müügituluga.`
     : " Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu.";

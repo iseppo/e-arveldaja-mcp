@@ -110,14 +110,16 @@ function chooseReport(selected: string | undefined, f: Facts): { type: ReportTyp
   // RPS § 2 lg 6: a report at least as full as both the category held and this year's size is allowed whichever of them applies.
   const safe = !!f.figures && !!f.previousCategory && size >= order.indexOf(f.figures) && size >= order.indexOf(f.previousCategory);
   const state = f.rule?.state;
-  if (state === "unknown") return safe ? { type, caution_et: "Nimekiri ei ole veel lõplik. Vasta enne kategooria küsimusele." }
-    : doubt("Kategooria oleneb ühest vastusest: kas piirmäärad ületati ka eelmisel aastal?");
+  const assetsOpen = "Varade summa võib veel muutuda.";
+  const alsoOpen = f.confirmed ? "" : " " + assetsOpen;
+  if (state === "unknown") return safe ? { type, caution_et: "Nimekiri ei ole veel lõplik. Vasta enne kategooria küsimusele." + alsoOpen }
+    : doubt("Kategooria oleneb ühest vastusest: kas piirmäärad ületati ka eelmisel aastal?" + alsoOpen);
   if (state === "smaller" && !safe) return doubt("Väiksema kategooria valimist tuleb enne kontrollida.");
   if (state !== "smaller") {
     if (!f.minimum) return doubt("Kategooria ei ole kinnitatud. Kinnita aasta tulu, keskmine töötajate arv ja eelmisel aruandekuupäeval kehtinud kategooria.");
     if (size < order.indexOf(f.minimum)) return doubt("Valitud kategooria on lubatust väiksem. Vali kategooria uuesti.");
   }
-  return { type, ...(!f.confirmed && { caution_et: "Varade summa võib veel muutuda. Nimekiri kehtib, kui kategooria jääb samaks." }) };
+  return { type, ...(!f.confirmed && { caution_et: assetsOpen + " Nimekiri kehtib, kui kategooria jääb samaks." }) };
 }
 
 interface ReportContents {

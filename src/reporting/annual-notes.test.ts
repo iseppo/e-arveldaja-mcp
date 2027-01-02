@@ -173,7 +173,7 @@ describe("annual report parts and notes", () => {
 
     it("says that one limit alone changes nothing, and is silent within the limits", () => {
       const profile = { ...over, annual_income: 1000, selected: "micro" };
-      expect(plain(sheet(profile, big))).toMatch(/^Üle mikroettevõtja piirmäära on sel aastal varad.*Üks aasta üle piirmäärade kategooriat ei muuda/);
+      expect(plain(sheet(profile, big))).toMatch(/^Üle mikroettevõtja piirmäära on sel aastal varad.*Üks ületatud piirmäär kolmest kategooriat ei muuda\. Üks aasta üle piirmäärade kategooriat ei muuda/);
       expect(sheet(profile, big).report_contents.report_type).toBe("micro_abridged");
       expect(plain(sheet(profile))).toBeUndefined();
     });
@@ -187,6 +187,13 @@ describe("annual report parts and notes", () => {
     expect(sheet({ selected: "micro" }, { assetsUnconfirmed: true }).report_contents)
       .toMatchObject({ report_type: "micro_abridged", caution_et: expect.stringContaining("võib veel muutuda") });
     expect(sheet({ selected: "micro", annual_income: 1_000_000 }, { assets: 500_000, assetsUnconfirmed: true }).report_contents.report_type).toBeNull();
+    // Both doubts at once: the previous year's answer is missing and the assets can still change.
+    const over = { annual_income: 1_000_000, first_year: false, previous_category: "micro" as const };
+    for (const selected of ["micro", "small", "medium"] as const) {
+      const caution = (assetsUnconfirmed: boolean) => sheet({ ...over, selected }, { assets: 500_000, assetsUnconfirmed }).report_contents.caution_et;
+      expect(caution(true)).toMatch(/kategooria.*Varade summa võib veel muutuda\./i);
+      expect(caution(false)).not.toContain("Varade summa");
+    }
   });
 
   it("names the accounts behind a possible management loan, and still asks when none is seen", () => {
