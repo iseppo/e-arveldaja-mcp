@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { NamedConfig, ToolExposureConfig } from "./config.js";
 import { createMcpServer } from "./server-bootstrap.js";
@@ -261,11 +262,11 @@ it("reads a Lightyear statement file without e-arveldaja credentials, and asks f
   const file_path = "base64:csv:" + Buffer.from(lightyearStatementCsv(twinOrder("2026-03-03T10:00:00Z", "Buy", "SAP", 2, 100).rows)).toString("base64");
   try {
     for (const name of ["parse_lightyear_statement", "lightyear_portfolio_summary"]) {
-      const result = await client.callTool({ name, arguments: { file_path } });
+      const result = CallToolResultSchema.parse(await client.callTool({ name, arguments: { file_path } }));
       expect(result.isError, `${name}: ${firstText(result)}`).not.toBe(true);
       expect(firstText(result)).toContain("SAP");
     }
-    const compared = await client.callTool({ name: "lightyear_portfolio_summary", arguments: { mcp_activity: { activity_ref: "LYA-" + "0".repeat(32) } } });
+    const compared = CallToolResultSchema.parse(await client.callTool({ name: "lightyear_portfolio_summary", arguments: { mcp_activity: { activity_ref: "LYA-" + "0".repeat(32) } } }));
     expect(firstText(compared)).toContain("get_setup_instructions");
   } finally { await client.close(); }
 });
