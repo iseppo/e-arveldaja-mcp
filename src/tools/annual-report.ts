@@ -30,7 +30,7 @@ import {
   saveAnnualReportAccountRule, describeAccountingRuleScope,
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
-import { resolveRestrictedReserveAccounts, resolveShareCapitalAccount } from "../account-resolution.js";
+import { CURRENT_YEAR_PROFIT_NAME, resolveRestrictedReserveAccounts, resolveShareCapitalAccount } from "../account-resolution.js";
 import { accountLabel, englishName, rowEnglishName } from "../account-names.js";
 import { classifyLiabilitySection, isCurrentAssetAccount, isNonCurrentAssetAccount, type LiabilityClass } from "../reporting/balance-sheet-sections.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
@@ -758,7 +758,10 @@ async function analyzeYearEndClose(
   wrongRole(ids.calculatedResult, "Calculated result account", ["Tulud", "Kulud"]);
   wrongRole(ids.currentYearProfit, "Current year profit account", ["Omakapital"]);
   wrongRole(ids.retainedEarnings, "Retained earnings account", ["Omakapital"]);
-  if ([ids.retainedEarnings, resolveShareCapitalAccount(accounts), ...resolveRestrictedReserveAccounts(accounts)].includes(ids.currentYearProfit)) {
+  // The standard reserve and share capital numbers say nothing about an account the chart itself names as current-year profit.
+  const namedProfit = CURRENT_YEAR_PROFIT_NAME.test(accounts.find((account) => account.id === ids.currentYearProfit)?.name_est ?? "");
+  if (ids.currentYearProfit === ids.retainedEarnings ||
+    (!namedProfit && [resolveShareCapitalAccount(accounts), ...resolveRestrictedReserveAccounts(accounts)].includes(ids.currentYearProfit))) {
     accountErrors.push(`Current year profit account ${ids.currentYearProfit} is the company's retained earnings, share capital or reserve account. Correct the accounting rule "Current year profit account". Nothing was written.`);
   }
   if (reserveAmount > 0) {

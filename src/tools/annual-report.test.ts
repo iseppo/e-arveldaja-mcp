@@ -2116,6 +2116,17 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
       expect(payload.execution_status.can_execute).toBe(false);
     });
 
+  it("accepts a chart whose current-year profit account has a standard reserve number", async () => {
+    const equity = { balance_type: "C", account_type_est: "Omakapital", account_type_eng: "Equity" } as const;
+    const payload = parseMcpResponse((await setupTool("prepare_year_end_close", { journals: profitYear(), extraAccounts: [
+      makeAccount({ id: 2940, ...equity, name_est: "Aruandeaasta kasum", name_eng: "Current year profit" }),
+      makeAccount({ id: 2970, ...equity, name_est: "Muu omakapital", name_eng: "Other equity" }),
+    ] })({ year: 2025, ...FALLBACK })).content[0]!.text) as Record<string, any>;
+    expect(payload.error).toBeUndefined();
+    expect(payload.accounts.current_year_profit).toBe(2940);
+    expect(payload.execution_status.can_execute).toBe(true);
+  });
+
   it("still proposes the close beside an in-year entry that closed an earlier year, or one reversed in the year", async () => {
     const earlier = makeJournal("2024-06-01", [makePosting(1020, "D", 30), makePosting(3100, "C", 30)], { id: 3210 });
     const catchUp = makeJournal("2025-02-01", [makePosting(9000, "D", 30), makePosting(2970, "C", 30)], { id: 3211 });
