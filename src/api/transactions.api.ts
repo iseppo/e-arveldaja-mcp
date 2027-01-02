@@ -523,6 +523,8 @@ export class TransactionsApi extends BaseResource<Transaction> {
       if (other.amount === row.amount && (sameSourceReference(row, other) || nearbyEqualPayment(row, other))) throw duplicate(other.id);
     }
     // Or by a journal that no bank row made. Journals of bank rows were covered by the rows above.
+    // Read the list live: an entry made in the web interface a moment ago counts too.
+    this.journals.invalidateListCache({ forPreview: true });
     const journals = await this.journals.listAllWithPostings(range).catch(() => { throw unavailable("the list of journals around this date"); });
     const dimensionId = row.accounts_dimensions_id;
     const accountIds = new Set(journals.flatMap(journal => journal.postings ?? []).filter(posting => posting.accounts_dimensions_id === dimensionId).map(posting => posting.accounts_id));

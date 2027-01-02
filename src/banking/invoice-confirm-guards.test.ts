@@ -565,6 +565,25 @@ describe("a further payment on a partly paid purchase invoice", () => {
     expect((await p.w.api.purchaseInvoices.get(p.invoice)).payment_status).toBe("PAID");
   });
 
+  it("sees a manual journal made or removed in the web interface since the last read", async () => {
+    const p = await partlyPaid();
+    const { client } = p.w.ledger;
+    const days = { start_date: "2026-03-13", end_date: "2026-03-27" };
+    const next = await p.pay(60, { date: "2026-03-20" });
+    await p.w.api.journals.listAllWithPostings(days);
+    // Straight to the server, so nothing here drops the cached list.
+    const journal = (await client.post<{ created_object_id: number }>("/journals", { effective_date: "2026-03-20", clients_id: 8, title: "Payment by hand", cl_currencies_id: "EUR",
+      postings: [{ accounts_id: 2310, type: "D", amount: 60 }, { accounts_id: 1020, accounts_dimensions_id: 7, type: "C", amount: 60 }] })).created_object_id;
+    await client.patch(`/journals/${journal}/register`, {});
+    p.patch.mockClear();
+    const held = await p.w.confirm(next, p.link(60));
+    expect(held.payload).toMatchObject({ changed_fields: ["possible_duplicate_posting"], conflicting_journal_ids: [journal] });
+    expect(registered(p)).toBe(0);
+    await client.patch(`/journals/${journal}/invalidate`, {});
+    await client.delete(`/journals/${journal}`);
+    expect((await p.w.confirm(next, p.link(60))).isError).toBe(false);
+  });
+
   it.each([
     ["of another amount", 59.99, "2026-03-20", {}],
     ["more than a week away", 60, "2026-03-28", {}],
