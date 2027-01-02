@@ -10,6 +10,7 @@ import { CAMT_POSTING_SCAN_WINDOW_DAYS, TRANSFER_LEG_WINDOW_CALENDAR_DAYS } from
 import { eurGross, signedByInvoiceType } from "../../money.js";
 import { exactCents } from "../../money-cents.js";
 import { isInvalidatedPurchaseInvoice, normalizeInvoiceNumberForComparison } from "../../purchase-invoice-status.js";
+import { hasWrongSaleInvoiceType } from "../../sales/credit-note.js";
 import { isStrictDate } from "../../strict-date.js";
 import type { Journal, PurchaseInvoice, SaleInvoice, Transaction } from "../../types/api.js";
 import { bankAccountIds, statementAgrees } from "./bank.js";
@@ -126,7 +127,8 @@ function readSources(data: YearLedger, gaps: string[]) {
     }
     const journal = posted(sale ? "SALE_INVOICE" : "PURCHASE_INVOICE", invoice.id!, date, number);
     if (!journal || !value) continue;
-    bills.push({ journal, invoice, sale, number, cents: sale ? signedByInvoiceType(value, invoice) : value,
+    // RIK books a wrong type such as CREDIT_INVOICE as an ordinary sale: it keeps its sign.
+    bills.push({ journal, invoice, sale, number, cents: sale && !hasWrongSaleInvoiceType(invoice) ? signedByInvoiceType(value, invoice) : value,
       key: (sale ? "sale:" : "purchase:") + invoice.id });
   }
 

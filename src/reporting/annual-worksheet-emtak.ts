@@ -1,6 +1,7 @@
 import type { ApiContext } from "../tools/crud-tools.js";
 import type { SaleInvoice, Journal } from "../types/api.js";
 import { signedByInvoiceType } from "../money.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { toCents } from "../money-cents.js";
 import type { WorksheetInput } from "./annual-worksheet-input.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
@@ -105,7 +106,7 @@ export async function revenueReview(api: ApiContext, input: NonNullable<Workshee
     if (net == null || !Number.isFinite(net) || amounts.some(n => !Number.isFinite(n))) {
       gaps.push({ invoice_id: id, reason: "missing_eur" }); continue;
     }
-    const signed = toCents(signedByInvoiceType(net, header));
+    const signed = toCents(hasWrongSaleInvoiceType(header) ? net : signedByInvoiceType(net, header));
     const direction = net > 0 && signed < 0 ? -1 : 1;
     const cents = amounts.map(n => direction * toCents(n!));
     if (cents.reduce((a,b) => a+b, 0) !== signed || invoiceAmounts.get(id) !== signed ||

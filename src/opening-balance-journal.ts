@@ -26,6 +26,18 @@ export function openingFromApi(journals: Journal[]): OpeningBalanceJournal | nul
   return journal ? { source: "api", journal, openingDate: journal.effective_date } : null;
 }
 
+/** Registered ordinary journals up to `dateTo` without a live posting: their amounts are missing from every figure. */
+export function journalsWithoutPostings(journals: readonly Journal[], dateFrom?: string, dateTo?: string): Journal[] {
+  return journals.filter(j => j.registered && !j.is_deleted && !isOpeningBalanceJournal(j) &&
+    (!dateFrom || j.effective_date >= dateFrom) && (!dateTo || j.effective_date <= dateTo) && !j.postings?.some(p => !p.is_deleted));
+}
+
+export function journalsWithoutPostingsWarnings(journals: readonly Journal[], dateFrom?: string, dateTo?: string): string[] {
+  const ids = journalsWithoutPostings(journals, dateFrom, dateTo).map(j => j.id ?? "?");
+  return ids.length === 0 ? [] : [`Registered journal(s) ${ids.slice(0, 20).join(", ")}${ids.length > 20 ? ` and ${ids.length - 20} more` : ""} have no posting rows, ` +
+    "so these figures may be incomplete. Check the journal(s) in e-arveldaja."];
+}
+
 /**
  * Preserve the complete API journal set; INITIAL is identified, never prepended.
  * `fresh`: past the list cache and the postings store (draft-reading checks).

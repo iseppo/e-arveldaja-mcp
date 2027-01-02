@@ -81,6 +81,39 @@ export function calculateAnnualCashFlow(input: Input) {
       (a.account_type_est === "Varad" && range(id,1200,1699)) || (a.account_type_est === "Kohustused" && range(id,2200,2799))) return "operating";
     return "unclassified";
   };
+  // A payment booked straight to a settlement account names no invoice. It is
+  // operating by default, but not when an item that is not operating (equipment,
+  // a loan) is open on that account for the same or an unnamed client. An
+  // invoice can follow its prepayment, so its date does not matter. Payments
+  // linked to the invoice settle it; for earlier periods only the balance left
+  // on the account tells.
+  const linkedAmount=new Map<string,number>();
+  for(const detail of input.evidence?.transactions.values()??[]) for(const item of detail.items??[]) {
+    if((item as {is_deleted?:boolean}).is_deleted||(item.relation_table!=="purchase_invoices"&&item.relation_table!=="sale_invoices")) continue;
+    const key=`${item.relation_table==="purchase_invoices"?"PURCHASE_INVOICE":"SALE_INVOICE"}:${Number(item.relation_id)}`;
+    const base=item.base_amount??((item.cl_currencies_id??detail.cl_currencies_id??"EUR")==="EUR"?item.amount:undefined);
+    linkedAmount.set(key,(linkedAmount.get(key)??0)+Math.abs(base??0));
+  }
+  const openOtherPurpose=new Map<string,Journal[]>();
+  const otherPurposeOn = (j:Journal,payment:Posting,clientId:number|null|undefined): boolean => {
+    const key=`${payment.accounts_id}:${payment.accounts_dimensions_id??null}:${payment.type}`;
+    const owed=(source:Journal)=>(source.postings??[]).filter(p=>!p.is_deleted&&p.accounts_id===payment.accounts_id&&
+      (p.accounts_dimensions_id??null)===(payment.accounts_dimensions_id??null)).reduce((s,p)=>s+(p.type===payment.type?-1:1)*rawAmount(p),0);
+    const live=(source:Journal)=>source.registered&&!source.is_deleted;
+    let open=openOtherPurpose.get(key);
+    if(!open) {
+      open=input.journals.filter(source=>{
+        if(!live(source)||source.operation_type==="INITIAL"||!(owed(source)>0)||
+          !source.postings.some(p=>!p.is_deleted&&p.type===payment.type&&rawAmount(p)!==0&&!cash.has(p.accounts_id)&&
+            !settling(p.accounts_id)&&!chart.get(p.accounts_id)?.is_vat_account&&role(p.accounts_id)!=="operating")) return false;
+        const carried=source.effective_date>=input.dateFrom?Infinity:input.journals.filter(other=>live(other)&&other.effective_date<input.dateFrom&&
+          (source.clients_id==null||other.clients_id===source.clients_id)).reduce((s,other)=>s+owed(other),0);
+        return Math.min(owed(source),carried)-(linkedAmount.get(`${source.operation_type}:${source.operations_id}`)??0)>0.000001;
+      });
+      openOtherPurpose.set(key,open);
+    }
+    return open.some(source=>source!==j&&(clientId==null||source.clients_id==null||source.clients_id===clientId));
+  };
   const components = (j:Journal,p:Posting): ComponentSlice => {
     const a=chart.get(p.accounts_id), n=signed(p), id=p.accounts_id;
     const pl = a && (a.account_type_est==="Tulud" || a.account_type_est==="Kulud") && id !== (input.calculatedResultAccount??9000) && !isYearEndClosingJournal(j,year,currentYearProfit,profitAndLossAccounts);
@@ -132,6 +165,7 @@ export function calculateAnnualCashFlow(input: Input) {
     }
     baseRaw+=sum(combine(slices));
     if (!cashPs.length) {
+      if(!ps.length) issues.push({journal_id:j.id??null,reason:"registered_journal_without_postings"});
       if(Math.abs(ps.reduce((s,p)=>s+signed(p),0))>0.000001) issues.push({journal_id:j.id??null,reason:"unbalanced_noncash_journal"});
       else adjust(j,slices,"non_cash","noncash_journal_bridge");
       continue;
@@ -173,6 +207,8 @@ export function calculateAnnualCashFlow(input: Input) {
           const category=cash.has(item.accounts_id)?"operating":role(item.accounts_id);
           if(category==="unclassified"||(!opposedCash&&category!=="operating")){eligible=false;break;}
           if(base!<0){proofError="distribution_base_or_sign_unproved";break;}
+          if(settling(item.accounts_id)&&input.categoryRule?.(item.accounts_id)===undefined&&
+            counterpart.some(p=>p.accounts_id===item.accounts_id&&otherPurposeOn(j,p,detail.clients_id??j.clients_id))){eligible=false;break;}
           prepared.push({item,category,amount:Math.abs(base!),base:base!});
         } else if(item.relation_table==="purchase_invoices"||item.relation_table==="sale_invoices") {
           const op=item.relation_table==="purchase_invoices"?"PURCHASE_INVOICE":"SALE_INVOICE";

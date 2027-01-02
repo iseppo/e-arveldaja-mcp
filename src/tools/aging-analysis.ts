@@ -11,6 +11,7 @@ import { getToolExposureConfig, type ToolExposureConfig } from "../config.js";
 import { todayInTallinn } from "../local-date.js";
 import { daysPastDue } from "../date-utils.js";
 import { loadCutoffBooks, reconstructInvoices, renderCutoff, type Cutoff } from "../reporting/invoice-cutoff.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 
 interface AgingBucket {
   label: string;
@@ -172,14 +173,16 @@ export function computeAgingBuckets(
 
     // A foreign-currency invoice with no base_gross_price stays in the rows
     // (flagged, in its own currency) but contributes 0 to every EUR total.
+    // RIK books a wrong type such as CREDIT_INVOICE as an ordinary sale: it keeps its sign.
+    const signed = (value: number) => hasWrongSaleInvoiceType(inv) ? value : signedByInvoiceType(value, inv);
     let amount = 0;
     if (eur === undefined) {
       const currency = (inv.cl_currencies_id ?? "").toUpperCase();
-      const gross = roundMoney(signedByInvoiceType(inv.gross_price ?? 0, inv));
+      const gross = roundMoney(signed(inv.gross_price ?? 0));
       bucket.invoices.push({ ...row, amount: gross, currency, excluded_from_eur_totals: true });
       missingEurAmount.push({ id: inv.id!, number: inv.number ?? "", currency, gross });
     } else {
-      amount = signedByInvoiceType(eur, inv);
+      amount = signed(eur);
       totalEur = roundMoney(totalEur + amount);
       bucket.total = roundMoney(bucket.total + amount);
       bucket.invoices.push({ ...row, amount: roundMoney(amount) });

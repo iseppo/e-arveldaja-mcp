@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { exactCents } from "../money-cents.js";
-import { roundMoney } from "../money.js";
+import { roundedProduct } from "../money.js";
 import { verifiedPostingEurAmount } from "../account-postings.js";
 import { isPostedLegacyClose } from "../financial-period.js";
 import { resolveCloseAccounts } from "../year-end-closing-journal.js";
@@ -80,9 +80,8 @@ function cents(n: number) {
   if (!Number.isSafeInteger(n)) throw new Error("unsafe total");
   return n;
 }
-function valuation(n: number) {
-  if (!Number.isFinite(n)) throw new Error("unknown valuation");
-  return exactCents(roundMoney(n));
+function valuation(units: number, price: number) {
+  return exactCents(roundedProduct(units, price));
 }
 function external(s: Evidence["source"], issues: string[]) {
   const seen = new Set<string | number>();
@@ -107,7 +106,7 @@ function external(s: Evidence["source"], issues: string[]) {
   if (s.kind === "inventory") return s.items.reduce((sum,i) => {
     unique(i.item_id);
     if (i.counted !== i.recorded) issues.push("quantity:" + i.item_id);
-    const net = valuation(i.counted * i.unit_cost) - exactCents(i.write_down);
+    const net = valuation(i.counted, i.unit_cost) - exactCents(i.write_down);
     if (net < 0) throw new Error("invalid write-down");
     return cents(sum + net);
   }, 0);
@@ -124,7 +123,7 @@ function external(s: Evidence["source"], issues: string[]) {
     if (p.market_eur != null && exactCents(p.market_eur) < carrying) issues.push("valuation:" + p.isin);
     return cents(sum + carrying);
   }, 0);
-  return valuation(s.units * s.eur_per_unit);
+  return valuation(s.units, s.eur_per_unit);
 }
 
 function compare(data: YearLedger, row: Evidence, duplicate: boolean): Comparison {
@@ -153,7 +152,7 @@ function compare(data: YearLedger, row: Evidence, duplicate: boolean): Compariso
   let expected: number;
   try { expected = external(s, issues); }
   catch { return unknown("check_external_schedule"); }
-  let total = 0, nominal = 0, opening = 0, ledgerCurrent = 0;
+  let total = 0, unassigned = 0, nominal = 0, opening = 0, ledgerCurrent = 0;
   let fxSeen = false, otherCurrency = false;
   const ids = new Set<number>();
   try {
@@ -162,11 +161,15 @@ function compare(data: YearLedger, row: Evidence, duplicate: boolean): Compariso
           (movement && (j.effective_date < s.from || j.operation_type === "INITIAL" ||
             isPostedLegacyClose(j, Number(j.effective_date.slice(0,4)), close)))) continue;
       for (const p of j.postings) {
-        if (p.is_deleted || !accounts.has(p.accounts_id) ||
-            (row.dimension_id != null && row.dimension_id !== p.accounts_dimensions_id)) continue;
+        if (p.is_deleted || !accounts.has(p.accounts_id) || (row.dimension_id != null &&
+            p.accounts_dimensions_id != null && row.dimension_id !== p.accounts_dimensions_id)) continue;
         if (p.type !== "D" && p.type !== "C") return unknown("unknown_posting_side");
         if (movement && s.basis !== "net" && p.type !== (s.basis === "debit" ? "D" : "C")) continue;
         const sign = (movement && s.basis !== "net") || p.type === row.positive_side ? 1 : -1;
+        if (row.dimension_id != null && p.accounts_dimensions_id == null) {
+          unassigned = cents(unassigned + sign * exactCents(verifiedPostingEurAmount(p, j)));
+          continue;
+        }
         if (s.kind === "fx") {
           const currency = (p.cl_currencies_id || j.cl_currencies_id || "EUR").toUpperCase();
           if (currency === s.currency) {
@@ -212,6 +215,7 @@ function compare(data: YearLedger, row: Evidence, duplicate: boolean): Compariso
       if (!fxSeen || otherCurrency) issues.push("check_original_currency");
       if (nominal !== exactCents(s.units)) issues.push("check_original_units");
     }
+    if (unassigned) issues.unshift("unassigned_dimension_postings");
     if (diff) issues.unshift("ledger_difference");
     return { ...base, status: issues.length ? "review" : "agrees", expected_eur: expected / 100,
       ledger_eur: total / 100, difference_eur: diff / 100, issues: issues.slice(0,5), maturity,

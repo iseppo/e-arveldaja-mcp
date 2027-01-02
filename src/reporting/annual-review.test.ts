@@ -176,6 +176,23 @@ describe("annual evidence", () => {
     expect(one({kind:"investments",positions:[{...investment,method:"fair_value"}]}).status).toBe("unavailable");
     expect(one({kind:"inventory",items:[{item_id:2,counted:50,recorded:49,unit_cost:2,write_down:0}]}).issues).toEqual(["quantity:2"]);
   });
+  it("rounds quantity times price from the decimals supplied",()=>{
+    const books = { ...data, journals: [makeJournal(from, [makePosting(1000,"D",3.02), makePosting(2000,"C",3.02)], {id:8})] };
+    const source = {kind:"inventory" as const,items:[{item_id:2,counted:3,recorded:3,unit_cost:1.005,write_down:0}]};
+    expect(review({scope,evidence:[{...base,source}]},"Test OÜ",books).schedules.rows[0]).toMatchObject({status:"agrees",expected_eur:3.02});
+  });
+  it("never confirms one bank account while part of the balance names no account",()=>{
+    const dimensions = [7, 8].map(id => ({ id, accounts_id: 1000, title_est: "Pank " + id, is_deleted: false }));
+    const opening = (...rows: ReturnType<typeof makePosting>[]) => ({ ...data, dimensions: dimensions as never, journals: [
+      makeJournal(from, rows, {id:8}), makeJournal(to, [{...makePosting(1000,"D",100),accounts_dimensions_id:7}, makePosting(2000,"C",100)], {id:9})] });
+    const bank = (books: typeof data, dimension_id?: number, amount = 100) => review({scope,evidence:[{...base,dimension_id,
+      source:{kind:"bank",amount}}]},"Test OÜ",books).schedules.rows[0];
+    const loose = opening(makePosting(1000,"D",500), makePosting(2000,"C",500));
+    expect(bank(loose, 7)).toMatchObject({status:"review",difference_eur:0,issues:["unassigned_dimension_postings"]});
+    expect(bank(loose, undefined, 600).status).toBe("agrees");
+    const other = opening({...makePosting(1000,"D",500),accounts_dimensions_id:8}, makePosting(2000,"C",500));
+    expect(bank(other, 7).status).toBe("agrees");
+  });
   it("keeps card-level differences even when totals agree",()=>{
     const card = {card_id:1,opening:0,additions:60,disposals_net:0,depreciation:10,expected_depreciation:10,impairment:0,closing:50};
     expect(one({kind:"fixed_assets",cards:[card,{...card,card_id:2,expected_depreciation:20}]})).toMatchObject({

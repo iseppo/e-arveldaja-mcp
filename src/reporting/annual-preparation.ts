@@ -1,4 +1,5 @@
 import { invoiceLinksFromTransaction } from "../banking/receipt-ledger-check.js";
+import { isUnpaidPaymentStatus } from "../banking/reconciliation/match-score.js";
 import { addUtcDays } from "../date-utils.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { toCents } from "../money-cents.js";
@@ -46,7 +47,7 @@ export function invoiceFollowup(to: string, asOf: string, sales: SaleInvoice[], 
       if (!later.length && inv.payment_status === "PAID") return [];
       return [{ table, invoice_id: inv.id, journal_date: inv.journal_date,
         paid_now: inv.payment_status === "PAID" ? true :
-          inv.payment_status === "NOT_PAID" || inv.payment_status === "PARTIALLY_PAID" ? false : null,
+          isUnpaidPaymentStatus(inv.payment_status) || inv.payment_status === "PARTIALLY_PAID" ? false : null,
         later_links: later.slice(0, 5), link_count: later.length }];
     });
   }

@@ -8,7 +8,7 @@ const ceilings = [[900000, 450000, 10], [15000000, 7500000, 50], [50000000, 2500
 const limits = { audit: [[5000000, 2500000, 50], [15000000, 7500000, 180]],
   review: [[2000000, 1000000, 24], [6000000, 3000000, 72]] };
 const countAbove = (numbers: number[], bounds: number[]) => numbers.filter((n, i) => n > bounds[i]).length;
-export function screenProfile(p: NonNullable<WorksheetInput["profile"]>, assets: number, from: string, to: string) {
+export function screenProfile(p: NonNullable<WorksheetInput["profile"]>, assets: number, from: string, to: string, assetsUnconfirmed = false) {
   const attention: string[] = [];
   const supported = p.legal_form === "OU" && p.standard === "EFS" && p.consolidated === false &&
     p.group === false && p.special_rules === false && p.schema === "1";
@@ -20,7 +20,8 @@ export function screenProfile(p: NonNullable<WorksheetInput["profile"]>, assets:
     ? [p.annual_income, assets, p.average_employees] : null;
   if (!inputs) attention.push("Kontrolli aruandeaasta tulu ja aasta keskmist töötajate arvu.");
   const candidate = inputs && (levels[ceilings.findIndex(bounds => countAbove(inputs, bounds) < 2)] ?? "large");
-  let applicable = supported ? candidate : null;
+  let applicable = supported && !assetsUnconfirmed ? candidate : null;
+  if (assetsUnconfirmed) attention.push("Varade summa võib veel muutuda. Kinnita mustandid ja lahenda andmelüngad ning kontrolli seejärel kategooriat ja vabastusi.");
   if (applicable && !p.first_year) {
     if (!p.previous_category) {
       applicable = null;
@@ -46,7 +47,7 @@ export function screenProfile(p: NonNullable<WorksheetInput["profile"]>, assets:
   const exceeds = ([pair, single]: number[][]) => auditNumbers &&
     (countAbove(auditNumbers, pair) >= 2 || countAbove(auditNumbers, single) >= 1);
   const assurance = !auditNumbers ? "check_separately" : exceeds(limits.audit) ? "audit_threshold" :
-    exceeds(limits.review) ? "review_threshold" : "below_general_thresholds";
+    exceeds(limits.review) ? "review_threshold" : assetsUnconfirmed ? "check_separately" : "below_general_thresholds";
   if (!auditNumbers) attention.push("Kontrolli AudS-i aluseks olevat müügitulu või tulu, keskmist töötajate arvu ja erandeid.");
   const activity = !formatOK ? "check_separately" : p.selected !== "micro" || p.net_assets_compliant === false
     ? "required" : p.net_assets_compliant === true ? "micro_exemption" : "confirm_net_assets";

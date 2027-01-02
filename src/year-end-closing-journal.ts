@@ -251,6 +251,41 @@ export function resolveResultEntries(
   return onDate;
 }
 
+/**
+ * Journals that move 9000 straight into equity and may already be this year's
+ * entry 1, asked only when none is recognised: 9000 ↔ 2970 on another day, or a
+ * one-step close 9000 ↔ 2960/reserve. Inside the year they count unless the
+ * year's own result stays open once they are registered (`openResult` = open
+ * P&L incl. 9000 at year-end): then they closed earlier years only. In the next
+ * year any amount counts (the result may have changed since), except what
+ * exactly closed the earlier years. The caller leaves out journals whose title
+ * names another financial period.
+ */
+export function findMisplacedResultEntries(
+  journals: Journal[],
+  year: number,
+  period: FinancialPeriod,
+  nextPeriodEnd: string,
+  calculatedResult: number,
+  equityAccounts: ReadonlySet<number>,
+  netProfit: number,
+  openResult: number,
+): Journal[] {
+  const moved = (rows: Journal[]) => roundMoney(-netCredit(rows, calculatedResult));
+  const shaped = journals.filter((journal) => {
+    if (journal.is_deleted || isOpeningBalanceJournal(journal) || isNumberedForOtherYear(journal, year)) return false;
+    const ids = postedAccountIds(journal);
+    return ids.size > 1 && ids.has(calculatedResult) && [...ids].every((id) => id === calculatedResult || equityAccounts.has(id));
+  });
+  const inPeriod = shaped.filter((journal) => journal.effective_date >= period.from && journal.effective_date <= period.to);
+  const earlierYears = roundMoney(openResult - moved(inPeriod.filter((journal) => !journal.registered)) - netProfit);
+  if (moved(inPeriod) !== 0 && !eurosWithinTolerance(earlierYears, 0, 0)) return inPeriod;
+  if (Math.abs(netProfit) < 0.01) return [];
+  const closedEarlier = (amount: number) => eurosWithinTolerance(amount, earlierYears, 0) && !eurosWithinTolerance(amount, netProfit, 0);
+  const next = shaped.filter((journal) => journal.effective_date > period.to && journal.effective_date < nextPeriodEnd && !closedEarlier(moved([journal])));
+  return moved(next) === 0 || closedEarlier(moved(next)) ? [] : next;
+}
+
 // Net credit − debit on one account across the given journals' live postings.
 export function netCredit(journals: Journal[], accountId: number): number {
   let total = 0;

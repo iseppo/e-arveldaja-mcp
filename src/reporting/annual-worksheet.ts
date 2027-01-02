@@ -25,6 +25,8 @@ interface Basis {
   from: string;
   to: string;
   preliminary: boolean;
+  /** Drafts or gaps can still change total assets, so no exemption is granted from them. */
+  assetsUnconfirmed?: boolean;
   retained: number | null;
   openingRetained: number;
   priorResult: number;
@@ -205,7 +207,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   }
   const val = (id: string) => byId.get(id)!.amount;
   const profit = val("net_profit");
-  const category = screenProfile(input.profile ?? {}, val("assets"), b.from, b.to);
+  const category = screenProfile(input.profile ?? {}, val("assets"), b.from, b.to, b.assetsUnconfirmed);
   const questions = noteReview(input);
   const comparativeProfit = priorValue("net_profit");
   const comparativeRetained = priorValue("retained");

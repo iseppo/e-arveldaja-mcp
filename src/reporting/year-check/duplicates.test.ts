@@ -329,6 +329,14 @@ describe("year check 2", () => {
     expect(checkDuplicates(d).findings).toEqual([]);
   });
 
+  it("counts a repeated sale stored as CREDIT_INVOICE as the ordinary sale e-arveldaja booked", () => {
+    const d = yearScenario("planted");
+    const inv = d.sales![0];
+    d.sales!.push({ ...inv, id: 88121, sale_invoice_type: "CREDIT_INVOICE" });
+    d.journals.push({ ...d.journals[1], id: 88421, operations_id: 88121 });
+    expect(checkDuplicates(d).findings).toMatchObject([{ code: "duplicate_invoice", sale_ids: [inv.id, 88121] }]);
+  });
+
   it("uses the complete sales number and its linked credit, ignoring reversed journals", () => {
     const d = yearScenario("planted");
     const inv = d.sales![0];

@@ -65,7 +65,7 @@ export function checkCutoff(data: YearLedger): CheckResult {
   const { from, to } = data.period;
   const entries = periodEntries(data, gaps, deferralIds(data), row =>
     evidence(row, gaps).some(r => r.from <= to && r.to >= from));
-  const first = addUtcDays(from, 44), before = addUtcDays(to, -44), after = addUtcDays(to, 45);
+  const after = addUtcDays(to, 45);
   let applicable = false;
   for (const row of entries) {
     const date = row.journal.effective_date;
@@ -75,9 +75,9 @@ export function checkCutoff(data: YearLedger): CheckResult {
     if (row.deferred) continue;
     if (row.invoice && (!issued || !isStrictDate(issued))) gaps.add("Kande " + row.journal.id + " arve kuupäeva ei saanud kontrollida.");
     const ranges = evidence(row, gaps);
-    const spans = ranges.some(r => r.from <= to && r.to > to || r.from < from && r.to >= from && date <= first);
-    const earlier = ranges.some(r => (date >= from && date <= first && r.to < from) || (date > to && r.to >= from && r.to <= to));
-    const later = (date >= before && date <= to && ranges.some(r => r.from > to)) ||
+    const spans = ranges.some(r => r.from <= to && r.to > to || r.from < from && r.to >= from && date <= to);
+    const earlier = ranges.some(r => (date >= from && date <= to && r.to < from) || (date > to && r.to >= from && r.to <= to));
+    const later = (date >= from && date <= to && ranges.some(r => r.from > to)) ||
       (date < from && ranges.some(r => r.from >= from && r.from <= to));
     const supportsBooking = ranges.length > 0 && ranges.every(r => date < from ? r.to < from
       : date > to ? r.from > to : r.from >= from && r.to <= to);

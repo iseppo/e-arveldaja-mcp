@@ -613,6 +613,13 @@ describe("buildAnnualReportData", () => {
     await expect(run({ ...preparation, balances: [...preparation.balances, ...preparation.balances] })).rejects.toThrow(/Duplicate/);
     await expect(run({ ...preparation, balances: [{ ...preparation.balances[0], account_id: 3100 }] })).rejects.toThrow(/inventory/);
   });
+  it("shows an invoice as unpaid for every unpaid status e-arveldaja returns", () => {
+    const rows = ["NOT_PAID", "", null, "PARTIALLY_PAID", undefined, "PAID"].map((payment_status, i) =>
+      ({ id: i + 1, status: "CONFIRMED", journal_date: "2026-11-30", payment_status }) as never);
+    expect(invoiceFollowup("2026-11-30", "2027-01-02", rows, [], [], 0).rows.map(r => [r.invoice_id, r.paid_now]))
+      .toEqual([[1, false], [2, false], [3, false], [4, false], [5, null]]);
+  });
+
   it("uses the same 45-day boundary as year_check", () => {
     const window = (date: string) => invoiceFollowup("2026-11-30", date, [], [], [], 0);
     expect(window("2027-01-13").window_open).toBe(true);
@@ -1461,6 +1468,17 @@ describe("buildAnnualReportData", () => {
     expect((await m20Prepare(baseJournals, FALLBACK)).execution_status.can_execute).toBe(true);
   });
 
+  it.each([3100, 2960, 2900])("prepare_year_end_close refuses account %i as the configured current-year profit account", async (id) => {
+    const rulesPath = join(mkdtempSync(join(tmpdir(), "earv-annual-rules-")), "accounting-rules.md");
+    writeFileSync(rulesPath, `# Accounting Rules\n\n## Annual Report\nCurrent year profit account: ${id}\n`, "utf-8");
+    process.env.EARVELDAJA_RULES_FILE = rulesPath;
+    resetAccountingRulesCache();
+    const result = await setupTool("prepare_year_end_close", { journals: baseJournals })({ year: 2025 });
+    const payload = parseToolPayload<{ error: string; details: string[] }>(result.content[0]!.text);
+    expect(payload.error).toBe("Account validation failed");
+    expect(payload.details.join(" ")).toContain(`Current year profit account ${id}`);
+  });
+
   it("prepare_year_end_close honors the configured current-year profit account", async () => {
     const dir = mkdtempSync(join(tmpdir(), "earv-annual-rules-"));
     const rulesPath = join(dir, "accounting-rules.md");
@@ -2088,12 +2106,97 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     expect(withTransfer.blocked_entries.some((entry: { resolution: string }) => entry.resolution === "correct_result_entry")).toBe(false);
   });
 
-  it("does not mistake look-alikes for the result entry (wrong date, extra account)", async () => {
-    const wrongDate = handResult({ id: 3201, effective_date: "2025-12-30" });
+  it.each([["2025-12-30", true], ["2025-12-30", false], ["2026-01-05", true]])(
+    "never proposes the result twice when a hand-numbered entry is dated %s (registered %s)", async (effective_date, registered) => {
+      const payload = await prepare([...profitYear(), handResult({ id: 3201, effective_date, registered, document_number: "MAN-1" })]);
+      expect(docNumbers(payload)).toEqual([]);
+      expect(payload.close_status).toMatchObject({ status: "partially_closed", result_entry: "mismatch" });
+      expect(payload.blocked_entries.map((entry: { document_number: string }) => entry.document_number)).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+      expect(payload.warnings.join(" ")).toContain("Journal 3201");
+      expect(payload.execution_status.can_execute).toBe(false);
+    });
+
+  const nextYearEntry = (id: number, amount: number, overrides: Partial<Journal> = {}) => makeJournal("2026-01-05", [
+    makePosting(9000, "D", amount), makePosting(2970, "C", amount),
+  ], { id, document_number: `MAN-${id}`, ...overrides });
+
+  it.each([["another amount", [49]], ["two parts", [20, 30]]] as const)(
+    "never proposes the result twice beside next-year entries of %s", async (_, amounts) => {
+      const payload = await prepare([...profitYear(), ...amounts.map((amount, index) => nextYearEntry(3230 + index, amount))]);
+      expect(docNumbers(payload)).toEqual([]);
+      expect(payload.close_status.result_entry).toBe("mismatch");
+      expect(payload.warnings.join(" ")).toContain("YEC-RESULT-<year>");
+      expect(payload.execution_status.can_execute).toBe(false);
+    });
+
+  it("is not held by next-year entries that belong to another year", async () => {
+    const both = ["YEC-RESULT-2025", "YEC-RETAINED-2025"];
+    const earlier = makeJournal("2024-06-01", [makePosting(1020, "D", 30), makePosting(3100, "C", 30)], { id: 3240 });
+    expect(docNumbers(await prepare([earlier, ...profitYear(), nextYearEntry(3241, 30)]))).toEqual(both);
+    expect(docNumbers(await prepare([earlier, ...profitYear(), nextYearEntry(3241, 30), nextYearEntry(3242, 49)]))).toEqual([]);
+    const title = "Aruandeperioodi tulemuse kinnitamine (periood: 01.01.2026-31.12.2026)";
+    for (const own of [
+      nextYearEntry(3243, 70, { effective_date: "2026-12-31", operation_type: "YEAR_CLOSING", title }),
+      nextYearEntry(3244, 70, { effective_date: "2026-12-30", title }),
+      nextYearEntry(3245, 70, { document_number: "YEC-RESULT-2026" }),
+    ]) expect(docNumbers(await prepare([...profitYear(), own]))).toEqual(both);
+    const reversal = makeJournal("2026-01-06", [makePosting(2970, "D", 49), makePosting(9000, "C", 49)], { id: 3247 });
+    expect(docNumbers(await prepare([...profitYear(), nextYearEntry(3246, 49), reversal]))).toEqual(both);
+  });
+
+  it.each(["2025-12-31", "2026-01-01"])("proposes no second result beside a one-step close of 9000 into retained earnings dated %s", async (date) => {
+    const oneStep = makeJournal(date, [makePosting(9000, "D", 50), makePosting(2960, "C", 45), makePosting(2940, "C", 5)], { id: 3250 });
+    const payload = await prepare([...profitYear(), oneStep]);
+    expect(docNumbers(payload)).toEqual([]);
+    expect(payload.blocked_entries[0].reason).toContain("Journal 3250");
+    expect(payload.blocked_entries[0].reason).toContain("50 EUR");
+    expect(payload.execution_status.can_execute).toBe(false);
+  });
+
+  it("gives one instruction for a misplaced result entry", async () => {
+    const payload = await prepare([...profitYear(), handResult({ id: 3260, effective_date: "2025-12-30" })]);
+    expect(payload.warnings.join(" ")).toContain("Check which year it closes");
+    expect(payload.warnings.join(" ")).not.toContain("move those postings to the correct revenue/expense accounts");
+  });
+
+  it("accepts a chart whose current-year profit account has a standard reserve number", async () => {
+    const equity = { balance_type: "C", account_type_est: "Omakapital", account_type_eng: "Equity" } as const;
+    const payload = parseToolPayload<{ error?: string; accounts: { current_year_profit: number }; execution_status: { can_execute: boolean } }>((await setupTool("prepare_year_end_close", { journals: profitYear(), extraAccounts: [
+      makeAccount({ id: 2940, ...equity, name_est: "Aruandeaasta kasum", name_eng: "Current year profit" }),
+      makeAccount({ id: 2970, ...equity, name_est: "Muu omakapital", name_eng: "Other equity" }),
+    ] })({ year: 2025, ...FALLBACK })).content[0]!.text);
+    expect(payload.error).toBeUndefined();
+    expect(payload.accounts.current_year_profit).toBe(2940);
+    expect(payload.execution_status.can_execute).toBe(true);
+  });
+
+  it("still proposes the close beside an in-year entry that closed an earlier year, or one reversed in the year", async () => {
+    const earlier = makeJournal("2024-06-01", [makePosting(1020, "D", 30), makePosting(3100, "C", 30)], { id: 3210 });
+    const catchUp = makeJournal("2025-02-01", [makePosting(9000, "D", 30), makePosting(2970, "C", 30)], { id: 3211 });
+    expect(docNumbers(await prepare([earlier, ...profitYear(), catchUp]))).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+    const mistake = handResult({ id: 3212, effective_date: "2025-12-01" });
+    const reversal = makeJournal("2025-12-02", [makePosting(2970, "D", 50), makePosting(9000, "C", 50)], { id: 3213 });
+    expect(docNumbers(await prepare([...profitYear(), mistake, reversal]))).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+  });
+
+  it("proposes nothing bookable while a registered journal has no posting rows", async () => {
+    const empty = makeJournal("2025-03-01", [{ ...makePosting(1020, "D", 5), is_deleted: true }], { id: 3220 });
+    const payload = await prepare([...profitYear(), empty]);
+    expect(payload.warnings.join(" ")).toContain("Registered journal(s) 3220 have no posting rows");
+    expect(payload.proposed_journal_entries.every((entry: { auto_executable: boolean }) => !entry.auto_executable)).toBe(true);
+    expect(payload.execution_status.can_execute).toBe(false);
+    const report = await buildAnnualReportData(createApi([...profitYear(), empty]), 2025, undefined, undefined,
+      { allocation: { dividends: 0, reserve: 0 } });
+    expect(report.balance_scope).toBe("journal_api_visible_entries_only");
+    expect((report.cash_flow_statement as { status: string }).status).toBe("requires_review");
+    expect((report.worksheet as { allocation_draft: { proposal_et: string | null } }).allocation_draft.proposal_et).toBeNull();
+  });
+
+  it("does not mistake look-alikes for the result entry (extra account)", async () => {
     const extraAccount = makeJournal("2025-12-31", [
       makePosting(9000, "D", 50), makePosting(2970, "C", 40), makePosting(1020, "C", 10),
     ], { id: 3202 });
-    const payload = await prepare([...profitYear(), wrongDate, extraAccount]);
+    const payload = await prepare([...profitYear(), extraAccount]);
     expect(payload.existing_year_end_close_journals).toEqual([]);
     expect(docNumbers(payload)).toContain("YEC-RESULT-2025");
   });
@@ -2853,7 +2956,26 @@ describe("annual report / year-end close real-chart MINORs", () => {
     });
   });
 
-  it.each([["CREDIT_INVOICE", 10000], ["CREDIT-INVOICE", -10000], ["CREDIT-INVOICE", 10000]])("nets a related-party %s of %i, never sums foreign net_price as EUR and skips deleted invoices", async (sale_invoice_type, creditNet) => {
+  it("counts a related-party sale of the wrong type as the ordinary sale RIK booked, and never values a missing net at zero silently", async () => {
+    const clients = [{ id: 2, name: "Seotud OÜ", is_related_party: true, is_deleted: false }];
+    const row = { clients_id: 2, journal_date: "2025-03-01", status: "CONFIRMED", cl_currencies_id: "EUR" };
+    const sale = { ...row, sale_invoice_type: "INVOICE" };
+    const run = async (saleInvoices: unknown[], purchaseInvoices: unknown[]) => {
+      const report = await buildAnnualReportData(createApi(makeM20BaseJournals(), { clients, saleInvoices, purchaseInvoices }), 2025);
+      return { note: (report.notes as { related_party_transactions: Record<string, unknown> }).related_party_transactions, warnings: (report.warnings as string[]).join(" ") };
+    };
+    const complete = await run(
+      [{ ...sale, id: 11, net_price: 10000 }, { ...sale, id: 12, sale_invoice_type: "CREDIT_INVOICE", net_price: 10000 }, { ...sale, id: 13, net_price: 400 }],
+      [{ ...row, id: 21, gross_price: 124, vat_price: 24 }]);
+    expect(complete.note).toMatchObject({ sale_invoices_net_total: 20400, purchase_invoices_net_total: 100, net_totals_complete: true });
+    expect(complete.warnings).toContain("Related-party sale invoice(s) 12 have a wrong type");
+    const partial = await run([{ ...sale, id: 14, gross_price: 124 }], [{ ...row, id: 22, gross_price: 124 }]);
+    expect(partial.note).toMatchObject({ sale_invoices_net_total: 0, purchase_invoices_net_total: 0, net_totals_complete: false });
+    expect(partial.warnings).toContain("sale invoice 14 has no net amount");
+    expect(partial.warnings).toContain("purchase invoice 22 has no net amount");
+  });
+
+  it.each([["CREDIT-INVOICE", -10000], ["CREDIT-INVOICE", 10000]])("nets a related-party %s of %i, never sums foreign net_price as EUR and skips deleted invoices", async (sale_invoice_type, creditNet) => {
     const clients = [{ id: 2, name: "Seotud OÜ", is_related_party: true, is_deleted: false }];
     const sale = { clients_id: 2, journal_date: "2025-03-01", status: "CONFIRMED", cl_currencies_id: "EUR" };
     const saleInvoices = [

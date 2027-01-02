@@ -18,6 +18,7 @@ import { logAudit } from "../audit-log.js";
 import type { Account, Client, Journal, Posting, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
 import { computeAllBalances, type AccountBalance } from "./financial-statements.js";
 import { roundMoney, effectiveGross, signedByInvoiceType } from "../money.js";
+import { hasWrongSaleInvoiceType } from "../sales/credit-note.js";
 import { readOnly, batch, mutate } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
@@ -29,7 +30,7 @@ import {
   saveAnnualReportAccountRule, describeAccountingRuleScope,
   type AccountingRuleScope, type AnnualReportAccountRuleType, type SaveAnnualReportAccountRuleResult,
 } from "../accounting-rules.js";
-import { resolveRestrictedReserveAccounts } from "../account-resolution.js";
+import { CURRENT_YEAR_PROFIT_NAME, resolveRestrictedReserveAccounts, resolveShareCapitalAccount } from "../account-resolution.js";
 import { accountLabel, englishName, rowEnglishName } from "../account-names.js";
 import { classifyLiabilitySection, isCurrentAssetAccount, isNonCurrentAssetAccount, type LiabilityClass } from "../reporting/balance-sheet-sections.js";
 import { withOpeningBalanceJournalStatus } from "../opening-balance-limitations.js";
@@ -37,11 +38,12 @@ import { detectEmtaCitDoubleExpense, emtaCitDoubleExpenseWarning, resolveEmtaCit
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import type { PlanRecord, StoredExecutionPlan } from "../plan-store.js";
 import { canonicalPlanJson } from "../plan-canonicalization.js";
-import { isOpeningBalanceJournal, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
+import { isOpeningBalanceJournal, journalsWithoutPostings, journalsWithoutPostingsWarnings, loadJournalsWithOpeningBalance } from "../opening-balance-journal.js";
 import { calculateAnnualCashFlow, isAdditionalOperatingBalance, isCashFlowCashAccount, isLiabilityWorkingCapitalAccount } from "../reporting/annual-cash-flow.js";
 import { loadCashFlowEvidence } from "../reporting/cash-flow-evidence.js";
 import {
   findExistingCloseJournals,
+  findMisplacedResultEntries,
   isCloseResultEntry,
   netCredit,
   resolveCloseAccounts as resolveChartCloseAccounts,
@@ -232,7 +234,7 @@ const yearShape = {
   period_start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
     .describe("First day (YYYY-MM-DD) of a long first financial year (max 18 months). Only when asked: e-arveldaja's own close titles or calendar year otherwise"),
   period_end: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
-    .describe("Last day (YYYY-MM-DD) of the financial year named by year. Only when asked (financial_period_end_required) or for the first non-calendar year"),
+    .describe("Last day (YYYY-MM-DD) of the financial year named by year. Required every year for a financial year not ending 31 December that e-arveldaja's own close titles do not show (e.g. closed by hand): otherwise January–December is used. Also when asked (financial_period_end_required)"),
 };
 
 const closeOptionsShape = {
@@ -527,6 +529,7 @@ function buildCalculatedResultWarnings(
   period: FinancialPeriod,
   ids: CloseAccounts,
   netProfit: number,
+  misplaced: Journal[] = [],
 ): string[] {
   const { from, to } = period;
   const warnings: string[] = [];
@@ -534,7 +537,7 @@ function buildCalculatedResultWarnings(
   const outside = allJournals.filter((journal) =>
     !journal.is_deleted && journal.registered &&
     journal.effective_date >= from && journal.effective_date <= to &&
-    !resultEntries.includes(journal) && !isCloseResultEntry(journal, year, ids, to),
+    !resultEntries.includes(journal) && !misplaced.includes(journal) && !isCloseResultEntry(journal, year, ids, to),
   );
   const outsideAmount = roundMoney(-netCredit(outside, ids.calculatedResult));
   if (Math.abs(outsideAmount) >= 0.01) {
@@ -747,6 +750,21 @@ async function analyzeYearEndClose(
     { id: ids.retainedEarnings, label: "Retained earnings account" },
     ...(reserveAmount > 0 ? [{ id: ids.reserve, label: "Reserve capital account" }] : []),
   ]);
+  // A saved rule or a custom chart selects an account; it never establishes its role.
+  const typeOf = (id: number) => accounts.find((account) => account.id === id)?.account_type_est;
+  const wrongRole = (id: number, label: string, types: string[]) => {
+    const type = typeOf(id);
+    if (type !== undefined && !types.includes(type)) accountErrors.push(`${label} ${id} is ${type}, but the closing entries need an account of type ${types.join("/")}. Nothing was written.`);
+  };
+  wrongRole(ids.calculatedResult, "Calculated result account", ["Tulud", "Kulud"]);
+  wrongRole(ids.currentYearProfit, "Current year profit account", ["Omakapital"]);
+  wrongRole(ids.retainedEarnings, "Retained earnings account", ["Omakapital"]);
+  // The standard reserve and share capital numbers say nothing about an account the chart itself names as current-year profit.
+  const namedProfit = CURRENT_YEAR_PROFIT_NAME.test(accounts.find((account) => account.id === ids.currentYearProfit)?.name_est ?? "");
+  if (ids.currentYearProfit === ids.retainedEarnings ||
+    (!namedProfit && [resolveShareCapitalAccount(accounts), ...resolveRestrictedReserveAccounts(accounts)].includes(ids.currentYearProfit))) {
+    accountErrors.push(`Current year profit account ${ids.currentYearProfit} is the company's retained earnings, share capital or reserve account. Correct the accounting rule "Current year profit account". Nothing was written.`);
+  }
   if (reserveAmount > 0) {
     const reserve = accounts.find((account) => account.id === ids.reserve);
     // The caller's override selects a target; it never establishes its role.
@@ -794,7 +812,16 @@ async function analyzeYearEndClose(
   // is not a close — and entry B must never be derived from it.
   // A YEC-RESULT-YYYY moved to another day is still this year's entry 1
   // (measured against 2970 like the others), but never a correct one.
-  const resultJournals = [...resolveResultEntries(allJournals, year, period, ids, netProfit, existing), ...existing.misdatedResult];
+  const numberedOrOnDate = [...resolveResultEntries(allJournals, year, period, ids, netProfit, existing), ...existing.misdatedResult];
+  const titledPeriods = nativeClosePeriods(allJournals, ids);
+  const closesOtherPeriod = (journal: Journal) => {
+    const named = titledPeriods.filter((entry) => entry.journal_id === journal.id);
+    return named.length > 0 && named.every((entry) => entry.to !== to);
+  };
+  const equityAccounts = new Set(accounts.filter((account) => account.account_type_est === "Omakapital").map((account) => account.id));
+  const misplacedResult = numberedOrOnDate.length > 0 ? [] : findMisplacedResultEntries(
+    allJournals.filter((journal) => !closesOtherPeriod(journal)), year, period, nextPeriodEnd, ids.calculatedResult, equityAccounts, netProfit, openProfitAndLoss);
+  const resultJournals = [...numberedOrOnDate, ...misplacedResult];
   const resultEntryBooked = resultJournals.length > 0;
   const bookedResult = netCredit(resultJournals, ids.currentYearProfit);
   // A YEC-RESULT-YYYY found by number alone must still post only 9000 ↔ 2970;
@@ -803,11 +830,19 @@ async function analyzeYearEndClose(
   // A misdated entry is a mismatch too, but its amount warning is suppressed
   // when only the date is wrong: the date warning below names the problem.
   const resultAmountOrShapeWrong = !eurosWithinTolerance(bookedResult, netProfit, 0) || malformedResultJournals.length > 0;
-  const resultEntryMismatch = resultEntryBooked && (resultAmountOrShapeWrong || existing.misdatedResult.length > 0);
+  const resultEntryMismatch = resultEntryBooked && (resultAmountOrShapeWrong || existing.misdatedResult.length > 0 || misplacedResult.length > 0);
   for (const journal of existing.misdatedResult) {
     const reason = `Journal ${journal.id} carries ${yearEndResultDocumentNumber(year)} but is dated ${journal.effective_date} instead of ${to}.`;
     blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
     warnings.push(`${reason} Re-date it to ${to} (or delete it) and run prepare_year_end_close again.`);
+  }
+  for (const journal of misplacedResult) {
+    const targets = [...new Set((journal.postings ?? []).filter((posting) => !posting.is_deleted && posting.accounts_id !== ids.calculatedResult).map((posting) => posting.accounts_id))];
+    const reason = `Journal ${journal.id} dated ${journal.effective_date} already moves ${netDebit([journal], ids.calculatedResult)} EUR from ${ids.calculatedResult} to ${targets.join(", ")}. ` +
+      `It may be the ${year} result entry (the ${year} result is ${netProfit} EUR), so no second one is proposed.`;
+    blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
+    warnings.push(`${reason} Check which year it closes. If it is the ${year} entry, correct it to ${ids.calculatedResult} ↔ ${ids.currentYearProfit} for the ${year} result, dated ${to}. ` +
+      `If it closes another year, give it the document number YEC-RESULT-<year> of that year. Then run prepare_year_end_close again.`);
   }
   // What entry A put (or will put) on 2970 is what entry B must move on.
   const expectedTransfer = resultEntryBooked ? bookedResult : netProfit;
@@ -941,7 +976,9 @@ async function analyzeYearEndClose(
     if (staleBlocker >= 0) blockedEntries.splice(staleBlocker, 1);
     blockedEntries.push({
       document_number: transferDocumentNumber,
-      reason: `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) books ${bookedResult} EUR to ` +
+      reason: misplacedResult.length > 0
+        ? `Journal(s) ${misplacedResult.map((journal) => journal.id).join(", ")} may already be the ${year} result entry; settle that first.`
+        : `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) books ${bookedResult} EUR to ` +
         `${ids.currentYearProfit}, but the ${year} result is ${netProfit} EUR` +
         (malformedResultJournals.length > 0
           ? `, and journal(s) ${malformedResultJournals.map((journal) => journal.id).join(", ")} do not post only ${ids.calculatedResult} ↔ ${ids.currentYearProfit}.`
@@ -977,6 +1014,13 @@ async function analyzeYearEndClose(
       `Not booked by execute_year_end_close unless allow_additional_transfer=true: a smaller ${year} transfer already exists on ${onTransferDate}; only the remainder is proposed.`,
     ];
   }
+  const emptyJournalWarnings = journalsWithoutPostingsWarnings(allJournals, undefined, to);
+  warnings.push(...emptyJournalWarnings);
+  for (const proposal of emptyJournalWarnings.length > 0 ? [resultProposal, transferProposal] : []) {
+    if (!proposal) continue;
+    proposal.auto_executable = false;
+    blockedEntries.push({ document_number: proposal.document_number, reason: emptyJournalWarnings[0]!, resolution: "manual_review" });
+  }
   const accrualReview = buildAccrualReview(yearEndBalances, accountsById, unresolvedItems);
 
   const resultState: YearEndCloseAnalysis["close_status"]["result_entry"] = resultEntryMismatch
@@ -1011,7 +1055,7 @@ async function analyzeYearEndClose(
   } else if (closeStatus === "nothing_to_close") {
     warnings.push(`The ${year} result is zero; no year-end closing entries are needed.`);
   }
-  if (resultEntryMismatch && resultAmountOrShapeWrong) {
+  if (resultEntryMismatch && resultAmountOrShapeWrong && misplacedResult.length === 0) {
     const expectedSide = netProfit >= 0 ? `D ${ids.calculatedResult} / K ${ids.currentYearProfit}` : `D ${ids.currentYearProfit} / K ${ids.calculatedResult}`;
     warnings.push(
       `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) moves ${bookedResult} EUR to ` +
@@ -1023,7 +1067,7 @@ async function analyzeYearEndClose(
       `It is not treated as the close: correct it before ${transferDocumentNumber} is booked.`,
     );
   }
-  warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, ids, netProfit));
+  warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, ids, netProfit, misplacedResult));
   if (Math.abs(priorYearResidual) >= 0.01) {
     warnings.push(
       `${chartLabel(accounts, ids.currentYearProfit, "Aruandeaasta kasum")} (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + unclosed result (sulgemata tulem) (${openProfitAndLoss} EUR) at ${to} ` +
@@ -1391,7 +1435,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   const cashAccountIds = new Set(accounts.filter(isCashFlowCashAccount).map(account => account.id));
   const currentYearProfitAccountId = closeAccounts.currentYearProfit;
   const calculatedResultAccountId = closeAccounts.calculatedResult;
-  const warnings: string[] = [];
+  const emptyJournals = journalsWithoutPostings(allJournals, undefined, to);
+  const warnings = journalsWithoutPostingsWarnings(allJournals, undefined, to);
   const unresolved = buildUnresolvedItems(from, to, allJournals, allTransactions, allSales, allPurchases);
   const earlierUnresolved = buildUnresolvedItems("0001-01-01", priorTo, allJournals, allTransactions, allSales, allPurchases);
   const emtaFindings = detectEmtaCitDoubleExpense({
@@ -1775,14 +1820,31 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
   );
 
   // EUR net only: a foreign invoice's net_price is in its own currency.
-  const eurNet = (invoice: { id?: number; base_net_price?: number; net_price?: number; cl_currencies_id?: string }, kind: string) => {
-    const amount = invoice.base_net_price ?? ((invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR" ? invoice.net_price : undefined);
-    if (amount == null && invoice.net_price != null) {
-      warnings.push(`Related-party ${kind} invoice ${invoice.id ?? "unknown"} is in ${invoice.cl_currencies_id} with no EUR base_net_price; it is left out of the related-party ${kind} total.`);
+  let relatedTotalsComplete = true;
+  const eurNet = (invoice: SaleInvoice | PurchaseInvoice, kind: string) => {
+    const euro = (invoice.cl_currencies_id || "EUR").toUpperCase() === "EUR";
+    const gross = invoice.base_gross_price ?? (euro ? invoice.gross_price : undefined);
+    // Only a purchase invoice carries its VAT as one total; a sale has it split by rate.
+    const vat = "sale_invoice_type" in invoice ? undefined : (invoice as PurchaseInvoice).base_vat_price ?? (euro ? (invoice as PurchaseInvoice).vat_price : undefined);
+    const amount = invoice.base_net_price ?? (euro ? invoice.net_price : undefined) ??
+      (gross != null && vat != null ? roundMoney(gross - vat) : undefined);
+    if (amount == null) {
+      relatedTotalsComplete = false;
+      warnings.push(`Related-party ${kind} invoice ${invoice.id ?? "unknown"} ` + (euro
+        ? "has no net amount" : `is in ${invoice.cl_currencies_id} with no EUR base_net_price`) +
+        `; it is left out of the related-party ${kind} total.`);
     }
     return amount ?? 0;
   };
-  const relatedSalesNetTotal = roundMoney(relatedSales.reduce((sum, invoice) => sum + signedByInvoiceType(eurNet(invoice, "sale"), invoice), 0));
+  // RIK books any type other than INVOICE or CREDIT-INVOICE as an ordinary sale, so its sign stays.
+  const wrongTypeSales = relatedSales.filter(hasWrongSaleInvoiceType);
+  if (wrongTypeSales.length > 0) {
+    warnings.push(`Related-party sale invoice(s) ${wrongTypeSales.map((invoice) => invoice.id ?? "unknown").join(", ")} have a wrong type and are booked as ordinary sales, so the related-party sale total counts them as sales. Check whether a credit note was meant.`);
+  }
+  const relatedSalesNetTotal = roundMoney(relatedSales.reduce((sum, invoice) => {
+    const net = eurNet(invoice, "sale");
+    return sum + (hasWrongSaleInvoiceType(invoice) ? net : signedByInvoiceType(net, invoice));
+  }, 0));
   const relatedPurchasesNetTotal = roundMoney(relatedPurchases.reduce((sum, invoice) => sum + eurNet(invoice, "purchase"), 0));
 
   // Read-only flag: never throws. Unknown status is null; a registration that
@@ -1886,6 +1948,8 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     ];
     const basis = annualWorksheet(worksheet, {
       name: invoiceInfo.invoice_company_name, from, to, preliminary: to >= asOf,
+      assetsUnconfirmed: openingBalanceApiIncomplete || emptyJournals.length > 0 || unresolved.total_issues > 0 ||
+        earlierUnresolved.total_issues > 0 || Math.abs(balanceDifference) >= 0.01,
       openingRetained: startRetained, priorResult: startResult,
       retained: accounts.some(a => a.id === closeAccounts.retainedEarnings && a.account_type_est === "Omakapital") &&
         !openingBalanceApiIncomplete && !resultReconciliationDifference && !balanceDifference ? endRetained : null,
@@ -1921,7 +1985,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
     period,
     opening_balance_status: opening === null ? "not_present" : openingBalanceApiIncomplete ? "incomplete" : "complete",
     opening_balance_source: opening?.source ?? null,
-    balance_scope: openingBalanceApiIncomplete
+    balance_scope: openingBalanceApiIncomplete || emptyJournals.length > 0
       ? "journal_api_visible_entries_only"
       : "complete_balance",
     framework: {
@@ -2127,6 +2191,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
         })),
         sale_invoices_net_total: relatedSalesNetTotal,
         purchase_invoices_net_total: relatedPurchasesNetTotal,
+        net_totals_complete: relatedTotalsComplete,
         sale_invoice_count: relatedSales.length,
         purchase_invoice_count: relatedPurchases.length,
         related_journal_count: relatedJournals.length,
