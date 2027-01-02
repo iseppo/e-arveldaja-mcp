@@ -14,11 +14,13 @@ import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminate
 import { storedTypeContradictsMarker } from "../bank-transaction-direction.js";
 import { BaseResource, cache } from "./base-resource.js";
 import { afterRegistration } from "../banking/confirmation-outcome.js";
+import { differentSourceReference, duplicateScanRange, transactionSourceReferenceIdentity } from "../bank-posting-duplicate-guard.js";
+import { storedBankReferenceSource } from "../camt/duplicate-identity.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, TransactionMaterialDriftError,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, partlyPaidBar, duplicatePaymentBar, OPEN_AMOUNT_FROM_LINKS_WARNING, TransactionMaterialDriftError,
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
@@ -88,9 +90,73 @@ function fxGainAllocationFits(
   return exactCents(invoiceRow.amount) + exactCents(credit.amount) === exactCents(bank.amount);
 }
 
+/**
+ * EUR cents one linked bank row has already paid on this purchase invoice, or
+ * null when the row does not prove it: a confirmed EUR row whose complete
+ * distribution names the invoice. Live items carry no currency of their own
+ * (`amount` is in the row's currency); `item_currency` and `item_sum` are the
+ * linked invoice's. A stored "D" or a signed incoming marker is money in, so it
+ * refuses. A stored "C" alone proves nothing, as older rows all read "C", but a
+ * supplier refund counted here only lowers the open amount.
+ */
+function provenPaymentCents(payment: Transaction, paymentId: number, invoice: LinkedInvoiceMaterialSnapshot): number | null {
+  const euros = (row: { amount?: number | null; base_amount?: number | null; currency_rate?: number | null }): number => {
+    const cents = exactCents(row.amount ?? NaN);
+    if ((row.currency_rate != null && row.currency_rate !== 1) || (row.base_amount != null && exactCents(row.base_amount) !== cents) || cents <= 0) {
+      throw new Error("not a positive EUR amount");
+    }
+    return cents;
+  };
+  try {
+    if (payment.id !== paymentId || payment.is_deleted || payment.status !== "CONFIRMED" || payment.cl_currencies_id !== "EUR" ||
+        payment.type !== "C" || snapshotBankTransaction(payment).trusted_direction === "incoming" || !Array.isArray(payment.items)) return null;
+    let total = 0;
+    let paid = 0;
+    for (const item of payment.items) {
+      if (item.is_deleted || (item.cl_currencies_id ?? "EUR") !== "EUR") return null;
+      const cents = euros(item);
+      total += cents;
+      if (item.relation_table !== invoice.table || item.relation_id !== invoice.id) continue;
+      if ((item.item_currency ?? "EUR") !== "EUR" ||
+          (item.item_sum != null && exactCents(item.item_sum) !== exactCents(invoice.gross_price ?? NaN))) return null;
+      paid += cents;
+    }
+    return paid > 0 && total === euros(payment) ? paid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Both rows carry the same bank reference (raw, or hashed in the import marker) or Wise transfer id. */
+function sameSourceReference(left: Transaction, right: Transaction): boolean {
+  const a = transactionSourceReferenceIdentity(left);
+  const b = transactionSourceReferenceIdentity(right);
+  return (a?.camt !== undefined && a.camt === b?.camt) || (a?.wise !== undefined && a.wise.id === b?.wise?.id && a.wise.leg === b.wise.leg);
+}
+
+/** References that prove two payments: both from one source, and different. LHV and CAMT number one payment differently. */
+function provenDifferentPayments(left: Transaction, right: Transaction): boolean {
+  const a = transactionSourceReferenceIdentity(left);
+  const b = transactionSourceReferenceIdentity(right);
+  const source = storedBankReferenceSource(left);
+  return differentSourceReference(a, b) &&
+    (a?.camt === undefined || b?.camt === undefined || (source !== undefined && source === storedBankReferenceSource(right)));
+}
+
+/** One account and amount within the bank duplicate scan's window, unless the references prove two payments. */
+function nearbyEqualPayment(left: Transaction, right: Transaction): boolean {
+  const { start_date, end_date } = duplicateScanRange(left.date);
+  return left.accounts_dimensions_id === right.accounts_dimensions_id && left.amount === right.amount &&
+    right.date >= start_date && right.date <= end_date &&
+    !provenDifferentPayments(left, right);
+}
+
+/** The bank row being confirmed, and the EUR cents its proven invoices have been paid earlier. */
+interface ProvenPayments { readonly row: Transaction; readonly cents: Map<`${InvoiceTable}:${number}`, number> }
+
 /** Repeated allocations to one invoice consume the same balance. Compare
  * like currencies, using only the actual EUR base for a cross-currency link. */
-function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: TransactionDistribution[], bank: BankTransactionMaterialSnapshot): boolean {
+function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: TransactionDistribution[], bank: BankTransactionMaterialSnapshot, paidCents = 0): boolean {
   const nominal = invoice.cl_currencies_id;
   const currency = bank.cl_currencies_id;
   if (!nominal || !currency) return false;
@@ -104,6 +170,7 @@ function allocationFits(invoice: LinkedInvoiceMaterialSnapshot, rows: Transactio
   try {
     let remaining: number = exactCents(gross);
     if (nominal === "EUR" && invoice.base_gross_price != null && remaining !== exactCents(invoice.base_gross_price)) return false;
+    remaining -= paidCents;
     for (const row of rows) {
       if (row.related_table !== invoice.table || row.related_id !== invoice.id) continue;
       const cents = exactCents(row.amount);
@@ -406,11 +473,50 @@ export class TransactionsApi extends BaseResource<Transaction> {
     return super.update(id, data);
   }
 
+  /**
+   * What earlier bank rows have paid on a partly paid purchase invoice, in EUR
+   * cents, read fresh from every linked transaction. Null unless all of it is
+   * proven. Sale invoices stay out, whatever the rows' direction: a hopeless-debt
+   * write-off is not in the links, so the open amount could come out too high.
+   */
+  private async readPaidCents(
+    id: number, invoice: LinkedInvoiceMaterialSnapshot, row: Transaction, written?: { from: number | null; to: number },
+  ): Promise<number | null> {
+    const key = `${invoice.table}:${invoice.id}` as const;
+    const unavailable = () => new TransactionMaterialDriftError(id, ["material_read_unavailable"], key, written);
+    const duplicate = (paymentId: number) =>
+      new TransactionMaterialDriftError(id, ["possible_duplicate_payment"], key, written, undefined, duplicatePaymentBar(paymentId));
+    const range = duplicateScanRange(row.date);
+    const expected: number[] = [];
+    let paid = 0;
+    for (const paymentId of invoice.transactions ?? []) {
+      const payment = await this.client.get<Transaction>(`/transactions/${paymentId}`).catch(() => undefined);
+      if (!payment) throw unavailable();
+      const cents = provenPaymentCents(payment, paymentId, invoice);
+      if (cents === null) return null;
+      if (sameSourceReference(row, payment) || nearbyEqualPayment(row, payment)) throw duplicate(paymentId);
+      if (payment.date >= range.start_date && payment.date <= range.end_date) expected.push(paymentId);
+      paid += cents;
+    }
+    // The same payment may be booked elsewhere: straight to the payables account, or to another invoice.
+    this.invalidateListCache();
+    const nearby = await this.listAll({ status: "CONFIRMED", ...range }).catch(() => { throw unavailable(); });
+    // A list without the payments just read is not the whole list.
+    if (expected.some(paymentId => !nearby.some(other => other.id === paymentId))) throw unavailable();
+    for (const other of nearby) {
+      if (other.id === undefined || other.id === id || invoice.transactions?.includes(other.id) || other.is_deleted || other.status !== "CONFIRMED") continue;
+      // A bank fee can carry its payment's reference, so the amount must agree here.
+      if (other.amount === row.amount && (sameSourceReference(row, other) || nearbyEqualPayment(row, other))) throw duplicate(other.id);
+    }
+    return paid;
+  }
+
   /** Shared identity/material check for inferred and plan-bound invoice links. */
   private async readLinkedInvoice(
     id: number, table: InvoiceTable, invoiceId: number, body: TransactionDistribution[], bank: BankTransactionMaterialSnapshot,
     expected?: LinkedInvoiceMaterialSnapshot,
     written?: { from: number | null; to: number },
+    proven?: ProvenPayments,
   ): Promise<LinkedInvoiceMaterialSnapshot> {
     const key = `${table}:${invoiceId}` as const;
     const invoice = await this.client.get<PurchaseInvoice | SaleInvoice>(`/${table}/${invoiceId}`).catch(error => {
@@ -426,10 +532,22 @@ export class TransactionsApi extends BaseResource<Transaction> {
       throw new TransactionMaterialDriftError(id, [INVOICE_DIRECTION_CONFLICT], key, written);
     }
     // RIK returns linked IDs but no outstanding amount. The face amount
-    // cannot justify another allocation after a payment or settlement.
-    if (snapshot.status !== "CONFIRMED" || snapshot.paid_in_cash || !isUnpaidPaymentStatus(invoice.payment_status) ||
-        snapshot.transactions?.length || snapshot.settlements?.length || !allocationFits(snapshot, body, bank)) {
-      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written, undefined, invoiceAllocationBar(snapshot, bank.type));
+    // cannot justify another allocation after a payment or settlement, unless
+    // a direct confirm proves every earlier payment of a purchase invoice.
+    const open = snapshot.status === "CONFIRMED" && !snapshot.paid_in_cash;
+    const unpaid = isUnpaidPaymentStatus(invoice.payment_status) && !snapshot.transactions?.length && !snapshot.settlements?.length;
+    const provable = proven !== undefined && table === "purchase_invoices" && open && bank.cl_currencies_id === "EUR" &&
+      snapshot.payment_status === "PARTIALLY_PAID" && snapshot.cl_currencies_id === "EUR" && !!snapshot.transactions?.length &&
+      !snapshot.transactions.includes(id) && snapshot.settlements?.length === 0 && !(invoice as SaleInvoice).credit_invoices?.length;
+    let paidCents = unpaid ? 0 : provable ? proven.cents.get(key) ?? null : null;
+    if (provable && paidCents === null) {
+      paidCents = await this.readPaidCents(id, snapshot, proven.row, written);
+      if (paidCents !== null) proven.cents.set(key, paidCents);
+    }
+    if (!open || paidCents === null || !allocationFits(snapshot, body, bank, paidCents)) {
+      const bar = invoiceAllocationBar(snapshot, bank.type);
+      throw new TransactionMaterialDriftError(id, ["open_balance_unproven"], key, written, undefined,
+        bar && proven && table === "purchase_invoices" && (snapshot.gross_price ?? 0) > 0 ? partlyPaidBar(snapshot, paidCents, body) : bar);
     }
     return snapshot;
   }
@@ -440,6 +558,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     snapshots: Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>,
     written?: { from: number | null; to: number },
     fxDifferenceAccountsId?: number,
+    proven?: ProvenPayments,
   ): Promise<LinkedInvoiceClient[]> {
     const resolved: LinkedInvoiceClient[] = [];
     for (const dist of body) {
@@ -447,7 +566,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       if (!dist.related_id || !Number.isSafeInteger(dist.related_id) || dist.related_id < 1) throw new TransactionMaterialDriftError(id, ["invoice_link"], null, written);
       const key = `${dist.related_table}:${dist.related_id}` as const;
       if (snapshots.has(key)) continue;
-      const invoice = await this.readLinkedInvoice(id, dist.related_table, dist.related_id, body, bank, undefined, written);
+      const invoice = await this.readLinkedInvoice(id, dist.related_table, dist.related_id, body, bank, undefined, written, proven);
       snapshots.set(key, invoice);
       const clientsId = invoice.clients_id;
       if (typeof clientsId !== "number") continue;
@@ -490,7 +609,13 @@ export class TransactionsApi extends BaseResource<Transaction> {
       && distributions.some(row => row.related_table === "purchase_invoices" || row.related_table === "sale_invoices")) {
       throw new TransactionMaterialDriftError(id, ["negative_distribution_row"]);
     }
-    return this.withConfirmLock(id, async () => {
+    const invoiceKeys = [...new Set((distributions ?? []).flatMap(row =>
+      row.related_table === "purchase_invoices" || row.related_table === "sale_invoices" ? [`${row.related_table}:${row.related_id}` as const] : []))].sort();
+    // Two bank rows paying one invoice take turns, each through its registration, so the second sees the
+    // first payment. Sorted after the row's own lock, so two confirms cannot wait on each other.
+    const lockInvoices = <T>(run: () => Promise<T>): Promise<T> =>
+      invoiceKeys.reduceRight<() => Promise<T>>((next, key) => () => this.withConfirmLock(key, next), run)();
+    return this.withConfirmLock(id, () => lockInvoices(async () => {
       // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
       const equityLock: GuardState = {};
       try {
@@ -498,7 +623,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       } finally {
         equityLock.release?.();
       }
-    });
+    }));
   }
 
   /**
@@ -508,7 +633,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
    * that may book an own transfer: taken before the row's own, so two legs confirmed at once
    * cannot both pass the check for the other's journal.
    */
-  async withConfirmLock<T>(id: number | "own_transfer", run: () => Promise<T>): Promise<T> {
+  async withConfirmLock<T>(id: number | "own_transfer" | `${InvoiceTable}:${number | null | undefined}`, run: () => Promise<T>): Promise<T> {
     const lockKey = this.cacheKey(`${this.basePath}:${id}`);
     const held = heldConfirmLocks.getStore();
     if (held?.has(lockKey)) return run();
@@ -582,9 +707,13 @@ export class TransactionsApi extends BaseResource<Transaction> {
         "Freshly read the transaction (and its journal) before retrying.",
       );
     }
+    const provenCents: ProvenPayments["cents"] = new Map();
     if (tx) {
       if (storedTypeContradictsMarker(tx)) throw new TransactionMaterialDriftError(id, [DIRECTION_TYPE_CONFLICT], null, explicitWrite);
       const snapshots = new Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>();
+      // Earlier payments are read once, before any client write. The invoice reads below repeat after them and
+      // must show the same links and status. Another process can still pay between the last read and register.
+      const proven: ProvenPayments = { row: tx, cents: provenCents };
       const request = options?.requestedInvoiceClient;
       if (request && (!hasInvoiceDistribution || !compareBankTransactionMaterial(request.baseline, tx).ok)) {
         throw new TransactionMaterialDriftError(id, ["before_client_write"]);
@@ -609,7 +738,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       }
       // Resolve the intended client before asking for an equity exception.
       // The guard must see both identities before even the first client PATCH.
-      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, current, snapshots, explicitWrite, options?.fxDifferenceAccountsId) : [];
+      const invoices = hasInvoiceDistribution ? await this.resolveLinkedInvoiceClients(id, body, current, snapshots, explicitWrite, options?.fxDifferenceAccountsId, proven) : [];
       const invoiceClientsIds = [...new Set(invoices.map(r => r.clientsId))];
       if (invoiceClientsIds.length > 1) {
         throw new LinkedInvoiceClientsAmbiguousError({
@@ -648,7 +777,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       if (baseline && invoice && invoice.clientsId !== tx.clients_id) {
         // The invoice and equity reads can overlap an edit by another writer.
         for (const approved of snapshots.values()) {
-          await this.readLinkedInvoice(id, approved.table, approved.id, body, current, approved);
+          await this.readLinkedInvoice(id, approved.table, approved.id, body, current, approved, undefined, proven);
         }
         cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
         const before = await this.get(id);
@@ -664,7 +793,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
         const written = clientWrite ?? explicitWrite;
         try {
           for (const approved of snapshots.values()) {
-            await this.readLinkedInvoice(id, approved.table, approved.id, body, current, approved, written);
+            await this.readLinkedInvoice(id, approved.table, approved.id, body, current, approved, written, proven);
           }
           cache.invalidateExact(this.cacheKey(`${this.basePath}:${id}`));
           const live = await this.get(id);
@@ -688,7 +817,9 @@ export class TransactionsApi extends BaseResource<Transaction> {
       baseline = options?.clientWriteBaseline;
     }
     const registration = await this.writer.registerTransaction(id, body);
-    if (registration.status === "success") return registration.response;
+    if (registration.status === "success") {
+      return provenCents.size === 0 ? registration.response : { ...registration.response, warnings: [OPEN_AMOUNT_FROM_LINKS_WARNING] };
+    }
     const { error } = registration;
     if (registration.status === "indeterminate") {
       // A status read cannot attribute another writer's CONFIRMED journal
