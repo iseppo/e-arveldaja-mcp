@@ -42,7 +42,7 @@ Show a summary grouped by confidence level:
 
 **LOW (<50):** Unlikely matches, shown for reference only.
 
-If no `distribution` key is present, say so and why. The rest of a partly paid or partly credited invoice (it may show no match) cannot be confirmed here: the owner links the payment to it in the e-arveldaja web interface. Never book it to 1210/2310 instead.
+If no `distribution` key is present, say so and why. Reconciliation never pays the rest of a partly paid or credited invoice (it may show no match). For a partly paid EUR purchase invoice confirm the row directly to it after approval (`standard`/`full` profile; it may be refused). Otherwise the owner links the payment in the e-arveldaja web interface. Never book it to 1210/2310 instead.
 
 **Manual review.** Read the reason in `manual_review_required` before proposing an action. A tie, a partially paid invoice, a currency mismatch, or a conflict in the payment text needs its own check. If the payment text names another invoice, compare both invoice IDs and the original payment text with the owner before offering any confirmation. The other invoice may already be paid. Until resolved, leave the row out of direct confirmation, Step 5, and Classify Unmatched on every profile and in every mode.
 
@@ -134,7 +134,7 @@ For approved matches, call `confirm_transaction`:
 - `id`: transaction ID
 - `distributions`: `[match.distribution]`
 
-- If no `distribution` key is present, inspect the invoice and prepare it manually. A partly paid invoice or `invoice_direction_conflict` is refused: follow its `next_action`.
+- If no `distribution` key is present, inspect the invoice and prepare it manually. Follow the `next_action` of a refusal (partly paid invoice, `invoice_direction_conflict`).
 - Pass the distributions as a top-level array (JSON strings are legacy compatibility only).
 - A manual confirm takes positive rows only; a negative row next to an invoice is refused (`negative_distribution_row`). Book an exchange gain as described under Exchange difference in Step 2.
 - Only confirm one explicitly approved match at a time; do not auto-confirm ambiguous transactions.

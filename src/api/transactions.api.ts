@@ -11,16 +11,17 @@ import { HttpError, type HttpMethod } from "../http-client.js";
 import type { Transaction, TransactionDistribution, PurchaseInvoice, SaleInvoice, ApiResponse } from "../types/api.js";
 import type { CreateBankTransactionPayload, UpdateBankTransactionRequest } from "../types/mutations.js";
 import { classifyMutationFailure, isMutationIndeterminate, MutationIndeterminateError } from "../mutation-outcome.js";
-import { storedTypeContradictsMarker } from "../bank-transaction-direction.js";
+import { bankTransactionDirection, storedTypeContradictsMarker } from "../bank-transaction-direction.js";
 import { BaseResource, cache } from "./base-resource.js";
+import { JournalsApi } from "./journals.api.js";
 import { afterRegistration } from "../banking/confirmation-outcome.js";
-import { differentSourceReference, duplicateScanRange, transactionSourceReferenceIdentity } from "../bank-posting-duplicate-guard.js";
+import { differentSourceReference, duplicateScanRange, findDuplicatePostingsInJournals, journalSourceReferenceIdentity, transactionSourceReferenceIdentity } from "../bank-posting-duplicate-guard.js";
 import { storedBankReferenceSource } from "../camt/duplicate-identity.js";
 import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, partlyPaidBar, duplicatePaymentBar, openAmountFromLinksWarning, TransactionMaterialDriftError,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, partlyPaidBar, duplicatePaymentBar, duplicatePostingBar, unreadableBar, openAmountFromLinksWarning, TransactionMaterialDriftError,
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
@@ -152,7 +153,11 @@ function nearbyEqualPayment(left: Transaction, right: Transaction): boolean {
 }
 
 /** The bank row being confirmed, and the EUR cents its proven invoices have been paid earlier. */
-interface ProvenPayments { readonly row: Transaction; readonly cents: Map<`${InvoiceTable}:${number}`, number> }
+interface ProvenPayments {
+  readonly row: Transaction;
+  readonly cents: Map<`${InvoiceTable}:${number}`, number>;
+  readonly journalApproval: TransactionConfirmOptions["duplicateJournalApproval"];
+}
 
 /** Repeated allocations to one invoice consume the same balance. Compare
  * like currencies, using only the actual EUR base for a cross-currency link. */
@@ -207,6 +212,8 @@ export interface TransactionConfirmOptions {
   requestedInvoiceClient?: { readonly baseline: BankTransactionMaterialSnapshot; readonly id: number };
   /** Owner approval for equity `accounts` rows (confirm_transaction only); see setAccountDistributionGuard. */
   equityApproval?: EquityBankApproval;
+  /** Journals the owner says book another payment (confirm_transaction only); onAccepted gets those that would have refused. */
+  duplicateJournalApproval?: { readonly ids: readonly number[]; readonly onAccepted: (ids: readonly number[]) => void };
   /**
    * The client the caller approved and wrote (confirm_transaction replace_client): re-read right
    * before register; any other client throws TransactionClientChangedError and nothing is registered.
@@ -430,7 +437,11 @@ function clientMissingRejection(error: unknown, id: number): HttpError | undefin
 export class TransactionsApi extends BaseResource<Transaction> {
   constructor(client: HttpClient) {
     super(client, "/transactions");
+    this.journals = new JournalsApi(client);
   }
+
+  /** Read only, for a payment that a journal already books. */
+  private readonly journals: JournalsApi;
 
   private accountDistributionGuard?: AccountDistributionGuard;
 
@@ -480,10 +491,11 @@ export class TransactionsApi extends BaseResource<Transaction> {
    * write-off is not in the links, so the open amount could come out too high.
    */
   private async readPaidCents(
-    id: number, invoice: LinkedInvoiceMaterialSnapshot, row: Transaction, written?: { from: number | null; to: number },
+    id: number, invoice: LinkedInvoiceMaterialSnapshot, { row, journalApproval }: ProvenPayments, written?: { from: number | null; to: number },
   ): Promise<number | null> {
     const key = `${invoice.table}:${invoice.id}` as const;
-    const unavailable = () => new TransactionMaterialDriftError(id, ["material_read_unavailable"], key, written);
+    const unavailable = (what: string) =>
+      new TransactionMaterialDriftError(id, ["material_read_unavailable"], key, written, undefined, unreadableBar(what));
     const duplicate = (paymentId: number) =>
       new TransactionMaterialDriftError(id, ["possible_duplicate_payment"], key, written, undefined, duplicatePaymentBar(paymentId));
     const range = duplicateScanRange(row.date);
@@ -491,7 +503,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     let paid = 0;
     for (const paymentId of invoice.transactions ?? []) {
       const payment = await this.client.get<Transaction>(`/transactions/${paymentId}`).catch(() => undefined);
-      if (!payment) throw unavailable();
+      if (!payment) throw unavailable(`transaction ${paymentId}, an earlier payment of this invoice,`);
       const cents = provenPaymentCents(payment, paymentId, invoice);
       if (cents === null) return null;
       if (sameSourceReference(row, payment) || nearbyEqualPayment(row, payment)) throw duplicate(paymentId);
@@ -499,14 +511,34 @@ export class TransactionsApi extends BaseResource<Transaction> {
       paid += cents;
     }
     // The same payment may be booked elsewhere: straight to the payables account, or to another invoice.
+    const otherRows = "the complete list of confirmed bank rows around this date";
     this.invalidateListCache();
-    const nearby = await this.listAll({ status: "CONFIRMED", ...range }).catch(() => { throw unavailable(); });
+    const nearby = await this.listAll({ status: "CONFIRMED", ...range }).catch(() => { throw unavailable(otherRows); });
     // A list without the payments just read is not the whole list.
-    if (expected.some(paymentId => !nearby.some(other => other.id === paymentId))) throw unavailable();
+    if (expected.some(paymentId => !nearby.some(other => other.id === paymentId))) throw unavailable(otherRows);
     for (const other of nearby) {
-      if (other.id === undefined || other.id === id || invoice.transactions?.includes(other.id) || other.is_deleted || other.status !== "CONFIRMED") continue;
+      if (other.id === undefined || other.id === id || invoice.transactions?.includes(other.id) || other.is_deleted || other.status !== "CONFIRMED" ||
+          bankTransactionDirection(other) === "incoming") continue;
       // A bank fee can carry its payment's reference, so the amount must agree here.
       if (other.amount === row.amount && (sameSourceReference(row, other) || nearbyEqualPayment(row, other))) throw duplicate(other.id);
+    }
+    // Or by a journal that no bank row made. Journals of bank rows were covered by the rows above.
+    // Read the list live: an entry made in the web interface a moment ago counts too.
+    this.journals.invalidateListCache({ forPreview: true });
+    const journals = await this.journals.listAllWithPostings(range).catch(() => { throw unavailable("the list of journals around this date"); });
+    const dimensionId = row.accounts_dimensions_id;
+    const accountIds = new Set(journals.flatMap(journal => journal.postings ?? []).filter(posting => posting.accounts_dimensions_id === dimensionId).map(posting => posting.accounts_id));
+    const identity = transactionSourceReferenceIdentity(row);
+    const booked = [...new Set([...accountIds].flatMap(accountId =>
+      findDuplicatePostingsInJournals(journals, { accountId, dimensionId, amount: row.amount, direction: "C", date: row.date }, { amountTolerance: 0 }))
+      .filter(suspect => suspect.operation_type !== "TRANSACTION" &&
+        !differentSourceReference(identity, journalSourceReferenceIdentity(suspect.document_number, suspect.dimension_id)))
+      .map(suspect => suspect.journal_id))].sort((a, b) => a - b);
+    if (booked.length > 0) {
+      if (!booked.every(journalId => journalApproval?.ids.includes(journalId))) {
+        throw new TransactionMaterialDriftError(id, ["possible_duplicate_posting"], key, written, undefined, duplicatePostingBar(booked));
+      }
+      journalApproval?.onAccepted(booked);
     }
     return paid;
   }
@@ -541,7 +573,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       !snapshot.transactions.includes(id) && snapshot.settlements?.length === 0 && !(invoice as SaleInvoice).credit_invoices?.length;
     let paidCents = unpaid ? 0 : provable ? proven.cents.get(key) ?? null : null;
     if (provable && paidCents === null) {
-      paidCents = await this.readPaidCents(id, snapshot, proven.row, written);
+      paidCents = await this.readPaidCents(id, snapshot, proven, written);
       if (paidCents !== null) proven.cents.set(key, paidCents);
     }
     if (!open || paidCents === null || !allocationFits(snapshot, body, bank, paidCents)) {
@@ -615,7 +647,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     // first payment. Sorted after the row's own lock, so two confirms cannot wait on each other.
     const lockInvoices = <T>(run: () => Promise<T>): Promise<T> =>
       invoiceKeys.reduceRight<() => Promise<T>>((next, key) => () => this.withConfirmLock(key, next), run)();
-    return this.withConfirmLock(id, () => lockInvoices(async () => {
+    const confirmRow = () => this.withConfirmLock(id, () => lockInvoices(async () => {
       // The equity guard's lock, held through registration and cache invalidation (Astra rr1 A1).
       const equityLock: GuardState = {};
       try {
@@ -624,14 +656,18 @@ export class TransactionsApi extends BaseResource<Transaction> {
         equityLock.release?.();
       }
     }));
+    // A direct confirm may pay the rest of a partly paid invoice, which looks for the same payment booked elsewhere.
+    return !options?.expectedTransaction && invoiceKeys.some(key => key.startsWith("purchase_invoices:"))
+      ? this.withConfirmLock("own_transfer", confirmRow) : confirmRow();
   }
 
   /**
    * Run `run` under this transaction's confirm lock (re-entrant: confirm() inside it does not
    * wait again). confirm_transaction's replace_client holds it from the client write through
    * registration and rollback (Astra full2 C1). `"own_transfer"` is the one lock of every confirm
-   * that may book an own transfer: taken before the row's own, so two legs confirmed at once
-   * cannot both pass the check for the other's journal.
+   * that may book an own transfer, and of every direct confirm to a purchase invoice: always taken
+   * before the row's own and the invoices', so two rows confirmed at once cannot both pass the
+   * check for the other's journal, and nothing can deadlock.
    */
   async withConfirmLock<T>(id: number | "own_transfer" | `${InvoiceTable}:${number | null | undefined}`, run: () => Promise<T>): Promise<T> {
     const lockKey = this.cacheKey(`${this.basePath}:${id}`);
@@ -713,7 +749,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
       const snapshots = new Map<`${InvoiceTable}:${number}`, LinkedInvoiceMaterialSnapshot>();
       // Earlier payments are read once, before any client write. The invoice reads below repeat after them and
       // must show the same links and status. Another process can still pay between the last read and register.
-      const proven: ProvenPayments = { row: tx, cents: provenCents };
+      const proven: ProvenPayments = { row: tx, cents: provenCents, journalApproval: options?.duplicateJournalApproval };
       const request = options?.requestedInvoiceClient;
       if (request && (!hasInvoiceDistribution || !compareBankTransactionMaterial(request.baseline, tx).ok)) {
         throw new TransactionMaterialDriftError(id, ["before_client_write"]);

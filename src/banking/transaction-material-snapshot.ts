@@ -267,7 +267,7 @@ export function saleCreditNoteNextAction(type: string | null | undefined): strin
 }
 
 /** Why the invoice itself takes no (further) allocation here, with a route that works; undefined = only the amount does not fit. */
-export interface InvoiceAllocationBar { readonly reason: string; readonly nextAction: string }
+export interface InvoiceAllocationBar { readonly reason: string; readonly nextAction: string; readonly journalIds?: readonly number[] }
 
 export function invoiceAllocationBar(invoice: LinkedInvoiceMaterialSnapshot, bankType: string | null): InvoiceAllocationBar | undefined {
   if ((invoice.gross_price ?? 0) < 0) {
@@ -313,6 +313,25 @@ export function duplicatePaymentBar(paymentId: number): InvoiceAllocationBar {
   };
 }
 
+/** Hand-made or other journals already take the payment's amount from the bank account. */
+export function duplicatePostingBar(journalIds: readonly number[]): InvoiceAllocationBar {
+  const ids = journalIds.join(", ");
+  return {
+    reason: `${journalIds.length > 1 ? "journals" : "journal"} ${ids} already ${journalIds.length > 1 ? "take" : "takes"} the same amount from the same bank account within a few days`,
+    nextAction: `Compare the bank row and the journals with the bank statement and show them to the owner. If it is the same payment, do not confirm the row: it would leave the bank twice. `
+      + `Either the journal or the unconfirmed row is the one to keep; remove the other only after the owner approves. If the statement shows separate payments and the owner approves, retry with acknowledged_duplicate_journal_ids: [${ids}].`,
+    journalIds,
+  };
+}
+
+/** Something the open amount of a partly paid invoice depends on could not be read. */
+export function unreadableBar(what: string): InvoiceAllocationBar {
+  return {
+    reason: `${what} could not be read, so the invoice's open amount is not proven`,
+    nextAction: `Confirm again later. If it still cannot be read: ${LINK_IN_WEB}`,
+  };
+}
+
 /** A deterministic refusal BEFORE register; a prior own client write may remain. */
 export class TransactionMaterialDriftError extends Error {
   readonly category = "transaction_material_drift";
@@ -325,6 +344,7 @@ export class TransactionMaterialDriftError extends Error {
   readonly client_update: { from: number | null; to: number; outcome: "updated" } | null;
   readonly observed_status?: "PROJECT" | "CONFIRMED" | "VOID" | "UNKNOWN";
   readonly next_action?: string;
+  readonly conflicting_journal_ids?: readonly number[];
   constructor(readonly transaction_id: number, readonly changed_fields: readonly string[], readonly invoice_key: `${InvoiceTable}:${number}` | null = null, transition?: { from: number | null; to: number }, observed?: Transaction, bar?: InvoiceAllocationBar) {
     const refusal = changed_fields.includes(DIRECTION_TYPE_CONFLICT) ? { reason: DIRECTION_TYPE_CONFLICT_REASON, nextAction: DIRECTION_TYPE_CONFLICT_NEXT_ACTION }
       : changed_fields.includes(INVOICE_DIRECTION_CONFLICT) ? invoiceDirectionConflictText(invoice_key?.startsWith("sale_invoices:") ? "sale_invoice" : "purchase_invoice")
@@ -338,6 +358,7 @@ export class TransactionMaterialDriftError extends Error {
       : `Transaction ${transaction_id} material changed before registration; obtain a fresh review.`);
     this.name = "TransactionMaterialDriftError";
     if (refusal) this.next_action = refusal.nextAction;
+    if (bar?.journalIds) this.conflicting_journal_ids = bar.journalIds;
     if (changed_fields.includes("negative_distribution_row")) {
       this.next_action = "A negative distribution row next to a purchase or sale invoice is allowed only for the reviewed exchange-difference settlement of a foreign-currency purchase invoice, "
         + "which bank reconciliation books itself (reconcile_bank_transactions, mode dry_run_auto_confirm then execute_auto_confirm, rule foreign_amount_exact; "

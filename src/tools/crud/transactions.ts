@@ -701,6 +701,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     "A transaction whose client differs from the linked invoice's client is refused " +
     "(linked_invoice_client_mismatch) because the journal takes its client from the transaction; " +
     "approve the swap with reassign_client_to_invoice. " +
+    "The rest of a partly paid EUR purchase invoice can be confirmed when its earlier payments prove the open amount; the same payment booked already, by another row or a journal, is refused. " +
     "The second bank row of an own transfer is refused (possible_duplicate_posting) when a journal up to 3 days away books the same amount; " +
     "4-7 days away, or a fee or exchange-rate difference, only warns after booking: use reconcile_inter_account_transfers or block_on_duplicate: true to check those first. After an invoice-linked confirm the resulting " +
     "registration journal is re-read and checked against the invoice client and both postings.",
@@ -723,7 +724,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     ),
     block_on_duplicate: z.boolean().optional().describe("Refuse an inter-account confirm (distribution to another own bank account) when an existing transfer journal or a possible duplicate bank posting is found, also a weaker match (default false: only the same amount within 3 days is refused; a journal 4-7 days away or a fee or exchange-rate difference warns after booking)."),
     acknowledged_duplicate_journal_ids: z.array(coerceId).min(1).optional().describe(
-      "Only after the refusal of a transfer's second row, and only when the owner compared every journal it lists with the bank statements and says this row is another transfer: " +
+      "Only after a refusal that lists journals already booking this transfer or payment (the rest of a partly paid invoice), and only when the owner compared every one with the bank statements and says this row is another transfer or payment: " +
       "those journal IDs, all of them. A journal found later refuses again.",
     ),
     share_capital_change_confirmed: z.boolean().optional().describe(
@@ -1105,13 +1106,22 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       try {
         // Only pass options on the opt-in path so the default call shape stays
         // exactly what it was.
-        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined || requestedInvoiceClient || camt_review_digest
+        const confirmed = reassign_client_to_invoice === true || passEquityApproval || baseline !== undefined || requestedInvoiceClient || camt_review_digest || acknowledged_duplicate_journal_ids
           ? await api.transactions.confirm(id, dist, {
             ...(camt_review_digest ? { camtReviewDigest: camt_review_digest } : {}),
             ...(camtScanSnapshot ? { camtScanSnapshot } : {}),
             ...(camtBankMap ? { camtBankMap } : {}),
             ...(feeJournalIds.length + exchangeJournalIds.length > 0
               ? { camtReviewedJournalIds: [...new Set([...feeJournalIds, ...exchangeJournalIds])].sort((a, b) => a - b) } : {}),
+            ...(acknowledged_duplicate_journal_ids ? {
+              duplicateJournalApproval: {
+                ids: acknowledged_duplicate_journal_ids,
+                onAccepted: ids => {
+                  releasedJournalIds = [...new Set([...releasedJournalIds, ...ids])];
+                  interAccountExtra.acknowledged_duplicate_journal_ids = releasedJournalIds;
+                },
+              },
+            } : {}),
             ...(reassign_client_to_invoice === true ? { reassignClientToInvoice: true } : {}),
             ...(requestedInvoiceClient ? { requestedInvoiceClient, reassignClientToInvoice: replace_client === true } : {}),
             // A replaced client is bound: register only while the approved client is still on the row.
@@ -1193,7 +1203,9 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       : clientWriteAndConfirm();
     // Both legs confirmed at the same time: the second one's check waits for the first one's journal.
     // Any accounts row may be a bank (its only dimension is filled in by the check).
-    const outcome = dist?.some(d => d.related_table === "accounts")
+    // A confirm to a purchase invoice takes this lock too: here when the row's own lock comes first, else in confirm() itself.
+    const invoiceUnderRowLock = (clients_id !== undefined || camt_review_digest !== undefined) && dist?.some(d => d.related_table === "purchase_invoices");
+    const outcome = dist?.some(d => d.related_table === "accounts") || invoiceUnderRowLock
       ? await api.transactions.withConfirmLock("own_transfer", confirmRow)
       : await confirmRow();
     if (!("confirmed" in outcome)) return outcome;
