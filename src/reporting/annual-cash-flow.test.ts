@@ -228,6 +228,30 @@ describe("auditable indirect cash flow", () => {
         expect(r.status).toBe("requires_review");expect(r.unresolved_cash.net).toBe(-100);expect(r.operating_bridge.direct_operating_cash).toBe(0);
       }
     });
+    const dated=(date:string,source:Journal,extra:Partial<Journal>={}):Journal=>({...source,effective_date:date,...extra});
+    it("is unclassified for a prepayment of equipment invoiced later",()=>{
+      const r=run([dated("2026-06-10",invoice(1820,5))]);
+      expect(r.unresolved_cash.net).toBe(-100);expect(r.operating_bridge.direct_operating_cash).toBe(0);
+    });
+    it.each([5,undefined])("stays operating once linked payments settled the equipment invoice (payer client %s)",(payer)=>{
+      const linked=(amount:number)=>{
+        const rows=[dated("2026-03-01",invoice(1820,5)),payment,
+          j(3,[p(2310,"D",amount),p(1020,"C",amount)],{operation_type:"TRANSACTION",operations_id:21,clients_id:5})];
+        const settled={...detail,id:21,amount,items:[{id:2,relation_table:"purchase_invoices",relation_id:10,accounts_id:2310,accounts_dimensions_id:null,amount}]};
+        const own={...detail,clients_id:payer};
+        return calculate(rows.map(row=>row===payment?{...payment,clients_id:payer}:row),
+          {evidence:{transactions:new Map([[20,own as never],[21,settled as never]]),failures:new Map(),requested:2,limit:500}});
+      };
+      const row=(amount:number)=>linked(amount).cash_movements.find(m=>m.journal_id===2)!.category;
+      expect(row(100)).toBe("operating");
+      expect(row(60)).toBe("unclassified");
+    });
+    it("reads an earlier year's equipment invoice as settled when nothing was left owing to that client",()=>{
+      const old=dated("2024-03-01",invoice(1820,5)), other=dated("2024-03-01",j(7,[p(5990,"D",100),p(2310,"C",100)],{clients_id:6}));
+      const paid=(amount:number)=>dated("2024-04-01",j(8,[p(2310,"D",amount),p(1020,"C",amount)],{clients_id:5}));
+      expect(run([old,other,paid(100)]).operating_bridge.direct_operating_cash).toBe(-100);
+      for(const rows of [[old,other],[old,other,paid(60)]]) expect(run(rows).unresolved_cash.net).toBe(-100);
+    });
     it("stays operating for costs, for another client's equipment and under an explicit rule",()=>{
       const rule={categoryRule:(id:number)=>id===2310?"operating" as const:undefined};
       for(const r of [run([invoice(5990,5)]),run([invoice(1820,6)]),run([invoice(1820,5)],rule)]) {

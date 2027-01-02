@@ -238,6 +238,11 @@ purpose even when the invoice was booked after payment or historical invoice
 capacity is unavailable; classification does not certify the invoice's open
 balance. Invoice-capacity safeguards still apply to capital and mixed sources.
 An unrelated customer's clearing cannot veto a proved operating payment.
+A payment booked straight to a settlement account names no invoice: it is
+operating unless equipment, a loan or another non-operating item is open on that
+account for its client (any client when it has none), whatever the dates. Linked
+payments of the period settle such an item; one from an earlier period counts
+only as far as the client's balance on the account was still open at the start.
 Liability working capital is 22xx (customer prepayments), 23xx and 25xx–27xx.
 24xx (group/related/other payables) is trade debt or a loan by nature: it is
 `unclassified` unless a `cash_flow_category` rule says `operating` (then it also
