@@ -41,7 +41,8 @@ function setup() {
   ] });
   return {
     world, ledger, row, byHand,
-    confirmTool: (id: number, to: WorldBank, amount: number) => getRegisteredToolHandler(server, "confirm_transaction")({ id, distributions: confirmBody(to, amount) }),
+    confirmTool: (id: number, to: WorldBank, amount: number, args: Record<string, unknown> = {}) =>
+      getRegisteredToolHandler(server, "confirm_transaction")({ id, distributions: confirmBody(to, amount), ...args }),
     analyze: async () => (await getRegisteredToolHandler(server, "analyze_unconfirmed_transactions")({})).content[0]!.text,
     confirmInUi: (id: number, to: WorldBank, amount: number) => ledger.client.patch(`/transactions/${id}/register`, confirmBody(to, amount)),
     dry: async () => parseToolPayload<ReconInterAccountPayload>((await world.recon({})).content[0]!.text),
@@ -110,6 +111,80 @@ describe("a currency exchange between own accounts", () => {
     await again.confirmInUi(await again.row(WISE, LHV_A, 92.41, { usd: 100 }), LHV_A, 92.41);
     await again.row(WISE, LHV_A, 92.38, { usd: 100 });
     expect((await again.dry()).matched_one_sided).toBe(1);
+  });
+});
+
+describe("equal transfers between the same accounts", () => {
+  /** Two real transfers of 600, both booked: the first from its outgoing row, the second from its incoming row `gap` days later. */
+  async function bothBooked(gap: number) {
+    const w = setup();
+    const journalOf = (row: number) => [...w.ledger.journals.values()].find(journal => journal.operations_id === row)!.id!;
+    const out1 = await w.row(LHV_A, LHV_B, -600);
+    await w.confirmInUi(out1, LHV_B, 600);
+    const in2 = await w.row(LHV_B, LHV_A, 600, { date: addDays(DAY, gap) });
+    await w.confirmInUi(in2, LHV_A, 600);
+    return { w, j1: journalOf(out1), j2: journalOf(in2), out2: await w.row(LHV_A, LHV_B, -600) };
+  }
+  const nothingBooks = (dry: ReconInterAccountPayload) => expect(dry.matched_one_sided + dry.matched_pairs).toBe(0);
+
+  it("the second outgoing row is booked by the journal of its own incoming row", async () => {
+    const { w, j2, out2 } = await bothBooked(0);
+    const dry = await w.dry();
+    nothingBooks(dry);
+    expect(dry.ambiguous_refless).toEqual([]);
+    expect(dry.already_handled).toEqual([expect.objectContaining({ transaction_id: out2, existing_journal_id: j2 })]);
+  });
+
+  it("with the first incoming row waiting too, each row has the other row's journal", async () => {
+    const { w, j1, j2, out2 } = await bothBooked(0);
+    const in1 = await w.row(LHV_B, LHV_A, 600);
+    const dry = await w.dry();
+    nothingBooks(dry);
+    expect([...dry.ambiguous_refless, ...dry.ambiguous_pairs]).toEqual([]);
+    expect(dry.already_handled.map(row => [row.transaction_id, row.existing_journal_id]).sort()).toEqual([[out2, j2], [in1, j1]].sort());
+  });
+
+  it.each([false, true])("a booking 4 days later is named, never called missing (first incoming row waiting: %s)", async waiting => {
+    const { w, j2, out2 } = await bothBooked(4);
+    if (waiting) await w.row(LHV_B, LHV_A, 600);
+    const dry = await w.dry();
+    nothingBooks(dry);
+    const held = dry.ambiguous_refless.find(row => row.transaction_ids.includes(out2))!;
+    expect(held.reason).toContain(`#${j2}`);
+    expect(held.reason).toContain("may already be booked");
+    expect(held.reason).not.toContain("not booked yet");
+  });
+
+  it("of three, the one that is not booked is held with the journal named, and can be confirmed", async () => {
+    const { w, j2, out2 } = await bothBooked(0);
+    const out3 = await w.row(LHV_A, LHV_B, -600);
+    const dry = await w.dry();
+    nothingBooks(dry);
+    expect(dry.already_handled).toEqual([]);
+    expect(dry.ambiguous_refless.flatMap(row => row.transaction_ids).sort()).toEqual([out2, out3].sort());
+    for (const row of dry.ambiguous_refless) expect(row.reason).toContain(`#${j2}`);
+    await w.confirmTool(out3, LHV_B, 600);
+    expect(w.booked(LHV_A, LHV_B)).toEqual([-1200, 1200]);
+    await w.confirmTool(out3, LHV_B, 600, { acknowledged_duplicate_journal_ids: [j2] });
+    expect(w.booked(LHV_A, LHV_B)).toEqual([-1800, 1800]);
+  });
+
+  it("two rows, two journals from the other account: both are booked", async () => {
+    const { w, out2 } = await bothBooked(0);
+    await w.confirmInUi(await w.row(LHV_B, LHV_A, 600), LHV_A, 600);
+    const out3 = await w.row(LHV_A, LHV_B, -600);
+    const dry = await w.dry();
+    nothingBooks(dry);
+    expect([...dry.already_handled.map(row => row.transaction_id), ...dry.ambiguous_refless.flatMap(row => row.transaction_ids)].sort()).toEqual([out2, out3].sort());
+    expect(JSON.stringify(dry.ambiguous_refless)).not.toContain("not booked yet");
+  });
+
+  it("deleting the proposed mirrors leaves both transfers booked once", async () => {
+    const { w, out2 } = await bothBooked(0);
+    const dry = parseToolPayload<ReconInterAccountPayload>((await w.world.recon({ delete_proposed_mirrors: true })).content[0]!.text);
+    await w.world.recon({ execute: true, delete_proposed_mirrors: true, plan_handle: dry.plan_handle });
+    expect(w.booked(LHV_A, LHV_B)).toEqual([-1200, 1200]);
+    expect(w.ledger.transactions.get(out2)?.status).not.toBe("CONFIRMED");
   });
 });
 

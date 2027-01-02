@@ -200,11 +200,13 @@ export type UncoveredByNonMovingJournal = { status: "uncovered"; kind: "does_not
  * claiming a leg's bank reference (`competing_claims`). Those two may
  * already book this transfer; `journal_ids` lists every one. Or the journal
  * registers another row of a leg's own account with another bank reference
- * (`registers_other_row`): an equal transfer, not this one.
+ * (`registers_other_row`): an equal transfer, not this one; `journal_ids` are
+ * the other journals that may book the leg. A pair whose two rows are booked by
+ * two journals also has the second row's (`counterpart_journal_id`).
  */
-export type TransferResolution = InterAccountResolution | UncoveredByNonMovingJournal
+export type TransferResolution = (InterAccountResolution & { counterpart_journal_id?: number }) | UncoveredByNonMovingJournal
   | { status: "uncovered"; kind: "moves_transfer_other_label" | "competing_claims"; journal_ids: number[] }
-  | { status: "uncovered"; kind: "registers_other_row"; journal_id: number; row_id: number; leg_id: number };
+  | { status: "uncovered"; kind: "registers_other_row"; journal_id: number; row_id: number; leg_id: number; journal_ids: number[] };
 
 /**
  * The live journals (registered or not) whose document number carries the bank

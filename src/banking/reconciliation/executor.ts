@@ -1483,6 +1483,15 @@ export async function runInterAccountMatching(
     return leg ? { row_id: row.id!, leg_id: leg.id! } : undefined;
   }
 
+  /** The nearest unnumbered journal of `journalIds` within `maxGapDays` of the row that no other waiting row of its account was matched to. */
+  function freeBookingOf(row: Transaction, journalIds: readonly number[], maxGapDays: number): number | undefined {
+    const distance = (journal: Journal) => Math.abs(toUtcDay(journal.effective_date) - toUtcDay(row.date)) / DAY_MS;
+    return guard.journals.filter(journal => journalIds.includes(journal.id!) && normalizeReference(journal.document_number) === "" &&
+      distance(journal) <= maxGapDays && !skippedAlreadyHandled.some(handled => handled.existing_journal_id === journal.id &&
+        allTx.get(handled.transaction_id)?.accounts_dimensions_id === row.accounts_dimensions_id))
+      .sort((a, b) => distance(a) - distance(b))[0]?.id;
+  }
+
   /**
    * B1: a journal labelled with either leg's bank reference decides first (the
    * booking when it alone moves the transfer, else review); with no Lane B
@@ -1503,7 +1512,20 @@ export async function runInterAccountMatching(
     if (probe.status === "matched" && probe.pool === "snapshot" && probe.matched_on !== "reference") {
       // Not consumed: the journal stays free for its own transfer's other row.
       const other = otherRowRegisteredBy(probe.journal_id, counterpart ? [tx, counterpart] : [tx]);
-      if (other) return { status: "uncovered", kind: "registers_other_row", journal_id: probe.journal_id, ...other };
+      if (other) {
+        // Each waiting row may have its own booking: a journal made from the other account's side.
+        const near = nearbyTransferJournals(guard.journals, tx, targetDim, amount, journal => registersRowOn(journal.id!, [tx.accounts_dimensions_id]));
+        const counterNear = counterpart ? nearbyTransferJournals(guard.journals, counterpart, tx.accounts_dimensions_id, amount,
+          journal => registersRowOn(journal.id!, [counterpart.accounts_dimensions_id])) : [];
+        const booking = freeBookingOf(tx, near, maxGapDays);
+        const counterBooking = counterpart ? freeBookingOf(counterpart, counterNear, maxGapDays) : undefined;
+        if (booking !== undefined && (!counterpart || counterBooking !== undefined)) {
+          return { status: "matched", journal_id: booking, matched_on: "refless", pool: "snapshot",
+            ...(counterBooking !== undefined ? { counterpart_journal_id: counterBooking } : {}) };
+        }
+        return { status: "uncovered", kind: "registers_other_row", journal_id: probe.journal_id, ...other,
+          journal_ids: [...new Set([...near, ...counterNear])].filter(id => id !== probe.journal_id) };
+      }
     }
     const resolution = consume ? resolve(true) : probe;
     if (resolution.status !== "none") return resolution;
@@ -1560,6 +1582,9 @@ export async function runInterAccountMatching(
   function uncoveredReason(resolution: Extract<TransferResolution, { status: "uncovered" }>, amount: number, sourceTitle: string, targetTitle: string): string {
     if (resolution.kind === "does_not_move") {
       return `Journal #${resolution.journal_id} matches this transfer's reference or key, but it does not move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this row's direction, so it is not this row's booking. Check the bank statement and the journal, then correct the journal or confirm one row of the transfer inline, never both legs.`;
+    }
+    if (resolution.kind === "registers_other_row" && resolution.journal_ids.length > 0) {
+      return `Journal #${resolution.journal_id} books bank row ${resolution.row_id} of the same account as transaction ${resolution.leg_id}, under another bank reference. Journal(s) ${resolution.journal_ids.map(id => `#${id}`).join(", ")} also move ${amount} EUR between ${sourceTitle} and ${targetTitle} in this direction within ${DUPLICATE_SCAN_WINDOW_DAYS} days, so transaction ${resolution.leg_id} may already be booked from the other account's side. Compare both bank statements and count the equal transfers. If a listed journal is this movement, book nothing and delete the waiting row after the owner approves. Only if the statements show one more transfer than the journals book, confirm one row of it inline after the owner approves, never both legs.`;
     }
     if (resolution.kind === "registers_other_row") {
       return `Journal #${resolution.journal_id} books bank row ${resolution.row_id} of the same account as transaction ${resolution.leg_id}, and the two rows carry different bank references: transaction ${resolution.leg_id} looks like a second, equal transfer of ${amount} EUR between ${sourceTitle} and ${targetTitle} that is not booked yet. Compare both bank statements. If it is, confirm one row of it inline after the owner approves, never both legs. Only if it is a copy of row ${resolution.row_id}, delete it after the owner approves.`;
@@ -1901,7 +1926,7 @@ export async function runInterAccountMatching(
       consumedTxIds.add(txIn.id!);
       skippedAlreadyHandled.push(
         { transaction_id: txOut.id, amount: txOut.amount, date: txOut.date, source_account: dimensionToTitle.get(txOut.accounts_dimensions_id) ?? "", existing_journal_id: resolution.journal_id, reason: "Already journalized" },
-        { transaction_id: txIn.id!, amount: txIn.amount, date: txIn.date, source_account: dimensionToTitle.get(txIn.accounts_dimensions_id) ?? "", existing_journal_id: resolution.journal_id, reason: "Already journalized" },
+        { transaction_id: txIn.id!, amount: txIn.amount, date: txIn.date, source_account: dimensionToTitle.get(txIn.accounts_dimensions_id) ?? "", existing_journal_id: resolution.counterpart_journal_id ?? resolution.journal_id, reason: "Already journalized" },
       );
       continue;
     }
@@ -2209,7 +2234,7 @@ export async function runInterAccountMatching(
           amount: counterpart.amount,
           date: counterpart.date,
           source_account: dimensionToTitle.get(counterpart.accounts_dimensions_id) ?? "",
-          existing_journal_id: resolution.journal_id,
+          existing_journal_id: resolution.counterpart_journal_id ?? resolution.journal_id,
           reason: "Already journalized",
         },
       );
