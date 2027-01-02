@@ -45,6 +45,7 @@ export interface RegisterSystemToolsContext {
   readonly runtimeSafetyContext: RuntimeSafetyContext;
   /** Whether the credential-management tools are exposed (setup mode or the explicit flag). */
   readonly exposeSetupTools: boolean;
+  readonly readOnlyMode: boolean;
   readonly verify: (config: Config) => Promise<{ companyName: string | null; verifiedAt: string }>;
   readonly resolveStorageScope: () => Promise<CredentialStorageScope | null>;
 }
@@ -68,6 +69,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
     isCompanyNameUnknown,
     runtimeSafetyContext,
     exposeSetupTools,
+    readOnlyMode,
     verify,
     resolveStorageScope,
   } = ctx;
@@ -75,6 +77,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
   const setupCredentialTools = {
     credentialToolsAvailable: exposeSetupTools && isToolVisibleForProfile("import_apikey_credentials", toolProfile),
     toolProfile,
+    readOnlyMode,
   };
 
   // --- Multi-account tools ---
@@ -89,8 +92,7 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
         text: toMcpJson(input?.whats_new ? { version: pkgVersion, profile: toolProfile, whats_new: whatsNew(pkgVersion) } : buildSetupInstructionsPayload(
           setupInfo,
           setupMode,
-          setupCredentialTools.credentialToolsAvailable,
-          toolProfile,
+          setupCredentialTools,
         )),
       }],
     })
@@ -163,7 +165,9 @@ export function registerSystemTools(ctx: RegisterSystemToolsContext): void {
               ? (setupCredentialTools.credentialToolsAvailable
                 ? "No API credentials configured. Call get_setup_instructions, run import_apikey_credentials for an apikey*.txt in this folder, or add EARVELDAJA_API_* env vars / EARVELDAJA_API_KEY_FILE."
                 : "No API credentials configured. Call get_setup_instructions, or add EARVELDAJA_API_* env vars / a .env file / EARVELDAJA_API_KEY_FILE.")
-              : "Use switch_connection with the index to switch between accounts.",
+              : readOnlyMode
+                ? "To switch accounts in read-only mode, set EARVELDAJA_DEFAULT_CONNECTION and restart the server."
+                : "Use switch_connection with the index to switch between accounts.",
           }),
         }],
       };

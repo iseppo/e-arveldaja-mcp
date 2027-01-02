@@ -9,6 +9,7 @@ import {
   type AuthBrake, type RateLimitCooldown, type RequestPace,
 } from "./api-health.js";
 import { rateLimitDiagnosticsFor } from "./rate-limit-diagnostics.js";
+import { readOnlyModeEnabled } from "./read-only-mode.js";
 
 /** Tells e-arveldaja which client and version sent a request; it names no user or company. */
 export const USER_AGENT = `e-arveldaja-mcp/${PACKAGE_VERSION}`;
@@ -61,8 +62,9 @@ export class HttpError extends Error {
   /**
    * `"auth_cooldown"`: refused locally by the per-server consecutive-401 brake, nothing sent.
    * `"rate_limit_cooldown"`: refused locally (status 429) while the server's 429 block lasts, nothing sent.
+   * `"read_only_mode"`: refused locally because the server only permits GET, nothing sent.
    */
-  readonly code?: "auth_cooldown" | "rate_limit_cooldown" | "account_not_bank_bindable" | "transaction_client_missing";
+  readonly code?: "auth_cooldown" | "rate_limit_cooldown" | "account_not_bank_bindable" | "transaction_client_missing" | "read_only_mode";
   readonly cooldown_seconds_remaining?: number;
   /** ISO-8601 end of the server's 429 cooldown: on the 429 that started it and on every local refusal since. */
   readonly retry_not_before?: string;
@@ -79,7 +81,7 @@ export class HttpError extends Error {
       recovery_hint?: string;
       upstream_not_found?: boolean;
       next_actions?: Array<{ tool: string; args?: Record<string, unknown>; why: string }>;
-      code?: "auth_cooldown" | "rate_limit_cooldown" | "transaction_client_missing";
+      code?: "auth_cooldown" | "rate_limit_cooldown" | "transaction_client_missing" | "read_only_mode";
       cooldown_seconds_remaining?: number;
       retry_not_before?: string;
       distinct_connections_401?: number;
@@ -261,6 +263,7 @@ export class HttpClient {
   public readonly connectionFingerprint: string;
   /** API environment (demo vs live server), normalised like the fingerprint's. */
   public readonly apiBaseUrl: string;
+  private readonly readOnlyMode = readOnlyModeEnabled();
   private lastRequest = Promise.resolve();
   /** On the monotonic clock: a changed system clock must not hold up the shared pace. */
   private nextAllowedAt = 0;
@@ -530,11 +533,18 @@ export class HttpClient {
    * request is ever sent.
    */
   async request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
-    this.assertAuthBrakeOpen(options.method ?? "GET", path);
-    this.assertRateLimitCooldownOver(options.method ?? "GET", path);
+    const method = options.method ?? "GET";
+    if (this.readOnlyMode && method !== "GET") {
+      throw new HttpError(
+        "Read-only mode only permits GET requests to e-arveldaja. Nothing was sent.",
+        403, method, path, { code: "read_only_mode" },
+      );
+    }
+    this.assertAuthBrakeOpen(method, path);
+    this.assertRateLimitCooldownOver(method, path);
     let result: T;
     try {
-      result = await this.sendRequest<T>(path, options);
+      result = await this.sendRequest<T>(method, path, options);
     } catch (error) {
       if (error instanceof HttpError && error.status === 401 && error.code !== "auth_cooldown" &&
           options.excludeFromAuthBrake !== true) {
@@ -634,8 +644,8 @@ export class HttpClient {
     });
   }
 
-  private async sendRequest<T>(path: string, options: RequestOptions): Promise<T> {
-    const { method = "GET", body, params } = options;
+  private async sendRequest<T>(method: HttpMethod, path: string, options: RequestOptions): Promise<T> {
+    const { body, params } = options;
 
     // Build full URL: baseUrl already includes /v1
     const fullUrl = `${this.config.baseUrl}${path}`;

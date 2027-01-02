@@ -20,6 +20,7 @@ import { SETUP_PROFILE_CHOICES, type ToolProfile } from "../tool-profile.js";
 export interface SetupCredentialToolOptions {
   credentialToolsAvailable?: boolean;
   toolProfile?: ToolProfile;
+  readOnlyMode?: boolean;
 }
 
 export function buildSetupModePayload(
@@ -31,14 +32,14 @@ export function buildSetupModePayload(
     blockedApiMethod?: string;
   } & SetupCredentialToolOptions,
 ): Record<string, unknown> {
-  const credentialToolsAvailable = options?.credentialToolsAvailable !== false;
+  const credentialToolsAvailable = !options?.readOnlyMode && options?.credentialToolsAvailable !== false;
   return {
     mode: "setup",
     error: `${setupInfo.message} Call get_setup_instructions for guidance.`,
     hint: options?.hint ?? (credentialToolsAvailable
       ? "Call get_setup_instructions to see how to configure EARVELDAJA_API_*, use import_apikey_credentials to verify an apikey*.txt and save the configuration either only for this folder or for any folder you start the MCP server from, or set EARVELDAJA_API_KEY_FILE to an explicit credential file path."
       : "Call get_setup_instructions to see how to configure EARVELDAJA_API_* (environment variables or a local or shared .env file), or set EARVELDAJA_API_KEY_FILE to an explicit credential file path. "
-        + credentialImportUnavailableAdvice(options?.toolProfile)),
+        + (options?.readOnlyMode ? "Credential import is disabled in read-only mode." : credentialImportUnavailableAdvice(options?.toolProfile))),
     credential_file_env_var: setupInfo.credential_file_env_var,
     credential_file_pattern: setupInfo.credential_file_pattern,
     working_directory: setupInfo.working_directory,
@@ -105,15 +106,11 @@ export function getResourceUri(args: unknown[]): string {
 export function buildSetupInstructionsPayload(
   setupInfo: ReturnType<typeof getCredentialSetupInfo>,
   isSetupMode: boolean,
-  /** False when the credential-management tools are not registered on this
-   * surface (e.g. the guided profiles, or configured mode without
-   * EARVELDAJA_EXPOSE_SETUP_TOOLS): the payload then names no import tool. */
-  credentialToolsAvailable = true,
-  toolProfile?: ToolProfile,
+  { credentialToolsAvailable = true, toolProfile, readOnlyMode = false }: SetupCredentialToolOptions = {},
 ): Record<string, unknown> {
   return {
     ...setupInfo,
-    ...(credentialToolsAvailable
+    ...(credentialToolsAvailable && !readOnlyMode
       ? { import_tool: "import_apikey_credentials" }
       : {
           next_steps: buildCredentialSetupNextSteps({
@@ -121,17 +118,21 @@ export function buildSetupInstructionsPayload(
             globalEnvFile: setupInfo.global_env_file,
             credentialToolsAvailable: false,
             ...(toolProfile !== undefined ? { toolProfile } : {}),
+            readOnlyMode,
           }),
         }),
     mode: isSetupMode ? "setup" : "configured",
-    message: isSetupMode
+    message: (isSetupMode
       ? "No API credentials configured. Server is running in setup mode."
-      : "API credentials are configured. These are the supported ways to provide credentials for this working directory.",
+      : "API credentials are configured. These are the supported ways to provide credentials for this working directory.")
+      + (readOnlyMode ? " Read-only mode is enabled." : ""),
     profile: {
       env_var: "EARVELDAJA_PROFILE",
       default_for_this_release: "standard",
       choices: SETUP_PROFILE_CHOICES,
-      note: "Choose one surface. Guided and guided-sales are opt-in compatibility profiles; after changing profile, restart and run fresh previews.",
+      note: readOnlyMode
+        ? "Read-only mode exposes only lookup and report tools from the selected profile. Restart after changing profile."
+        : "Choose one surface. Guided and guided-sales are opt-in compatibility profiles; after changing profile, restart and run fresh previews.",
     },
   };
 }

@@ -24,6 +24,24 @@ describe("HttpClient", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it("refuses all non-GET requests before sending in read-only mode", async () => {
+    vi.stubEnv("EARVELDAJA_READ_ONLY", "1");
+    const fetchMock = vi.fn(async () => Response.json({ items: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new HttpClient(config);
+    const beforeSend = vi.fn();
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"] as const) {
+      await expect(client.request("/purchase_invoices", { method, beforeSend }))
+        .rejects.toMatchObject({ code: "read_only_mode", status: 403, method });
+    }
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await expect(client.get("/purchase_invoices")).resolves.toEqual({ items: [] });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it.each(["POST", "PATCH", "PUT", "DELETE"] as const)("keeps get read-only with wider %s options", async method => {

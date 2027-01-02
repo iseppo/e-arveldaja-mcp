@@ -22,6 +22,7 @@ import {
 } from "../config.js";
 import { runWithExtra } from "../progress.js";
 import { HttpClient } from "../http-client.js";
+import { readOnlyModeEnabled } from "../read-only-mode.js";
 import { buildConnectionFingerprint } from "../connection-fingerprint.js";
 import { adoptedCompany, ensureCompanyIdentity } from "../company-identity.js";
 import { hasAuthenticatedSuccess } from "../api-health.js";
@@ -256,6 +257,7 @@ export async function createMcpServer(
 ): Promise<McpBootstrapResult> {
   const shouldConnect = options.connect !== false;
   if (options.configs === undefined) loadDotenvFiles();
+  const readOnlyMode = readOnlyModeEnabled();
   if (shouldConnect) {
     const allowedRootsWarning = getAllowedRootsStartupWarning();
     if (allowedRootsWarning) {
@@ -360,14 +362,15 @@ export async function createMcpServer(
   const resolvedProfile = getToolProfileConfig();
   const toolProfile = options.toolProfile ?? resolvedProfile.profile;
   const toolExposure = exposureForProfile(toolProfile, options.toolExposure ?? resolvedProfile.exposure);
-  const exposeSetupTools = setupMode || toolExposure.exposeSetupTools;
-  const suggestFeedback = createFeedbackSuggestion(isToolVisibleForProfile("send_feedback", toolProfile));
+  const exposeSetupTools = !readOnlyMode && (setupMode || toolExposure.exposeSetupTools);
+  const suggestFeedback = createFeedbackSuggestion(!readOnlyMode && isToolVisibleForProfile("send_feedback", toolProfile));
   const releaseHint = createReleaseHint(PKG_VERSION, Date.now, isToolVisibleForProfile("generate_annual_report_data", toolProfile));
   // Setup-mode errors name import_apikey_credentials only when it is actually
   // registered (same rule as get_setup_instructions).
   const setupCredentialTools = {
     credentialToolsAvailable: exposeSetupTools && isToolVisibleForProfile("import_apikey_credentials", toolProfile),
     toolProfile,
+    readOnlyMode,
   };
   const api = setupMode
     ? createSetupModeApiContext(setupInfo, setupCredentialTools)
@@ -385,17 +388,19 @@ export async function createMcpServer(
     context.transactions.setAccountDistributionGuard(createAccountDistributionGuard(context, runtimeSafetyContext));
   }
 
-  const instructions = buildServerInstructions({ setupMode, toolExposure, toolProfile });
+  const instructions = buildServerInstructions({ setupMode, toolExposure, toolProfile, readOnlyMode });
   const baseServer = new McpServer({
     name: "e-arveldaja",
     version: PKG_VERSION,
     description: "EXPERIMENTAL, UNOFFICIAL MCP server for the Estonian e-arveldaja (e-Financials) API. " +
       "NOT affiliated with or endorsed by RIK. Use entirely at your own risk — " +
-      "this software interacts with live financial data and can create, modify, and delete accounting records. " +
-      "Provides CRUD for clients, products, journals, transactions, " +
-      "sale/purchase invoices. Includes account balance computation (D/C logic), " +
-      "PDF invoice extraction, supplier resolution with business registry lookup, " +
-      "and smart booking suggestions based on past invoices.",
+      (readOnlyMode
+        ? "this server reads live financial data. Ledger writes are disabled in read-only mode."
+        : "this software interacts with live financial data and can create, modify, and delete accounting records. " +
+          "Provides CRUD for clients, products, journals, transactions, " +
+          "sale/purchase invoices. Includes account balance computation (D/C logic), " +
+          "PDF invoice extraction, supplier resolution with business registry lookup, " +
+          "and smart booking suggestions based on past invoices."),
   }, { instructions });
   // Registration order is a security boundary, not an implementation detail:
   // every tool first receives connection/runtime scoping, then crosses the one
@@ -463,7 +468,7 @@ export async function createMcpServer(
     },
   }) as McpServer;
   const server = options.wrapServer?.(scopedServer) ?? scopedServer;
-  const publicServer = createPublicToolRegistrar(server, toolProfile);
+  const publicServer = createPublicToolRegistrar(server, toolProfile, readOnlyMode);
 
   function tapSaleEdits(receive: NonNullable<Transport["onmessage"]>): NonNullable<Transport["onmessage"]> {
     return (message, extra) => {
@@ -579,7 +584,7 @@ export async function createMcpServer(
           // A confirmed call too: one that only read leaves the same switch pending.
           return withFeedback(snapshot.pendingSwitch && connectionState.unconfirmedSwitch === snapshot.pendingSwitch
             ? withCompanySwitchNotice(result, isReadOnly, snapshot.pendingSwitch, args[0], snapshot.issuedPlanHandle === true)
-            : setupMode || extra?.signal?.aborted || isShuttingDown() ? result : releaseHint(toolName, args[0], result));
+            : readOnlyMode || setupMode || extra?.signal?.aborted || isShuttingDown() ? result : releaseHint(toolName, args[0], result));
         }));
       } catch (error) {
         if (snapshot.companySwitchBlocked) return companySwitchStop(toolName, snapshot);
@@ -746,6 +751,7 @@ export async function createMcpServer(
     isCompanyNameUnknown: () => auditResolver.isCompanyNameUnknown(invocationStorage.getStore()?.index ?? connectionState.activeIndex),
     runtimeSafetyContext,
     exposeSetupTools,
+    readOnlyMode,
     verify: verifyImportedCredentials,
     resolveStorageScope: () => resolveCredentialStorageScope(publicServer),
   });
@@ -759,6 +765,7 @@ export async function createMcpServer(
     toolProfile,
     setupMode,
     setupInfo,
+    readOnlyMode,
     // The connection this invocation's API reads are pinned to (clear_cache's
     // active_connection scope), or undefined in setup mode.
     getActiveConnectionIndex: () => allConfigs.length > 0
@@ -786,7 +793,7 @@ export async function createMcpServer(
     }
   });
 
-  if (setupMode) {
+  if (setupMode && !readOnlyMode) {
     const startupImportOutcome = await maybeImportCredentialsOnStartup({
       env: process.env,
       candidateFiles: findImportableApiKeyFiles(),
@@ -815,8 +822,10 @@ export async function createMcpServer(
     const names = allConfigs.map(c => c.name).join(", ");
     process.stderr.write(
       `e-arveldaja MCP server started (${allConfigs.length} connection(s): ${names}). ` +
-      "Review all mutating actions via get_session_log or list_audit_logs. " +
-      "The audit log is human-readable, stored under logs/, named after the company when available, and gets a connection suffix only when needed to disambiguate.\n"
+      (readOnlyMode
+        ? "Read-only mode: e-arveldaja API writes are disabled.\n"
+        : "Review all mutating actions via get_session_log or list_audit_logs. " +
+          "The audit log is human-readable, stored under logs/, named after the company when available, and gets a connection suffix only when needed to disambiguate.\n")
     );
   }
 

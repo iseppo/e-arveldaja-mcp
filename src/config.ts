@@ -452,19 +452,22 @@ export function buildCredentialSetupNextSteps(options: {
   globalEnvFile: string;
   credentialToolsAvailable: boolean;
   toolProfile?: ToolProfile;
+  readOnlyMode?: boolean;
 }): string[] {
-  const { globalConfigDirectory, globalEnvFile, credentialToolsAvailable } = options;
+  const { globalConfigDirectory, globalEnvFile, credentialToolsAvailable, readOnlyMode } = options;
   return [
-    ...(credentialToolsAvailable
+    ...(credentialToolsAvailable && !readOnlyMode
       ? [
           "Set the EARVELDAJA_API_KEY_ID, EARVELDAJA_API_PUBLIC_VALUE, and EARVELDAJA_API_PASSWORD environment variables, set EARVELDAJA_API_KEY_FILE to an explicit credential file path, or place apikey*.txt in this folder and run import_apikey_credentials.",
           "If credentials are already stored, import_apikey_credentials can append another stored connection by default, and list_stored_credentials / remove_stored_credentials can inspect or delete stored .env connections.",
         ]
       : [
           "Set the EARVELDAJA_API_KEY_ID, EARVELDAJA_API_PUBLIC_VALUE, and EARVELDAJA_API_PASSWORD environment variables (or put them in the local or shared .env file), or set EARVELDAJA_API_KEY_FILE to an explicit credential file path.",
-          credentialImportUnavailableAdvice(options.toolProfile),
+          readOnlyMode ? "Credential import is disabled in read-only mode." : credentialImportUnavailableAdvice(options.toolProfile),
         ]),
-    "If exactly one secure apikey*.txt is present in this folder and the MCP client supports prompts, the server will offer to verify it and save the resulting .env either only for this folder or so it works when you start the MCP server from any folder.",
+    ...(readOnlyMode ? [] : [
+      "If exactly one secure apikey*.txt is present in this folder and the MCP client supports prompts, the server will offer to verify it and save the resulting .env either only for this folder or so it works when you start the MCP server from any folder.",
+    ]),
     `Shared config directory (used when you want the configuration available from any folder): ${globalConfigDirectory}. Shared env file: ${globalEnvFile}. Override the directory with EARVELDAJA_CONFIG_DIR if needed.`,
     "Keep secrets in the chosen .env once verified; treat apikey*.txt as an import source, not the long-term store.",
     "After adding credentials, restart the MCP server.",
