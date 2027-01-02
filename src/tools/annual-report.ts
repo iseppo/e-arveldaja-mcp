@@ -719,7 +719,7 @@ interface YearEndCloseOptions {
   periodStart?: string;
   periodEnd?: string;
   /** A preview compares the share method with the report that the owner files. */
-  shareCheck?: { reportType: AnnualReportType | undefined };
+  shareCheck?: { reportType: AnnualReportType | undefined; standard?: "EFS" | "other" | undefined };
 }
 
 async function analyzeYearEndClose(
@@ -2283,9 +2283,10 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
     "An unfinished period (through the last day in Tallinn) or matched EMTA double expenses hold approval. Otherwise returns a single-use plan_handle. Changed options or proposals require a new preview.",
     { ...yearShape, ...closeOptionsShape,
       annual_report_type: z.enum(ANNUAL_REPORT_TYPES).optional().describe("Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Needed only when the company has shares. Ask, never infer from size."),
+      annual_report_standard: z.enum(["EFS", "other"]).optional().describe("Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS."),
       fresh: z.boolean().optional().describe("Clear cached API and reference data first.") },
     { ...readOnly, title: "Prepare Year-End Close" },
-    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja, annual_report_type, fresh }) => {
+    async ({ year, period_start, period_end, reserve_capital_amount, reserve_capital_account, allow_additional_transfer, annual_report_outside_e_arveldaja, annual_report_type, annual_report_standard, fresh }) => {
       const cache = fresh ? clearRuntimeCaches({ connectionIndex: getActiveConnectionIndex?.() }) : undefined;
       const options: YearEndCloseOptions = {
         annualReportOutsideEArveldaja: annual_report_outside_e_arveldaja === true,
@@ -2294,7 +2295,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
         allowAdditionalTransfer: allow_additional_transfer === true,
         periodStart: period_start,
         periodEnd: period_end,
-        shareCheck: { reportType: annual_report_type },
+        shareCheck: { reportType: annual_report_type, standard: annual_report_standard },
       };
       let analysis: Awaited<ReturnType<typeof analyzeYearEndClose>>;
       try {

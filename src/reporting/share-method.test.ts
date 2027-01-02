@@ -108,21 +108,30 @@ describe("the share method against the annual report", () => {
       return { status, text: attention.join(" "), ids: purchases.journal_ids, expensed: purchases.with_expensed_fee, one: dollar_exchanges?.of_one_purchase, rest: dollar_exchanges?.fees_eur, hidden: dollar_exchanges?.entries_that_cannot_show_it }; };
     const none = { status: "compatible", text: "", ids: [], expensed: 0, one: { count: 0, fees_eur: 0 } };
 
-    it.each([["100000"], ["100001"]])("is a conflict in expenses when the purchase follows at %s", time => {
-      expect(found(swap(1, "100000", "100.00"), order(2, time))).toEqual({ status: "conflict", ids: [1], expensed: 0, one: { count: 1, fees_eur: 0.3 }, rest: 0, hidden: 0,
-        text: expect.stringMatching(/Ühe ostu jaoks.*0,30 eurot.*Vaata üle kanded 1\./) });
+    it.each([["100000"], ["100001"]])("is a question in expenses when the purchase follows at %s, because a free exchange has no entry", time => {
+      expect(found(swap(1, "100000", "100.00"), order(2, time))).toEqual({ status: "needs_answer", ids: [1], expensed: 0, one: { count: 1, fees_eur: 0.3 }, rest: 0, hidden: 0,
+        text: expect.stringMatching(/0,30 eurot.*kanded 1\..*Kas vahetus tehti/) });
     });
 
     it("counts only the part of the purchase, and only what is not in the cost", () => {
-      expect(found(swap(1, "100000", "150.00"), order(2, "100001"))).toMatchObject({ status: "conflict", one: { count: 1, fees_eur: 0.2 }, rest: 0.1, hidden: 0 });
+      expect(found(swap(1, "100000", "150.00"), order(2, "100001"))).toMatchObject({ status: "needs_answer", one: { count: 1, fees_eur: 0.2 }, rest: 0.1, hidden: 0 });
       expect(found(swap(1, "100000", "150.00", [[1550, "D", 0.2], [8335, "D", 0.1], [1120, "C", 0.3]]), order(2, "100001"))).toMatchObject({ ...none, rest: 0.1, hidden: 0 });
-      expect(found(swap(1, "100000", "0.01"), order(2, "100001"))).toMatchObject({ status: "conflict", one: { count: 1, fees_eur: 0.3 } });
+      expect(found(swap(1, "100000", "0.01"), order(2, "100001"))).toMatchObject({ status: "needs_answer", one: { count: 1, fees_eur: 0.3 } });
     });
 
     it("is none at another time, or with two purchases or two exchanges", () => {
       const swapped = swap(1, "100000", "100.00");
       for (const journals of [[swapped, order(2, "100002")], [swapped, order(2, "095959")], [swapped, order(2, "100000"), order(3, "100001", "50.00", "MSFT")],
         [swapped, swap(3, "100001", "100.00"), order(2, "100001")]]) expect(found(...journals)).toMatchObject({ ...none, hidden: 0 });
+    });
+
+    it("counts drafts beside it, and only movements of its own account at the broker", () => {
+      const swapped = swap(1, "100000", "100.00"), second = order(3, "100001", "50.00", "MSFT");
+      expect(found(swapped, order(2, "100000"), { ...second, registered: false })).toMatchObject({ ...none, hidden: 0 });
+      expect(found(swapped, order(2, "100000"), { ...second, registered: false, is_deleted: true })).toMatchObject({ status: "needs_answer" });
+      const on = (journal: Journal, dimension: number) => ({ ...journal, postings: journal.postings!.map(p => p.accounts_id === 1120 ? { ...p, accounts_dimensions_id: dimension } : p) });
+      expect(found(on(swapped, 6), on(order(2, "100000"), 7))).toMatchObject(none);
+      expect(found(on(swapped, 6), on(order(2, "100000"), 6), on(second, 7))).toMatchObject({ status: "needs_answer" });
     });
 
     it("says when a purchase of the same day shows no time", () => {
@@ -165,6 +174,34 @@ describe("the share method against the annual report", () => {
     expect(check("small", saved({ method: micro, from: "2025-01-01" }), [byHand(3, 1560)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("1560")] });
     // Still held at the end of the year, without any movement in it.
     expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [expensed(1, 2025)])).toMatchObject({ status: "conflict" });
+  });
+
+  it("asks when the account of an emptied Lightyear account also holds other shares", () => {
+    const gone = (title: typeof expensed) => [title(1, 2025), entry(2, "LY:OR-SELL", "Lightyear Sell: 1.000000 SAP", [[1120, "D", 100], [1550, "C", 100]], 2025)];
+    const unlisted = entry(3, "KD-1", "Osa ost", [[1550, "D", 500], [1020, "C", 500]]), asks = { status: "needs_answer", attention: [expect.stringMatching(/Kontol 1550/)] };
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [...gone(expensed), unlisted])).toMatchObject(asks);
+    expect(check("small", saved({ method: micro, from: "2025-01-01" }), [...gone(atCost), unlisted])).toMatchObject(asks);
+    const on = (journal: Journal, dimension: number) => ({ ...journal, postings: journal.postings!.map(p => p.accounts_id === 1120 ? { ...p, accounts_dimensions_id: dimension } : p) });
+    const facts = [{ ...scope, broker_dimension_id: 6, kind: "fee_method", periods: [{ method: fair, from: "2025-01-01" }] },
+      { ...scope, lightyear_account: "TESTACCT2", broker_dimension_id: 7, kind: "fee_method", periods: [{ method: micro, from: "2026-01-01" }] }] as AccountFact[];
+    expect(check("micro", facts, [...gone(expensed).map(journal => on(journal, 6)), on(atCost(4), 7)])).toMatchObject(asks);
+    // A revaluation is no other holding, and a movement of this year keeps the conflict.
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [expensed(1, 2025), entry(3, "KD-2", "Ümberhindlus", [[1550, "D", 5], [8330, "C", 5]])])).toMatchObject({ status: "conflict" });
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [expensed(1), unlisted])).toMatchObject({ status: "conflict" });
+  });
+
+  it("reads both methods in the titles, also without a fee", () => {
+    const free = (id: number, method: string) => entry(id, `LY:OR-TEST${id}`, `Lightyear Buy: 1.000000 SAP [${method}]`, [[1550, "D", 100], [1120, "C", 100]]);
+    const result = check("micro", [], [free(1, micro), free(2, fair)])!;
+    expect(result).toMatchObject({ status: "conflict", purchases: { journal_ids: [2] } });
+    expect(result.attention.join(" ")).toMatch(/Õiglases väärtuses on 1 ostukanne.*Vaata üle kanded 2\./);
+    expect(check("small", [], [free(1, micro), free(2, fair)])).toMatchObject({ status: "conflict", purchases: { journal_ids: [1] } });
+  });
+
+  it("ignores the cash funds, also in old entries", () => {
+    const fund = (id: number, ticker: string) => entry(id, `LY:OR-TEST${id}`, `Lightyear Buy: 50.000000 ${ticker} [${micro}]`, [[1550, "D", 50], [1120, "C", 50]]);
+    expect(check("small", [], [fund(1, "BRICEKSP"), fund(2, "ICSUSSDP")])).toBeUndefined();
+    expect(check("small", [], [fund(1, "BRICEKSP"), expensed(2)])).toMatchObject({ status: "compatible", purchases: { count: 1 } });
   });
 
   it("judges each Lightyear account by its own choice", () => {

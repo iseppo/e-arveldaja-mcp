@@ -249,6 +249,7 @@ describe("shares against the annual report", () => {
     const later = { ...books, asOf: "2026-12-10" }, sameScope = shares({}, later).scope!;
     expect(shares({}).holds).toContain("share_method_question");
     expect(shares({ report_type: "micro" })).toMatchObject({ status: "review_required", holds: expect.arrayContaining(["share_method_conflict"]), share_method: { status: "conflict", purchases: { order_fees_eur: 1, journal_ids: [9] } } });
+    expect(shares({ report_type: "micro", report_standard: "other" }).share_method).toMatchObject({ status: "needs_answer", rules: null });
     const agrees = shares({ report_type: "small" });
     expect(agrees.share_method?.status).toBe("compatible");
     expect(agrees.holds.filter(hold => hold.startsWith("share_method"))).toEqual([]);

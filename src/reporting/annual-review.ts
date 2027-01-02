@@ -63,6 +63,7 @@ export const annualReviewSchema = z.object({
     transferred_on: date, status: z.enum(["OK", "other"]),
   }).strict().optional().describe("Owner-observed e-arveldaja transmission row. Never proves registry filing."),
   report_type: z.enum(ANNUAL_REPORT_TYPES).optional().describe("Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size."),
+  report_standard: z.enum(["EFS", "other"]).optional().describe("Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS."),
   scope: key.optional().describe("Copy scope from the first review before supplying evidence."),
   evidence: z.array(evidence).max(200).optional(),
   offset: z.number().int().min(0).optional(),
@@ -258,7 +259,7 @@ function review(result: YearCheckResult, data: YearLedger, input: AnnualReviewIn
     transfer.status !== "OK" ? "check_transfer_status" :
     input.report_type && (input.report_type === "micro") !== (transfer.type === "ANNUAL-ACCOUNTS-MICRO") ? "check_report_type" : "transferred_per_user";
   if (transfer && transferStatus !== "transferred_per_user") holds.push("check_andmesild");
-  const shareMethod = shareMethodCheck({ period: data.period, accounts: data.accounts, journals: data.journals, facts: savedShareMethods(),
+  const shareMethod = shareMethodCheck({ period: data.period, accounts: data.accounts, journals: data.journals, facts: savedShareMethods(), standard: input.report_standard,
     reportType: transferStatus === "check_report_type" ? undefined : input.report_type ?? (transferStatus !== "transferred_per_user" ? undefined :
       transfer!.type === "ANNUAL-ACCOUNTS-MICRO" ? "micro" : "standard") });
   if (shareMethod && shareMethod.status !== "compatible") holds.push(shareMethod.status === "conflict" ? "share_method_conflict" : "share_method_question");

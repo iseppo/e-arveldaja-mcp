@@ -1,6 +1,5 @@
 import { isPosting } from "./journal-evidence.js";
 import { z } from "zod";
-import type { Journal } from "../types/api.js";
 import { dayAfter, dayBefore } from "../financial-period.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { exactDecimal } from "../money-cents.js";
@@ -21,7 +20,7 @@ import { incomeRates } from "./run.js";
 import { openingReplayRows } from "./statement-cash.js";
 import { statementPool } from "./statement-events.js";
 import { extractTrades, tradeReservedConversionRefs, type InvestmentTrade } from "./trade-extraction.js";
-import { entriesOfPurchases, unclearEntries } from "./trade-planner.js";
+import { entriesOfPurchases, unclearEntries, type Books } from "./trade-planner.js";
 import type { TradeCommand } from "./trade-projection.js";
 import { extractPoolConversions } from "./trade-valuation.js";
 import { replayUsdOpening } from "./usd-pool.js";
@@ -202,8 +201,6 @@ function compared(cents: Record<CostMethod, number>, to: CostMethod) {
 }
 
 /** The entries of the company, and the accounts that can hold its shares. */
-export interface Books { journals: readonly Journal[]; isInvestment(account: number): boolean }
-
 /** The booking engine over a whole history from an empty account. Undefined without securities trades. */
 async function simulatedHistory(rows: AccountStatementRow[], period: Year, reporting_method: FeePolicy, ecb: EcbRateDeps | undefined, frozen?: FrozenFxOutcomes, books?: () => Promise<Books>) {
   requireKnownMovements(rows);
@@ -214,8 +211,8 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
   const pool = await preparePool(rows, trades, ecb, frozen);
   const exchanges = dollarExchanges(trades, extractPoolConversions(rows));
   const known = books && (exchanges.linked.length || trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0)) ? await books() : undefined;
-  const booked = known && { isInvestment: known.isInvestment, entries: entriesOfPurchases(known.journals, trades, exchanges, pool.rates) };
-  const unclear = booked ? unclearEntries(known.journals, known.isInvestment, booked.entries, trades, exchanges, reporting_method) : "";
+  const booked = known && { isInvestment: known.isInvestment, entries: entriesOfPurchases(known, trades, exchanges, pool.rates) };
+  const unclear = booked ? unclearEntries(known, booked.entries, trades, exchanges, reporting_method) : "";
   const as_of = dayBefore(period.from);
   const run = async (method: CostMethod) => {
     const simulated = await simulateLightyearBookings({

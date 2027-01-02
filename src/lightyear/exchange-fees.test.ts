@@ -44,10 +44,15 @@ describe("the USD cash before a purchase", () => {
     expect(short(empty, buy("10:00:00"), buy("11:00:00", 50))).toEqual([10100]);
   });
 
-  it("allows for income that is dated after its money was used, as the history check does", () => {
+  it("counts income of the same day, but not of a later one", () => {
     const interest = (day: string) => twinIncome(at("09:00:00", day), "Interest", "USD", 2);
-    expect(short({ usd_cents: 9900, usd_cash_cents: 9900 }, buy("10:00:00"), interest("20"))).toEqual([]);
-    expect(short({ usd_cents: 9800, usd_cash_cents: 9800 }, buy("10:00:00"), interest("20"))).toEqual([300]);
+    expect(short({ usd_cents: 9900, usd_cash_cents: 9900 }, buy("08:00:00"), interest("10"))).toEqual([]);
+    expect(short({ usd_cents: 9900, usd_cash_cents: 9900 }, buy("10:00:00"), interest("11"))).toEqual([200]);
+  });
+
+  it("counts a fund sale that is recorded a second after the order, and no later one", () => {
+    expect(short(empty, buy("10:00:00"), fund("10:00:01", "Sell", 101))).toEqual([]);
+    expect(short(empty, buy("10:00:00"), fund("10:00:02", "Sell", 101))).toEqual([10100]);
   });
 
   it("is not known when a movement has no valid day", () => {

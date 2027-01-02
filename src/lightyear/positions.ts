@@ -23,6 +23,8 @@ export interface Positions {
   notes: string[];
   /** EUR cents between what booked sales took and what their shares cost here. */
   gap: number;
+  /** Securities with a booked sale whose cost could not be compared. */
+  unproven: ReadonlySet<string>;
 }
 
 /** Do two openings hold the same? The names of the lots are not compared: a file and Lightyear itself named the orders differently before. */
@@ -111,6 +113,7 @@ export function replayPositions(input: PositionInput): Positions {
 
   const changed: number[] = [];
   let gap = 0;
+  const uncompared = new Map<string, string>();
   const purchases = new Set<string>(), reviewMonths = new Set<number>();
   const snapshot = () => {
     const lots = [...positions.values()].flat().map(lot => ({ ...lot }));
@@ -128,6 +131,7 @@ export function replayPositions(input: PositionInput): Positions {
     const stop = (message: string) => { costs.set(reference, { ok: false, message }); block(message); };
     const before = blocked.get(isin), isOdd = !validStatementOrder(row) || Number(quantityOf(row)) !== row.quantity;
     if (state.state === "booked") {
+      if (!isBuy && source && trade.date > as_of) uncompared.set(reference, isin);
       const cents = amount(trade, isBuy ? input.debitOf(trade) : undefined);
       if (typeof cents === "string") { block(cents); continue; }
       if (!isBuy && state.by === "tool" && purchases.has(isin)) {
@@ -146,6 +150,7 @@ export function replayPositions(input: PositionInput): Positions {
         if (typeof relief === "string") { block(relief); continue; }
         if (cents === undefined) amount(trade, -relief.carrying_cents);
         const ledger = cents ?? -relief.carrying_cents;
+        uncompared.delete(reference);
         const difference = -ledger - relief.carrying_cents, next = positions.get(isin)?.[0];
         if (difference === 0) continue;
         changed.push(...state.ids);
@@ -189,5 +194,5 @@ export function replayPositions(input: PositionInput): Positions {
   if (failed) return replayPositions({ ...input, failed });
   if (reviewMonths.size) notes.push(`A planned purchase precedes a sale of the same security in monthly ${reviewMonths.size === 1 ? "entry" : "entries"} ${[...reviewMonths].join(", ")}. Check the gains and losses on individual sales even if the total cost agrees. Existing entries stay unchanged.`);
   if (changed.length) notes.push(`Sales in ${changed.length > 5 ? `${changed.length} entries` : `entry ${changed.join(", ")}`} were booked at another cost than all orders give now. They stay as they are, and the difference stays in the remaining positions of the security.`);
-  return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes, gap };
+  return { of: reference => costs.get(reference), ...closing ?? snapshot(), notes, gap, unproven: new Set(uncompared.values()) };
 }

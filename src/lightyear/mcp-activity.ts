@@ -444,7 +444,7 @@ async function loadActivity(raw: unknown, scope: string, readFile: (path: string
 }
 
 /** Lightyear can date income this long after its money was used. */
-export const LATE_INCOME_DAYS = 31;
+const LATE_INCOME_DAYS = 31;
 /**
  * Whether rows read from an account's start can be its whole history: from an empty account no currency may
  * ever be below zero at the end of a day. Interest is the exception: Lightyear can date it days after the money was there. A sale beyond the holding is the split guard's question (cost-comparison.ts).

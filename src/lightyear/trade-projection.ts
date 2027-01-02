@@ -1,6 +1,7 @@
 import type { AccountFact } from "./account-facts.js";
 import type { EntryQuestion } from "./coverage.js";
-import { lightyearTimestampSeconds, parseLightyearDate, type CapitalGainsRow } from "./csv.js";
+import { shareFeeTitle } from "./exchange-fees.js";
+import { isCashEquivalentTicker, lightyearTimestampSeconds, parseLightyearDate, type CapitalGainsRow } from "./csv.js";
 import {
   classifyTradeIntrinsicReadiness,
   fxReviewWarning,
@@ -473,7 +474,7 @@ function conversionPlannedRows(
     const usdText = `${cents(Math.abs(conversion.usd_cents)).toFixed(2)} USD`, eurText = `${cents(Math.abs(conversion.eur_cents)).toFixed(2)} EUR`;
     const command: TradeCommand = {
       reference: conversion.reference, date: conversion.date, ticker: "", tradeType: "Conversion",
-      title: into ? `Lightyear Conversion: ${eurText} → ${usdText} (USD-sse)`
+      title: into ? `Lightyear Conversion: ${eurText} → ${usdText} (USD-sse)${inCost > 0 ? shareFeeTitle(link!.purchase.reference) : ""}`
         : `Lightyear Conversion: ${usdText} → ${eurText} (USD-st, kursivahe ${cents(-valuation.fx_eur_cents)} EUR)`,
       postings, resultRow,
       auditSummary: into ? `Lightyear EUR→USD conversion: ${usdText} kept at ${cents(valuation.pool_eur_cents)} EUR`
@@ -516,7 +517,7 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
   const investmentDim = investment_dimension_id ? { accounts_dimensions_id: investment_dimension_id } : {};
 
   for (const trade of newTrades) {
-    const capitalize = feeMethodOn(params.reporting_method, trade.date) === "efs_micro_abridged_cost";
+    const capitalize = !trade.cash_equivalent && feeMethodOn(params.reporting_method, trade.date) === "efs_micro_abridged_cost";
     if (capitalize && trade.type === "Sell" && !params.costs && !(trade.cash_equivalent && trade.ccy === "EUR")) {
       const reason = fxReason("micro_sale_carrying_value");
       if (trade.fx_review_reason?.code !== reason.code) warnings.push(fxReviewWarning(trade.reference, reason));
@@ -815,7 +816,8 @@ export function computeTradesProjection(params: TradesProjectionParams): TradesP
 
   for (const command of commands) {
     const reporting_method = feeMethodOn(params.reporting_method, command.date);
-    if (!reporting_method || command.tradeType === "Conversion") continue;
+    // A cash fund is money, so the treatment of shares says nothing about it.
+    if (!reporting_method || command.tradeType === "Conversion" || isCashEquivalentTicker(command.ticker)) continue;
     command.reporting_method = reporting_method;
     const basis = params.costs?.get(command.reference);
     if (basis) {

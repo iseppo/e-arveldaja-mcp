@@ -1,3 +1,4 @@
+import { HttpError } from "../http-client.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
@@ -525,11 +526,20 @@ describe("the fee of an exchange into dollars", () => {
       const env = tool([poolOpening(0, 0, "1.25", "2026-05-31")]);
       const { exec } = await env.book({ ...activity("2026-06-01", "2026-06-30"), reporting_method: micro });
       expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(2);
+      const opening = () => env.run({ ...activity("2026-07-01", "2026-07-31", [...twins, twinOrder("2026-07-20T10:00:00Z", "Sell", "AMD", 1, 120)]),
+        cost_basis: { method: "fifo", as_of: "2026-06-30", reconciliation_id: "JUNE", complete_statement_confirmed: true, opening_from_history: {} } });
       for (const [held, cost] of [["new", 81.1], ["old", 80.8]] as const) {
         if (held === "old") expense(env, entryOf(env, "Conversion").id!, 0.3);
-        const { payload } = await env.run({ ...activity("2026-07-01", "2026-07-31", [...twins, twinOrder("2026-07-20T10:00:00Z", "Sell", "AMD", 1, 120)]),
-          cost_basis: { method: "fifo", as_of: "2026-06-30", reconciliation_id: "JUNE", complete_statement_confirmed: true, opening_from_history: {} } });
+        const { payload } = await opening();
         expect(payload, JSON.stringify(payload)).toMatchObject({ status: "opening_confirmation_required", total_carrying_eur: cost });
+      }
+      // Neither office supplies of the same amount nor the month of another Lightyear account is the entry of this purchase.
+      for (const entry of [...env.ledger.values()].filter(journal => journal.title!.startsWith("Lightyear"))) env.ledger.delete(entry.id!);
+      for (const [document_number, ...postings] of [["A-7", line(8335, "D", 80.8), line(1020, "C", 80.8)], ["A-8", line(1550, "D", 80.8), line(1020, "C", 80.8)],
+        ["A-9", { ...line(1550, "D", 80.8), accounts_dimensions_id: 5 }, line(1120, "C", 80.8)], ["LY:MONTH:OTHER:2026-06", line(1550, "D", 500), line(1120, "C", 500)]] as const) {
+        env.ledger.set(9100, { id: 9100, title: "Muu kanne", document_number, effective_date: "2026-06-10", registered: true, is_deleted: false, postings } as never);
+        const { payload } = await opening();
+        expect(payload, `${document_number} ${JSON.stringify(payload)}`).toMatchObject({ total_carrying_eur: 81.1 });
       }
     } finally { vi.useRealTimers(); }
   });
@@ -640,6 +650,105 @@ describe("the fee of an exchange into dollars", () => {
   });
 });
 
+describe("an exchange whose entry has the fee in the cost of a share", () => {
+  /** Half a share of another company, for 50 USD. */
+  const other = (day: string, time: string) => { const row = at(buy(day, 0.5, 0, "USD"), time, "OR-M" + day.slice(5).replace("-", "")); row[2] = "MSFT"; row[3] = "US5949181045"; return row; };
+  const rowOf = (payload: LightyearTradesPayload, type: string) => payload.results?.find(row => row.type === type);
+  const plain = (env: ReturnType<typeof tool>) => { const entry = entryOf(env, "Conversion"); entry.title = entry.title!.replace(/, .*$/, ""); return entry; };
+
+  it.each([["fifo", 1, 81.1], ["fifo", 0.5, 40.55], ["weighted_average", 0.5, 40.55]])("keeps it there when a later reading shows a second purchase right after it (%s, %s)", async (method, sold, cost) => {
+    const env = funded();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: { ...basis, method } });
+    load(...dollars("2026-06-10"), other("2026-06-10", "10:00:01"), sell("2026-06-20", sold));
+    const { dry, exec } = await env.book();
+    expect(exec.payload, JSON.stringify(exec.payload)).toMatchObject({ created: 2, skipped: 0 });
+    expect(rowOf(dry.payload, "Sell")).toMatchObject({ cost_basis: cost });
+  });
+
+  it("holds the sales when the entry does not say which purchase it was", async () => {
+    const env = funded();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    const entry = plain(env);
+    load(...dollars("2026-06-10"), other("2026-06-10", "10:00:01"), sell("2026-06-20"));
+    expect(rowOf((await env.run()).payload, "Sell")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(new RegExp(`Entry ${entry.id}[^]*which purchase`)) });
+  });
+
+  it.each([["in one monthly entry", {}], ["by itself", { skip_tickers: "none" }], ["by itself", { skip_tickers: "AAPL" }]])("is not booked again when the entry is gone after a sale %s has counted it (%j)", async (how, args) => {
+    const env = tool(), june = dollars("2026-06-10");
+    load(...june);
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    load(...june, sell("2026-07-20"));
+    const { exec } = await env.book(how === "by itself" ? {} : month("2026-07", "OPEN"));
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(1);
+    expect(books(env)[1]).toBe(0);
+    env.ledger.delete(entryOf(env, "Conversion").id!);
+    const { payload } = await env.run(args);
+    expect(payload.new_entries, JSON.stringify(payload)).toBe(0);
+    expect(rowOf(payload, "Conversion")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/already counted[^]*own_entries/) });
+  });
+
+  it("judges two lost entries one by one", async () => {
+    const env = funded(), rows = [...dollars("2026-06-10"), ...dollars("2026-06-15").map(row => row[2] ? [row[0]!, row[1]!, "MSFT", "US5949181045", ...row.slice(4)] : row)];
+    load(...rows, sell("2026-06-20"));
+    await env.book({ reporting_method: micro, cost_basis: basis });
+    for (const entry of [...env.ledger.values()].filter(journal => journal.title!.startsWith("Lightyear Conversion"))) env.ledger.delete(entry.id!);
+    const { payload } = await env.run(), exchanges = payload.results.filter(row => row.type === "Conversion");
+    expect(exchanges.map(row => row.status), JSON.stringify(exchanges)).toEqual(["skipped", "would_create"]);
+    expect(exchanges[1]).toMatchObject({ conversion_fee: { expenses_eur: 0.3 } });
+  });
+
+  it("does not claim that average lots hold it", async () => {
+    const env = tool();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro });
+    env.ledger.delete(entryOf(env, "Conversion").id!);
+    const { payload } = await env.run({ cost_basis: { ...basis, method: "weighted_average", as_of: "2026-06-30", lots: [{ isin, quantity: "1", carrying_cents: 8080, acquired_on: "2026-06-10", reference: "AVG-" + isin }] } });
+    expect(rowOf(payload, "Conversion"), JSON.stringify(payload)).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/may have counted[^]*expense/) });
+  });
+
+  it("holds the purchase when a retry names another investment account", async () => {
+    const env = tool(), create = env.create.getMockImplementation()!;
+    load(...dollars("2026-06-10"));
+    env.create.mockImplementation(async payload => { if (payload.title!.startsWith("Lightyear Buy")) throw new HttpError("The server refused it", 400, "POST", "/journals"); return create(payload); });
+    await env.book({ reporting_method: micro });
+    expect(books(env)).toEqual([-0.3, 0.3, 0]);
+    env.create.mockImplementation(create);
+    const { payload } = await env.run({ investment_account: 1551 });
+    expect(rowOf(payload, "Buy"), JSON.stringify(payload)).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/another investment account or dimension \(1550\)/) });
+    expect((await env.book()).exec.payload.created).toBe(1);
+    expect(books(env)).toEqual([-81.1, 81.1, 0]);
+  });
+
+  it("saves the choice when only the exchange can be booked", async () => {
+    const env = tool();
+    // The dollars are not enough for the purchase.
+    load(...dollars("2026-06-10", { quantity: 5, converted: 101 }));
+    const { exec } = await env.book({ reporting_method: fair });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(1);
+    expect(periods()).toMatchObject([{ method: fair }]);
+    expect((await env.run({ reporting_method: micro })).payload).toMatchObject({ category: "lightyear_reporting_method" });
+  });
+});
+
+describe("a cash fund", () => {
+  const fund = (time: string, ticker: string, currency: string) => at([`10/06/2026 ${time}`, `OR-F${currency}`, ticker, currency === "EUR" ? "IE000GWTNRJ7" : "IE00B44BQ083", "Buy", "50", currency, "1", "50", "0", "0", "50", "0"], time);
+
+  it("is money, also when skip_tickers leaves nothing out", async () => {
+    for (const args of [{}, { reporting_method: micro }, { reporting_method: fair }]) {
+      const env = funded();
+      load(fund("09:00:00", "BRICEKSP", "EUR"), fund("09:00:01", "ICSUSSDP", "USD"));
+      const { dry, exec } = await env.book({ skip_tickers: "none", ...args });
+      expect(exec.payload.created, JSON.stringify(dry.payload)).toBe(1);
+      expect(books(env)).toEqual([-50, 50, 0]);
+      expect(entryOf(env, "Buy").title).toMatch(/BRICEKSP(?!.*efs_)/);
+      expect(JSON.stringify(dry.payload)).not.toMatch(/purchase_fees/);
+      expect(periods()).toBeUndefined();
+    }
+  });
+});
+
 describe("an entry that does not show where the exchange fee went", () => {
   const entry = (id: number, title: string, document_number: string, effective_date: string, ...postings: ReturnType<typeof line>[]) =>
     ({ id, title, document_number, effective_date, operation_type: "ENTRY", registered: true, cl_currencies_id: "EUR", postings });
@@ -691,6 +800,14 @@ describe("a dollar purchase without an exchange", () => {
     expect(payload.new_entries).toBe(0);
     // At fair value the fee is an expense wherever the exchange is.
     expect((await result(opened(20000), fair, fundRow("11:00:00", "Buy", 200), alone)).results.find(row => row.type === "Buy")).toMatchObject({ status: "would_create" });
+  });
+
+  it("does not count income of a later day, and counts a fund sale that is a second late", async () => {
+    const interest = (day: string) => [`${day.slice(8)}/06/2026 09:00:00`, "IN-1", "", "", "Interest", "0", "USD", "0", "2", "0", "0", "2", "0"];
+    const held = await result(opened(9900), micro, alone, interest("2026-06-15"));
+    expect(held.results.find(row => row.type === "Buy"), JSON.stringify(held)).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(/2\.00 USD[^]*income/i) });
+    const sold = await result(opened(0), micro, alone, fundRow("12:00:01", "Sell", 101));
+    expect(sold.results.find(row => row.type === "Buy"), JSON.stringify(sold)).toMatchObject({ status: "would_create" });
   });
 
   it("does not wait again once the purchase is in the books", async () => {

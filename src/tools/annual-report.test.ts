@@ -3642,6 +3642,7 @@ describe("shares against the chosen annual report", () => {
     expect(open.share_method?.status).toBe("needs_answer");
     expect(open.warnings).toContainEqual(expect.stringContaining("annual_report_type"));
     const conflict = await answer<YearEndClosePreview>("prepare_year_end_close", { ...FALLBACK, annual_report_type: "micro" });
+    expect(await answer<YearEndClosePreview>("prepare_year_end_close", { ...FALLBACK, annual_report_type: "micro", annual_report_standard: "other" })).toMatchObject({ share_method: { status: "needs_answer", rules: null } });
     expect(conflict).toMatchObject({ plan_handle: expect.any(String), share_method: { status: "conflict" }, execution_status: { can_execute: true, recommended_to_execute: true } });
     for (const text of [conflict.execution_status.reason, conflict.next_step_summary, conflict.warnings.join(" ")]) expect(text).toContain("share_method.attention");
     vi.restoreAllMocks();

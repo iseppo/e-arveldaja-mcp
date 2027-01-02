@@ -2,11 +2,11 @@ import { isRateDayFor } from "../fx/target-days.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { roundMoney } from "../money.js";
 import type { Journal } from "../types/api.js";
-import type { AccountFact, SaleCostFact } from "./account-facts.js";
+import { factsOf, type AccountFact, type SaleCostFact } from "./account-facts.js";
 import { CostBasisError, lotsDigest, MAX_LOTS, requireKnownMovements, type CostBasisSummary, type CostMethod, type OrderCostBasis } from "./cost-basis.js";
 import type { BookedGroup, State } from "./coverage.js";
-import { parseLightyearDate, type CapitalGainsRow } from "./csv.js";
-import { dollarExchanges, usdShortfalls, type DollarExchange, type DollarFee } from "./exchange-fees.js";
+import { isCashFundTitle, parseLightyearDate, type CapitalGainsRow } from "./csv.js";
+import { dollarExchanges, feeOfPurchase, purchaseInTitle, usdShortfalls, type DollarExchange, type DollarExchanges, type DollarFee } from "./exchange-fees.js";
 import { feeMethodOn, type FeePolicy } from "./fee-method.js";
 import { fxReason, KNOWN_CASH_EQUIVALENT_TICKERS, moneyToSafeCents, normalizedCurrency, type FxReviewReason } from "./fx.js";
 import { canonicalPoolPostings, isEurJournal } from "./journal-evidence.js";
@@ -67,8 +67,10 @@ export function investmentDebit(trade: InvestmentTrade, rates: Run["rates"], isM
 }
 
 export type BookedEntry = Pick<BookedGroup, "keys" | "journals">;
-/** What the books hold of these movements. `isInvestment` tells the accounts that carry the shares. */
-export interface BookedEntries { entries: readonly BookedEntry[]; isInvestment(account: number): boolean }
+export type OnAccount = (account: number, dimension?: number | null) => boolean;
+/** What the books hold of these movements. `isInvestment` tells the accounts that carry the shares, `isElsewhere` others that may have carried them. */
+export interface BookedEntries { entries: readonly BookedEntry[]; isInvestment: OnAccount; isElsewhere?: OnAccount }
+export const onAccount = (account: number, dimension: number | null = null): OnAccount => (id, its = null) => id === account && its === dimension;
 export interface ExchangeFees {
   /**
    * Purchases at cost whose entry left the fee of their own currency exchange in expenses, as these tools did through 0.82. An entry
@@ -84,27 +86,42 @@ export interface ExchangeFees {
 }
 
 /** Each fee as its entry holds it, and otherwise as the treatment of its day says. A purchase that is booked already takes no more. */
-export function exchangeFees({ entries, isInvestment }: BookedEntries, trades: readonly InvestmentTrade[], { linked }: { linked: readonly DollarExchange[] }, rates: Run["rates"], policy: FeePolicy | undefined): ExchangeFees {
+export function exchangeFees({ entries, isInvestment, isElsewhere }: BookedEntries, trades: readonly InvestmentTrade[], { linked, possible }: DollarExchanges, rates: Run["rates"], policy: FeePolicy | undefined): ExchangeFees {
   const isMicro = ({ date }: { date: string }) => feeMethodOn(policy, date) === "efs_micro_abridged_cost";
   const buys = new Map(trades.filter(trade => trade.type === "Buy").map(trade => [trade.reference, trade])), expensed = new Set<string>();
-  const isPaired = (trade: InvestmentTrade) => trade.fx_fee_eur > 0 && isMicro(trade);
+  const isPaired = (trade: InvestmentTrade) => trade.fx_fee_eur > 0 && !trade.cash_equivalent && isMicro(trade);
   const dollars = new Map<string, DollarFee>(), fees: ExchangeFees = {
     expensed, dollars,
     debitOf: trade => { const debit = investmentDebit(trade, rates, isMicro(trade), expensed.has(trade.reference)), fee = dollars.get(trade.reference); return debit === undefined || !fee?.is_inside ? debit : debit + fee.in_cost; },
     exchangeFeeOf: trade => { const fee = dollars.get(trade.reference); return !fee || fee.is_inside ? 0 : fee.unknown ?? fee.in_cost; },
   };
-  if (!linked.length && ![...buys.values()].some(isPaired)) return fees;
+  if (!possible.length && ![...buys.values()].some(isPaired)) return fees;
   const entryOf = new Map(entries.flatMap(entry => entry.keys.map(key => [key, entry] as const)));
-  const debitsOf = ({ journals }: BookedEntry) => journals.flatMap(journal => isEurJournal(journal) ? canonicalPoolPostings(journal.postings ?? [], journal).filter(posting => posting.type === "D" && isInvestment(posting.accounts_id)) : []).map(posting => posting.amount_cents);
+  const debits = ({ journals }: BookedEntry, is: OnAccount) => journals.flatMap(journal => isEurJournal(journal) ? canonicalPoolPostings(journal.postings ?? [], journal).filter(posting => posting.type === "D" && is(posting.accounts_id, posting.accounts_dimensions_id)) : []);
+  const debitsOf = (entry: BookedEntry) => debits(entry, isInvestment).map(posting => posting.amount_cents);
   // Through 0.64 a monthly number did not name its members, and the fee of an exchange was always an expense.
   const isOldMonth = ({ journals }: BookedEntry) => journals.some(({ document_number }) => { const number = baseNumber(document_number ?? ""); return MONTH_NUMBER.test(number) && !claimOf(number); });
+  const elsewhere = (entry: BookedEntry) => isElsewhere ? debits(entry, (account, dimension) => isElsewhere(account) && !isInvestment(account, dimension)) : [];
+  const links: DollarExchange[] = [], idsOf = ({ journals }: BookedEntry) => journals.map(journal => journal.id).join(" and ");
+  for (const { conversion, near, day } of possible) {
+    const own = linked.find(link => link.conversion === conversion), entry = entryOf.get(conversion.reference);
+    const link = (purchase: InvestmentTrade | undefined) => { if (purchase) links.push(purchase === own?.purchase ? own : { conversion, purchase, cents: feeOfPurchase(conversion.fee_eur_cents, conversion.usd_cents, purchase.pool?.pool_usd_cents ?? 0) }); };
+    const inside = near.filter(purchase => entry && entryOf.get(purchase.reference) === entry), isAlone = entry && !isOldMonth(entry) && !entry.keys.some(key => buys.has(key));
+    if (!isAlone || !(debitsOf(entry).length || elsewhere(entry).length)) { link(own?.purchase ?? (inside.length === 1 ? inside[0] : undefined)); continue; }
+    // The entry put the fee into the cost of a share, whatever this reading shows next to the exchange.
+    const named = purchaseInTitle(entry.journals[0]?.title), among = near.length ? near : day;
+    const purchase = named === undefined ? own?.purchase ?? (among.length === 1 ? among[0] : undefined) : [...buys.values()].find(trade => memberHash(trade.reference) === named);
+    if (purchase) { link(purchase); continue; }
+    const unknown = `Entry ${idsOf(entry)} has an exchange fee on the investment account, but it cannot be told which purchase of ${conversion.date} it belongs to. Settle it with the owner, then confirm reconciled lots after that day in cost_basis.`;
+    for (const purchase of among) if (!dollars.has(purchase.reference)) dollars.set(purchase.reference, { conversion, purchase, cents: 0, in_cost: 0, is_inside: false, unknown });
+  }
   // An entry of several purchases shows one debit: with all the fees, or without them.
   const leavesOut = (entry: BookedEntry) => {
     if (isOldMonth(entry)) return true;
-    const members = entry.keys.flatMap(key => buys.get(key) ?? []), debits = new Set(debitsOf(entry));
-    const exchanged = linked.reduce((sum, { conversion, purchase, cents }) => sum + (isMicro(purchase) && entryOf.get(conversion.reference) === entry && entryOf.get(purchase.reference) === entry ? cents : 0), 0);
+    const members = entry.keys.flatMap(key => buys.get(key) ?? []), shown = new Set(debitsOf(entry));
+    const exchanged = links.reduce((sum, { conversion, purchase, cents }) => sum + (isMicro(purchase) && entryOf.get(conversion.reference) === entry && entryOf.get(purchase.reference) === entry ? cents : 0), 0);
     const sum = (isExpensed: boolean) => members.reduce((total, trade) => total + (investmentDebit(trade, rates, isMicro(trade), isExpensed) ?? Number.NaN), isExpensed ? 0 : exchanged);
-    return debits.has(sum(true)) && !debits.has(sum(false));
+    return shown.has(sum(true)) && !shown.has(sum(false));
   };
   for (const entry of new Set(entryOf.values())) {
     const paired = entry.journals.length === 1 ? entry.keys.flatMap(key => buys.get(key) ?? []).filter(isPaired) : [];
@@ -115,42 +132,57 @@ export function exchangeFees({ entries, isInvestment }: BookedEntries, trades: r
     if (!entry) return { ...link, in_cost: purchase || !isMicro(link.purchase) ? 0 : link.cents, is_inside: false };
     if (entry === purchase) return { ...link, in_cost: isMicro(link.purchase) && !leavesOut(entry) ? link.cents : 0, is_inside: true };
     if (isOldMonth(entry)) return { ...link, in_cost: 0, is_inside: false };
-    const in_cost = debitsOf(entry).reduce((sum, cents) => sum + cents, 0);
+    const in_cost = debitsOf(entry).reduce((sum, cents) => sum + cents, 0), [other] = entry.keys.some(key => buys.has(key)) ? [] : elsewhere(entry);
+    if (other) return { ...link, in_cost, is_inside: false, unknown: `Entry ${idsOf(entry)} has the fee of the exchange before this purchase on another investment account or dimension (${[other.accounts_id, other.accounts_dimensions_id].filter(Boolean).join("/")}). Use the same one for the purchase, or correct that entry first.` };
     return { ...link, in_cost, is_inside: false, ...(in_cost > link.conversion.fee_eur_cents
-      ? { unknown: `Entry ${entry.journals.map(journal => journal.id).join(" and ")} of the exchange before this purchase moves more than its fee on the investment account. Check it first.` } : {}) };
+      ? { unknown: `Entry ${idsOf(entry)} of the exchange before this purchase moves more than its fee on the investment account. Check it first.` } : {}) };
   };
-  for (const link of linked) dollars.set(link.purchase.reference, valued(link));
+  // What is booked comes first. A purchase can have the fees of two entries, but takes no more once it has one.
+  const isBooked = (link: DollarExchange) => entryOf.has(link.conversion.reference);
+  for (const link of [...links.filter(isBooked), ...links.filter(link => !isBooked(link))]) {
+    const { reference } = link.purchase, held = dollars.get(reference), fee = valued(link);
+    if (!held || (!held.in_cost && !held.unknown)) dollars.set(reference, fee);
+    else if (isBooked(link) && (fee.in_cost || fee.unknown)) {
+      const unknown = held.unknown ?? fee.unknown ?? (held.is_inside || fee.is_inside ? `Entries ${idsOf(entryOf.get(held.conversion.reference)!)} and ${idsOf(entryOf.get(link.conversion.reference)!)} both have an exchange fee for this purchase. Check them first.` : undefined);
+      dollars.set(reference, { ...held, in_cost: held.in_cost + fee.in_cost, ...(unknown ? { unknown } : {}) });
+    }
+  }
   return fees;
 }
 
+/** The journals of the company, and which accounts of them are of this Lightyear account. */
+export interface Books { journals: readonly Journal[]; isInvestment: OnAccount; isBroker: OnAccount; lightyear_account?: string }
 /** The entries of purchases in another currency and of their exchanges, for a calculation that has no coverage of the books. */
-export function entriesOfPurchases(journals: readonly Journal[], trades: readonly InvestmentTrade[], { linked }: { linked: readonly DollarExchange[] }, rates: Run["rates"]): BookedEntry[] {
-  const buys = trades.filter(trade => trade.type === "Buy" && trade.fx_fee_eur > 0), dollars = linked.map(link => link.purchase), exchanges = linked.map(link => link.conversion);
-  if (!buys.length && !linked.length) return [];
+export function entriesOfPurchases({ journals, isInvestment, isBroker, lightyear_account }: Books, trades: readonly InvestmentTrade[], { possible }: DollarExchanges, rates: Run["rates"]): BookedEntry[] {
+  const buys = trades.filter(trade => trade.type === "Buy" && trade.fx_fee_eur > 0), dollars = [...new Set(possible.flatMap(({ near, day }) => near.length ? near : day))], exchanges = possible.map(({ conversion }) => conversion);
+  if (!buys.length && !possible.length) return [];
   const all = [...trades, ...exchanges], byHash = new Map(all.map(row => [memberHash(row.reference), row.reference]));
   return journals.flatMap((journal): BookedEntry[] => {
     if (journal.is_deleted || !journal.effective_date || !journal.postings?.length || !isEurJournal(journal)) return [];
     const number = baseNumber(journal.document_number ?? ""), claim = claimOf(number), one = (row: Row) => ({ keys: [row.reference], journals: [journal] });
     if (claim?.kind === "month") return [{ keys: claim.members.flatMap(hash => byHash.get(hash) ?? []), journals: [journal] }];
     // Through 0.64 a monthly number did not name its members.
-    const month = MONTH_NUMBER.exec(number)?.[2];
+    const [, holder, month] = MONTH_NUMBER.exec(number) ?? [];
+    if (month && lightyear_account && holder !== lightyear_account) return [];
     if (month) return [{ keys: all.filter(row => row.date.startsWith(month)).map(row => row.reference), journals: [journal] }];
     const printed = number.replace(/^LY:/i, ""), named = [...buys, ...dollars, ...exchanges].filter(row => claim?.kind === "movement" ? claim.key === row.reference : !!printed && printed === row.broker_reference);
     if (named.length || claim) return named.map(one);
-    const day = journal.effective_date.slice(0, 10), postings = canonicalPoolPostings(journal.postings, journal), has = (type: "D" | "C", cents: number | undefined) => postings.some(posting => posting.type === type && posting.amount_cents === cents);
+    const day = journal.effective_date.slice(0, 10), postings = canonicalPoolPostings(journal.postings, journal), has = (type: "D" | "C", cents: number | undefined) => postings.some(posting => posting.type === type && posting.amount_cents === cents && (type === "D" ? isInvestment : isBroker)(posting.accounts_id, posting.accounts_dimensions_id));
+    // An amount alone proves nothing: the entry has to move money from Lightyear's account to the shares.
+    if (![["D", isInvestment], ["C", isBroker]].every(([type, is]) => postings.some(posting => posting.type === type && (is as OnAccount)(posting.accounts_id, posting.accounts_dimensions_id)))) return [];
     return [...buys.filter(trade => trade.date === day && has("C", Math.round(roundMoney(trade.eur_amount + trade.fx_fee_eur) * 100))),
       ...dollars.filter(trade => trade.date === day && [true, false].some(isMicro => has("D", investmentDebit(trade, rates, isMicro))))].map(one);
   });
 }
 
 /** Entries on the day of a purchase that may hold it at another value, so that they do not show where its exchange fee went. */
-export function unclearEntries(journals: readonly Journal[], isInvestment: (account: number) => boolean, found: readonly BookedEntry[], trades: readonly InvestmentTrade[], { linked }: { linked: readonly DollarExchange[] }, policy: FeePolicy): string {
+export function unclearEntries({ journals, isInvestment }: Books, found: readonly BookedEntry[], trades: readonly InvestmentTrade[], { linked }: { linked: readonly DollarExchange[] }, policy: FeePolicy): string {
   const keys = new Set(found.flatMap(entry => entry.keys)), known = new Set(found.flatMap(entry => entry.journals));
   const fees = [...trades.filter(trade => trade.type === "Buy" && trade.fx_fee_eur > 0).map(trade => ({ trade, fee: trade.fx_fee_eur })), ...linked.map(link => ({ trade: link.purchase, fee: link.cents / 100 }))]
     .filter(({ trade }) => !keys.has(trade.reference) && feeMethodOn(policy, trade.date) === "efs_micro_abridged_cost");
   const notes = fees.flatMap(({ trade, fee }) => {
     const ids = journals.filter(journal => !journal.is_deleted && !known.has(journal) && journal.effective_date?.slice(0, 10) === trade.date &&
-      journal.postings?.some(posting => !posting.is_deleted && posting.type === "D" && isInvestment(posting.accounts_id))).map(journal => journal.id);
+      journal.postings?.some(posting => !posting.is_deleted && posting.type === "D" && isInvestment(posting.accounts_id, posting.accounts_dimensions_id))).map(journal => journal.id);
     return ids.length ? [`Entry ${ids.join(" and ")} of ${trade.date} may be purchase ${wrap(trade.reference)}, but its amount does not show where the exchange fee of ${fee.toFixed(2)} EUR went. Here it is in the cost. If the books have it in expenses, the cost there is that much lower.`] : [];
   });
   return [...notes.slice(0, 10), ...(notes.length > 10 ? [`${notes.length - 10} more purchases are as unclear.`] : [])].join(" ");
@@ -171,7 +203,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   const all = extraction.trades.filter(trade => !isFund(trade)), trades = all.filter(trade => !isLeftOut(trade) && (isOdd(trade) || inPeriod(trade))), allConversions = extractPoolConversions(run.rows), conversions = allConversions.filter(inPeriod);
   const funds = all.filter(trade => isLeftOut(trade) && inPeriod(trade) && of(trade.reference).state === "open" && !KNOWN_CASH_EQUIVALENT_TICKERS.has(trade.ticker));
   if (funds.length) warnings.push(`${funds.length} trade(s) are left out because of skip_tickers and are not booked: ${funds.slice(0, 10).map(trade => `${wrap(trade.reference)} (${trade.date} ${trade.type} ${wrap(trade.ticker)})`).join(", ")}${funds.length > 10 ? `, and ${funds.length - 10} more` : ""}.`);
-  if (run.coverage.journals.some(journal => isMicro(journal.effective_date?.slice(0, 10) ?? "") && /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
+  if (run.coverage.journals.some(journal => isMicro(journal.effective_date?.slice(0, 10) ?? "") && /^(?:LY:)?OR-/i.test(journal.document_number?.trim() ?? "") && !isCashFundTitle(journal.title) && !journal.title?.endsWith("[efs_micro_abridged_cost]"))) {
     warnings.push("Earlier Lightyear orders do not show the micro cost method. Reconcile their purchase fees and carrying values before approving these entries. Earlier journals are not adjusted automatically.");
   }
 
@@ -214,13 +246,16 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   // 2. What depends on what is before it: the average cost of the USD, and the cost of the sold securities.
   const rowOf = new Map(rows.map(row => [row.reference, row]));
   const exchanges = dollarExchanges(extraction.trades, allConversions);
-  const fees = exchangeFees(input.booked ?? { entries: run.coverage.groups, isInvestment: account => account === accounts.investment_account }, all, exchanges, run.rates, reporting_method), { expensed, dollars: dollarFees, debitOf, exchangeFeeOf } = fees;
+  const notShares = [accounts.broker_account, accounts.feeAccount, accounts.fxAccount, accounts.gainAccount, accounts.lossAccount];
+  const fees = exchangeFees(input.booked ?? { entries: run.coverage.groups, isInvestment: onAccount(accounts.investment_account, accounts.investment_dimension_id), isElsewhere: account => run.isCovered(account) && !notShares.includes(account) },
+    all, exchanges, run.rates, reporting_method), { expensed, dollars: dollarFees, debitOf, exchangeFeeOf } = fees;
   for (const fee of dollarFees.values()) {
     // A calculation from the start makes an entry of each movement, whatever the books have.
     if (input.booked) fee.is_inside = false;
     const state = of(fee.conversion.reference), journals = state.state === "disputed" ? run.coverage.journals.filter(journal => state.ids.includes(journal.id!)) : [];
     const isInCost = journals.some(journal => !journal.is_deleted && journal.postings?.some(posting => !posting.is_deleted && posting.accounts_id === accounts.investment_account));
     if (isInCost) fee.unknown = `Entry ${journals.map(journal => journal.id).join(" and ")} may hold the exchange fee of this purchase. Settle it first.`;
+    if (fee.unknown && isOpen(fee.purchase) && !held.has(fee.purchase.reference)) held.set(fee.purchase.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: fee.unknown });
   }
   // A fee-bearing exchange that arrives after its purchase is booked could no longer reach the cost.
   const canBeInCost = (trade: InvestmentTrade) => feeMethodOn(reporting_method, trade.date) !== "efs_fair_value";
@@ -229,13 +264,14 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
   for (const trade of open) {
     const missing = shortfalls.get(trade.reference);
     if (missing && canBeInCost(trade) && !dollarFees.has(trade.reference) && !held.has(trade.reference)) held.set(trade.reference, { ...fxReason("usd_pool_insufficient"), message:
-      `The USD cash before this purchase was ${(missing / 100).toFixed(2)} USD too small, so the exchange that paid for it, or a sale of the cash fund, is missing from what was read. Dollars in the fund do not count until they are sold. ` +
+      `The USD cash before this purchase was ${(missing / 100).toFixed(2)} USD too small, so the exchange that paid for it, or a sale of the cash fund, is missing from what was read. Dollars in the fund do not count until they are sold, and income counts from its own day. ` +
       "Read all activity again, or export the statement through today: the fee of that exchange belongs to the cost of this share. If Lightyear shows no such movement either, the same reading will not help. " +
       'Then book the purchase by hand and answer own_entries, or confirm a new start (book_lightyear_fx_revaluation, mode "opening") on or after its day.' });
   }
   // The exchange of a purchase booked at cost has no entry: it was never booked, or its entry is gone.
-  const loose = new Set(input.booked || !opening ? [] : [...dollarFees.values()].filter(fee => !fee.is_inside && !fee.in_cost && isMicro(fee.purchase.date) &&
-    of(fee.purchase.reference).state === "booked" && of(fee.conversion.reference).state === "open"));
+  const isBooked = (trade: InvestmentTrade) => of(trade.reference).state === "booked";
+  const lost = input.booked ? [] : exchanges.possible.filter(({ conversion }) => of(conversion.reference).state === "open").flatMap(({ conversion, near }) => near.filter(purchase => isMicro(purchase.date) && isBooked(purchase) && !dollarFees.get(purchase.reference)?.in_cost)
+    .map(purchase => ({ conversion, purchase, cents: feeOfPurchase(conversion.fee_eur_cents, conversion.usd_cents, purchase.pool?.pool_usd_cents ?? 0) }))).filter(fee => fee.cents > 0);
   const orders = all.filter(trade => !isOdd(trade)).map(trade => ({ trade, row: rows[trade.row_index]! }));
   let replay: Replay, positions: Positions | undefined;
   for (;;) {
@@ -256,14 +292,27 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
       const params = { opening, since: run.since, orders, debitOf, exchangeFeeOf, coverage: run.coverage, failed: replay.failed, planned, held: new Map([...held].map(([key, reason]) => [key, reason.message])),
         ...accounts, through: period.to };
       positions = replayPositions(params);
-      for (const fee of loose) if (planned.has(fee.conversion.reference)) {
-        // Reconciled lots hold the fee unless the lot of this purchase shows its own value only.
-        const { purchase, conversion, cents } = fee, lot = opening!.lots.find(({ reference }) => reference === purchase.reference);
-        const isInLots = purchase.date <= opening!.as_of && !(lot && Number(lot.quantity) === purchase.quantity && lot.carrying_cents === fees.debitOf(purchase));
-        if (!isInLots && replayPositions({ ...params, exchangeFeeOf: trade => trade === purchase ? cents : fees.exchangeFeeOf(trade) }).gap >= positions.gap) continue;
-        fee.unknown = `The cost of ${wrap(purchase.reference)} has already counted the fee of exchange ${wrap(conversion.reference)} (${(cents / 100).toFixed(2)} EUR), but the entry of that exchange is not there. ` +
-          "Restore the original entry. If it cannot be restored, book the same entry by hand, with the fee on the investment account, and answer own_entries.";
-        held.set(conversion.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: fee.unknown });
+      // Booking a fee again that a sale or the confirmed lots have counted would leave it in the account twice. All are judged on the same
+      // positions, before a hold changes them.
+      const judged = lost.splice(0).filter(fee => planned.has(fee.conversion.reference)), counted: typeof judged = [], lotsDay = opening?.as_of ?? (judged.length ? factsOf("lots", run.scope)[0]?.as_of : undefined) ?? "";
+      const inLots = judged.filter(({ purchase }) => purchase.date <= lotsDay), lotOf = ({ reference }: InvestmentTrade) => opening?.lots.find(lot => lot.reference === reference);
+      let best = positions;
+      if (opening) for (const fee of judged) if (!inLots.includes(fee)) {
+        const all = [...counted, fee], next = replayPositions({ ...params, exchangeFeeOf: trade => { const known = fees.exchangeFeeOf(trade); return typeof known === "string" ? known : all.reduce((sum, { purchase, cents }) => sum + (purchase === trade ? cents : 0), known); } });
+        const { isin } = fee.purchase, isProven = !next.unproven.has(isin);
+        if (best.unproven.has(isin) ? isProven : isProven && next.gap < best.gap) { counted.push(fee); best = next; }
+      }
+      for (const fee of judged) {
+        const { purchase, conversion, cents } = fee, lot = lotOf(purchase), isCounted = counted.includes(fee);
+        // Without an opening no cost is worked out here, so a booked sale may have taken the fee.
+        const isUnknown = inLots.includes(fee) ? !(lot && Number(lot.quantity) === purchase.quantity && lot.carrying_cents === fees.debitOf(purchase))
+          : (!opening || best.unproven.has(purchase.isin)) && all.some(trade => trade.type === "Sell" && trade.isin === purchase.isin && trade.date >= purchase.date && isBooked(trade));
+        if (!isCounted && !isUnknown) continue;
+        const unknown = `The cost of ${wrap(purchase.reference)} ${isCounted ? "has already" : "may have"} counted the fee of exchange ${wrap(conversion.reference)} (${(cents / 100).toFixed(2)} EUR), but the entry of that exchange is not there. ` +
+          "Restore the original entry. If it cannot be restored, book the same entry by hand, with the fee on the investment account, and answer own_entries." +
+          (isCounted ? "" : " If the confirmed lots or the booked sales do not include this fee, book it by hand as an expense instead.");
+        dollarFees.set(purchase.reference, { ...fee, in_cost: 0, is_inside: false, ...dollarFees.get(purchase.reference), unknown });
+        held.set(conversion.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: unknown });
       }
       for (const reference of planned) { const cost = positions.of(reference); if (cost?.ok === false && !held.has(reference)) held.set(reference, { ...fxReason("cost_basis_unresolved"), message: cost.message }); }
     }

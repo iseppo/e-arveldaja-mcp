@@ -30,7 +30,7 @@ import { openingFromHistory, savedSaleSplitReview } from "../lightyear/cost-comp
 import { openingCostReview } from "../lightyear/opening-cost-review.js";
 import { duplicateMethodWarnings, methodEvidence, planCostMethod, type CostMethodPlan, type MethodDecision } from "../lightyear/cost-method.js";
 import { periodAt, storedPeriods } from "../lightyear/cost-method-periods.js";
-import { parseCapitalGains, type CapitalGainsRow } from "../lightyear/csv.js";
+import { isCashFundTitle, parseCapitalGains, type CapitalGainsRow } from "../lightyear/csv.js";
 import { feeMethodAt, feeMethodQuestion, planFeeMethod, reportingMethodChangeSchema, savedFeeMethods, type FeePolicy } from "../lightyear/fee-method.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "../lightyear/fx.js";
 import { activityHelp, activitySchema, wholeHistory } from "../lightyear/mcp-activity.js";
@@ -39,7 +39,7 @@ import { claimOf } from "../lightyear/numbers.js";
 import { positionsDigest, samePositions, type Opening } from "../lightyear/positions.js";
 import type { Run } from "../lightyear/run.js";
 import { rowName, startOf } from "../lightyear/start.js";
-import { planLightyearTrades, type LightyearTradesPlanInput } from "../lightyear/trade-planner.js";
+import { onAccount, planLightyearTrades, type LightyearTradesPlanInput } from "../lightyear/trade-planner.js";
 import type { TradeResultRow } from "../lightyear/trade-projection.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { gainsAccountConflict, gainsMethodFromFileName } from "../lightyear/file-names.js";
@@ -307,7 +307,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           if (!fees.periods.length) return planErrorResult("lightyear_reporting_method", feeMethodQuestion("The cost of the holdings depends on the purchase fees."));
           const history = wholeHistory(activity, input, as_of);
           const opening = await openingFromHistory(history, activity.rows, { ...splits, method, reporting_method: day => feeMethodAt(fees.periods, day) }, deps.ecb, undefined,
-            async () => ({ journals: await api.journals.listAllWithPostings(), isInvestment: account => account === investment_account }));
+            async () => ({ journals: await api.journals.listAllWithPostings(), isInvestment: onAccount(investment_account, await resolvedDimension(api, investment_account, investment_dimension_id)), isBroker: onAccount(broker_account, start?.broker_dimension_id), ...(start ? { lightyear_account: start.lightyear_account } : {}) }));
           const historyDigest = createHash("sha256").update(canonicalPlanJson([history.rows, opening.orderCosts])).digest("hex");
           const splitNote = splits.splits?.some(s => s.first_day === dayAfter(as_of))
             ? "Compare the post-split quantities before the first day's trades. The EUR cost is unchanged from the prior close. " : "";
@@ -418,7 +418,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         const month = monthly_mixed?.month, period = month ? { from: `${month}-01`, to: monthEnd(month) } : { ...source.period, to: source.period.to < run.covered ? source.period.to : run.covered };
         const fees = planFeeMethod(savedFeeMethods(run.scope, run.start), run.since, period.to, reporting_method, reporting_method_change);
         if ("refused" in fees) return { error: planErrorResult("lightyear_reporting_method", fees.refused) };
-        const policy: FeePolicy | undefined = fees.periods.length ? day => feeMethodAt(fees.periods, day) : undefined, calculate = !hasGainsFile && policy && args.skip_tickers === undefined;
+        const policy: FeePolicy | undefined = fees.periods.length ? day => feeMethodAt(fees.periods, day) : undefined, calculate = !hasGainsFile && policy;
         const askFees = (why: string) => ({ error: planErrorResult("lightyear_reporting_method", feeMethodQuestion(why)) });
         if (!policy && (cost_basis || month)) return askFees(month ? "The monthly entry names the treatment of purchase fees, which is not decided yet." : "The cost of the holdings depends on the purchase fees.");
         const changed = month && fees.periods.find(p => p.changed_from && p.from > period.from && p.from > dayAfter(run.since) && p.from <= period.to);
@@ -440,12 +440,13 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           return { error: toolError({ error: error.message, category: "lightyear_cost_basis_review", retry: "never", mutation_occurred: false, needs_decision: run.coverage.questions }) };
         }
         const projection = planWith(opening, period), feeOf = new Map(run.rows.map(row => [row.reference, row.fee]));
+        const settlesFee = ({ resultRow: { conversion_fee } }: typeof projection.commands[number]) => !!conversion_fee?.purchase_reference && run.coverage.of(conversion_fee.purchase_reference).state !== "booked";
         if (!policy) {
-          const buys = projection.commands.filter(command => command.tradeType === "Buy" && (feeOf.get(command.reference) !== 0 || command.resultRow.purchase_fees)).length;
+          const buys = projection.commands.filter(command => command.tradeType === "Buy" && !KNOWN_CASH_EQUIVALENT_TICKERS.has(command.ticker) && (feeOf.get(command.reference) !== 0 || command.resultRow.purchase_fees)).length;
           const sales = projection.commands.some(command => command.tradeType === "Sell" && !command.at_par) || (!hasGainsFile && args.skip_tickers === undefined && factsOf("lots", run.scope).length > 0 &&
             projection.planned.some(entry => entry.kind === "result" && entry.row.type === "Sell" && entry.row.status === "skipped" && run.coverage.of(entry.row.reference).state === "open"));
           // The purchase of an exchange can be held while the exchange itself can be booked. That would settle its fee.
-          const exchanges = projection.commands.filter(({ resultRow: { conversion_fee } }) => conversion_fee?.purchase_reference && run.coverage.of(conversion_fee.purchase_reference).state !== "booked").length;
+          const exchanges = projection.commands.filter(settlesFee).length;
           if (!buys && exchanges) return askFees(`${exchanges} exchange(s) into dollars in this plan were made for one purchase and have a fee.`);
           if (buys || sales) return askFees(buys ? `${buys} purchase(s) in this plan have a fee.` : "The cost of a sale in this plan depends on how the purchase fees were treated.");
         }
@@ -477,6 +478,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         const conflict = policy && run.journals.find(journal => {
           if (journal.is_deleted || !journal.effective_date || journal.effective_date.slice(0, 10) <= run.since) return false;
           const title = journal.title ?? "";
+          if (isCashFundTitle(title)) return false;
           const prior = /^Lightyear (?:Buy: .* \[|\d{4}-\d{2} trades \(\d+\) )(efs_micro_abridged_cost|efs_fair_value)\b/.exec(title)?.[1] ??
             // Without a fee the title names no treatment, and either one gives the same entry.
             (title.startsWith("Lightyear Buy: ") && !isFeeFree(journal) ? "efs_fair_value" : undefined);
@@ -491,7 +493,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
           return { error: planErrorResult("lightyear_cost_basis_review", "The treatment of purchase fees has changed, so the gains report does not show what the books hold for each lot. Give the reconciled lots in cost_basis and omit the gains file.") };
         if (conflict && fees.source === "given") projection.warnings.push(`The choice for purchase fees is not saved, because entry ${conflict.id} was booked with the other one. Settle that with the owner before booking purchases.`);
         // A plan that the choice does not touch saves none: the owner may have been asked about something else.
-        else if (fees.periods.length && (fees.source !== "given" || projection.commands.some(command => command.reporting_method && !command.at_par && !KNOWN_CASH_EQUIVALENT_TICKERS.has(command.ticker)))) {
+        else if (fees.periods.length && (fees.source !== "given" || projection.commands.some(command => settlesFee(command) || (command.reporting_method && !command.at_par)))) {
           projection.feeMethod = fees;
           if (fees.source !== "saved") projection.facts = [...projection.facts ?? [], { ...run.scope, kind: "fee_method", periods: fees.periods }];
         }

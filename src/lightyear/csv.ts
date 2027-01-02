@@ -10,6 +10,8 @@ import { keyed } from "./movement-key.js";
 export const CASH_FUND_BY_CURRENCY = { EUR: "BRICEKSP", USD: "ICSUSSDP" } as const;
 export const KNOWN_CASH_EQUIVALENT_TICKERS = new Set<string>(Object.values(CASH_FUND_BY_CURRENCY));
 
+/** Does the title of an entry of these tools name a cash fund? That is money, also where an earlier entry put it beside the shares. */
+export const isCashFundTitle = (title: string | null | undefined) => isCashEquivalentTicker(/^Lightyear (?:Buy|Sell|Cash-Equivalent Sell): [\d.]+ (\S+)/.exec(title ?? "")?.[1] ?? "");
 export function isCashEquivalentTicker(ticker: string): boolean {
   return KNOWN_CASH_EQUIVALENT_TICKERS.has(ticker);
 }

@@ -82,7 +82,11 @@ For example, you exchange euros for $300 with a €0.90 fee and buy $200 of shar
 
 In every other case the dollar exchange fee is an expense: an exchange at another time, one before two purchases, selling dollars, or moving dollars into a cash fund. The preview shows each fee and where it goes.
 
-If your dollar cash was too small for a purchase and no exchange is in the statement, something is missing. The purchase then waits, because its exchange fee could not be added later. Dollars in the cash fund count only after they are sold. If you had enough dollars, the purchase is booked without an exchange fee.
+When the fee goes into the share's price, the title of the exchange entry ends with `tasu aktsia hinnas` and a code for the purchase. Keep it: later calculations use it to find the right purchase. Without it, and with several purchases at that moment, the sale waits.
+
+The yearly check can only ask about a dollar exchange fee in expenses, because a free exchange has no entry. Check the Lightyear statement before you correct anything.
+
+If your dollar cash was too small for a purchase and no exchange is in the statement, something is missing. The purchase then waits, because its exchange fee could not be added later. Dollars in the cash fund count only after they are sold, and interest or dividends only from the day they were paid. If nothing is missing at Lightyear, book the purchase by hand or confirm a new start after it. If you had enough dollars, the purchase is booked without an exchange fee.
 
 ## When to ask your accountant
 

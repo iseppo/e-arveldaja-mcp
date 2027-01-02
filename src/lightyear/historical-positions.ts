@@ -15,6 +15,7 @@ import { HISTORY_FROM } from "./mcp-activity.js";
 import { claimOf } from "./numbers.js";
 import { samePositions } from "./positions.js";
 import { isWholeHistory } from "./start.js";
+import { onAccount } from "./trade-planner.js";
 
 export const historicalPositionsSchema = z.object({
   investment_account: z.number().int().positive(),
@@ -144,7 +145,8 @@ export async function checkHistoricalPositions(input: Positions, context: Contex
     const history = historicalOrders(input, context), { orders, throughClose } = history;
     const replay = await openingFromHistory({ rows: [...rows], period: { from: HISTORY_FROM, to: as_of } }, [],
       { method: "fifo", reporting_method: context.fees ?? reporting_method, splits: throughClose, no_split_isins }, ecb, frozen,
-      async () => ({ journals: context.journals, isInvestment: account => context.investments.has(account) }));
+      async () => ({ journals: context.journals, isInvestment: onAccount(input.investment_account, input.investment_dimension_id),
+        isBroker: onAccount(context.scope.broker_account, context.scope.broker_dimension_id), lightyear_account: context.scope.lightyear_account }));
     const { opening, evidence } = checkedOpening(input, history, replay.lots);
     const dates = new Map(orders.map(row => [row.reference, parseLightyearDate(row.date)])), entries = replay.investmentEntries;
     for (const reference of new Set([...dates.keys(), ...entries.keys()])) {

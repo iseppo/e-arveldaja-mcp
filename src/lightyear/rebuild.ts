@@ -26,7 +26,7 @@ import type { Replay } from "./replay.js";
 import { runOver } from "./run.js";
 import { extractTrades } from "./trade-extraction.js";
 import { dollarExchanges } from "./exchange-fees.js";
-import { entriesOfPurchases, planLightyearTrades, type BookedEntries } from "./trade-planner.js";
+import { entriesOfPurchases, onAccount, planLightyearTrades, type BookedEntries } from "./trade-planner.js";
 import type { TradesProjection } from "./trade-projection.js";
 import { extractPoolConversions, usdRates } from "./trade-valuation.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
@@ -253,8 +253,9 @@ export async function simulateLightyearYear(params: SimulateParams): Promise<Sim
   // Rows never prove where the export ends: without a declared period the end is unknown, so a gap.
   const coversReplay = Boolean(params.statementPeriod) && coverageFrom <= replayFrom && coverageTo >= params.to;
 
-  const booked = params.books && { isInvestment: (account: number) => account === accounts.investment_account,
-    entries: entriesOfPurchases(params.books, trades, exchanges, await usdRates(rows, params.ecb)) };
+  const onInvestment = onAccount(accounts.investment_account, accounts.investment_dimension_id);
+  const booked = params.books && { isInvestment: onInvestment,
+    entries: entriesOfPurchases({ journals: params.books, isInvestment: onInvestment, isBroker: onAccount(accounts.broker_account, accounts.broker_dimension_id), lightyear_account: params.lightyearAccount }, trades, exchanges, await usdRates(rows, params.ecb)) };
   const { journals, reviews, warnings, replay } = await simulateLightyearBookings({
     rows, gainsRows, lightyearAccount: params.lightyearAccount, opening, accounts, period, ecb: params.ecb, chart: params.chart,
     ...(params.reportingMethod ? { reporting_method: params.reportingMethod } : {}), ...(booked ? { booked } : {}),

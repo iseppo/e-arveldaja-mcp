@@ -1,7 +1,6 @@
-import { addUtcDays } from "../date-utils.js";
 import { isCashEquivalentTicker, lightyearTimestampSeconds, parseLightyearDate, type AccountStatementRow } from "./csv.js";
 import { normalizedCurrency } from "./fx.js";
-import { LATE_INCOME_DAYS } from "./mcp-activity.js";
+import { memberHash } from "./movement-key.js";
 import { getStatementRowCashDelta } from "./statement-cash.js";
 import type { InvestmentTrade } from "./trade-extraction.js";
 import type { PoolConversion } from "./trade-valuation.js";
@@ -21,7 +20,16 @@ export interface DollarFee extends DollarExchange {
   /** Why the cost of the purchase is not known. */
   unknown?: string;
 }
-export interface DollarExchanges { linked: DollarExchange[]; unclear: Array<{ conversion: PoolConversion; why: string }> }
+export interface DollarExchanges {
+  linked: DollarExchange[];
+  unclear: Array<{ conversion: PoolConversion; why: string }>;
+  /** Each exchange with a fee, and the purchases that it can have been made for: those right after it, and the others of its day. */
+  possible: Array<{ conversion: PoolConversion; near: InvestmentTrade[]; day: InvestmentTrade[] }>;
+}
+/** The title of an exchange names the purchase whose cost has its fee, so that the entry itself proves the link later. A whole key does not fit. */
+export const shareFeeTitle = (purchase: string) => `, tasu aktsia hinnas #${memberHash(purchase)}`;
+/** The hash of that purchase. */
+export const purchaseInTitle = (title: string | null | undefined) => /, tasu aktsia hinnas #([0-9a-f]{12})$/.exec(title ?? "")?.[1];
 
 /** The order is filled in the second of its exchange or the next one. */
 export const followsAtOnce = (seconds: number) => seconds === 0 || seconds === 1;
@@ -41,10 +49,12 @@ export function dollarExchanges(trades: readonly InvestmentTrade[], conversions:
   // The direction of an exchange that cannot be read is not known either.
   const exchanges = conversions.filter(({ usd_cents, review_reason }) => usd_cents > 0 || (usd_cents === 0 && review_reason));
   const isNext = (conversion: PoolConversion, ts: number) => followsAtOnce(ts - conversion.ts);
-  const result: DollarExchanges = { linked: [], unclear: [] };
+  const result: DollarExchanges = { linked: [], unclear: [], possible: [] };
   for (const conversion of exchanges) {
     const near = buys.filter(({ ts }) => isNext(conversion, ts)), [first] = near;
-    if (!first || conversion.review_reason || conversion.fee_eur_cents <= 0) continue;
+    if (conversion.review_reason || conversion.fee_eur_cents <= 0) continue;
+    result.possible.push({ conversion, near: near.map(({ trade }) => trade), day: buys.filter(({ trade }) => trade.date === conversion.date).map(({ trade }) => trade) });
+    if (!first) continue;
     const { trade: purchase, ts } = first, gross = purchase.pool?.pool_usd_cents ?? 0;
     const why = near.length > 1 ? "more than one purchase follows it at once" : exchanges.filter(other => isNext(other, ts)).length > 1 ? "more than one exchange comes right before the purchase"
       : purchase.date !== conversion.date ? "the purchase is of the next day" : gross <= 0 ? "the amount of the purchase is not clear" : undefined;
@@ -77,8 +87,9 @@ export function usdShortfalls(rows: readonly AccountStatementRow[], start: { usd
     if (cash === undefined) { if (total === 0) cash = 0; continue; }
     cash += second.reduce((sum, row) => sum + row.cash, 0);
     if (cash >= 0) continue;
-    // Lightyear can date income after its money was used.
-    const late = usd.slice(index).filter(({ row, day: paid }) => ["Interest", "Distribution"].includes(row.type) && paid <= addUtcDays(day, LATE_INCOME_DAYS)).reduce((sum, row) => sum + row.cash, 0);
+    // Income of the same day can have an hour after its use, and the sale of the fund can be recorded a second after the order that it pays for.
+    const late = usd.slice(index).filter(row => row.cash > 0 && (["Interest", "Distribution"].includes(row.row.type) ? row.day === day : row.row.type === "Sell" && row.total === 0 && followsAtOnce(row.ts - ts)))
+      .reduce((sum, row) => sum + row.cash, 0);
     if (cash + late >= 0) continue;
     for (const { row, isShare } of second) if (isShare) short.set(row.reference, -cash);
     break;
