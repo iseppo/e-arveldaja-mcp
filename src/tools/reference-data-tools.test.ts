@@ -77,14 +77,42 @@ describe("list_account_dimensions", () => {
 describe("reference-data edit tools", () => {
   beforeEach(() => vi.clearAllMocks());
 
-  it.each([
-    ["create_invoice_series", "createInvoiceSeries", { number_prefix: "27-", number_start_value: 1, term_days: 7, is_active: true, is_default: false }, "list_invoice_series"],
-    ["create_bank_account", "createBankAccount", { account_name_est: "LHV", account_no: "EE000000000000000001" }, "list_bank_accounts"],
-  ])("%s does not report a record that e-arveldaja gave no ID for", async (tool, method, args, find) => {
-    vi.mocked(logAudit).mockClear();
-    const readonly = { ...makeReadonly(), [method]: vi.fn().mockResolvedValue({ code: 200, messages: [] }) };
-    await expect(register(readonly)[tool]!(args)).rejects.toMatchObject({ category: "mutation_indeterminate", message: expect.stringContaining(find) });
-    expect(logAudit).not.toHaveBeenCalled();
+  describe.each([
+    ["create_invoice_series", "createInvoiceSeries", "getInvoiceSeries", { number_prefix: "27-", number_start_value: 1, term_days: 7, is_active: true, is_default: false }, { number_prefix: "27-", number_start_value: 1 }, "list_invoice_series"],
+    ["create_bank_account", "createBankAccount", "getBankAccounts", { account_name_est: "LHV", account_no: "EE000000000000000001" }, { account_no: "EE00 0000 0000 0000 0001" }, "list_bank_accounts"],
+  ])("%s", (tool, method, listMethod, args, same, find) => {
+    const other = { id: 1, number_prefix: "26-", number_start_value: 1, account_no: "EE000000000000000009" };
+    const run = (answer: object, ...lists: unknown[][]) => {
+      const list = vi.fn();
+      for (const rows of lists) list.mockResolvedValueOnce(rows);
+      list.mockRejectedValue(new Error("no further read expected"));
+      const readonly = { ...makeReadonly(), [method]: vi.fn().mockResolvedValue({ code: 200, messages: [], ...answer }), [listMethod]: list };
+      return { list, done: register(readonly)[tool]!(args) };
+    };
+
+    it("does not read the list back when the answer names the ID", async () => {
+      const { list, done } = run({ created_object_id: 7 }, [other]);
+      expect(parseMcpResponse((await done).content[0].text)).toMatchObject({ action: "created", id: 7 });
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it("finds the one new matching record when the answer names no ID", async () => {
+      const { done } = run({}, [other], [other, { id: 8, ...same }]);
+      expect(parseMcpResponse((await done).content[0].text)).toMatchObject({ action: "created", id: 8 });
+      expect(logAudit).toHaveBeenCalledWith(expect.objectContaining({ action: "CREATED", entity_id: 8 }));
+    });
+
+    it.each([
+      ["nothing new is there", [[other], [other]]],
+      ["only an older matching record is there", [[{ id: 2, ...same }], [{ id: 2, ...same }]]],
+      ["two new records match", [[other], [other, { id: 8, ...same }, { id: 9, ...same }]]],
+      ["the new record is a different one", [[], [other]]],
+      ["the list cannot be read back", [[other]]],
+      ["the list could not be read before", []],
+    ] as Array<[string, unknown[][]]>)("reports an unknown outcome when %s", async (_name, lists) => {
+      await expect(run({}, ...lists).done).rejects.toMatchObject({ category: "mutation_indeterminate", message: expect.stringContaining(find) });
+      expect(logAudit).not.toHaveBeenCalled();
+    });
   });
 
   it("update_invoice_info forwards only the set fields and audits the changed keys", async () => {
