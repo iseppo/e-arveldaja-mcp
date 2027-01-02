@@ -561,6 +561,24 @@ export function legacyTruncatedCamtMarkerHint(
 /** The bank reference shape the LHV MCP adapter writes (`LHVT<accountsTransactionId>`). */
 const LHV_MCP_BANK_REFERENCE = /^LHVT\d+$/i;
 
+/**
+ * Which importer's numbering a stored bank reference belongs to. LHV MCP and CAMT
+ * number the same payment differently, so two references can only tell payments
+ * apart within one source. Without a marker, a bare `LHVT<id>` is LHV's, and a row
+ * from a statement file imported in e-arveldaja itself carries the file's id and
+ * format (live: `export_format` "XML3"). Undefined when nothing shows the source.
+ */
+export function storedBankReferenceSource(
+  transaction: Parameters<typeof storedBankReferenceLookupKey>[0] & Pick<Transaction, "transactions_files_id" | "export_format">,
+): string | undefined {
+  const metadata = extractCamtDescriptionMetadata(transaction.description);
+  const lhvShape = LHV_MCP_BANK_REFERENCE.test(normalizeOptionalReference(transaction.bank_ref_number ?? metadata.bank_ref_number) ?? "");
+  if (isTrustedCamtDescriptionMetadata(transaction, metadata)) return metadata.source ?? (lhvShape ? "lhv" : "camt");
+  if ((transaction.description ?? "").includes(CAMT_DESCRIPTION_METADATA_PREFIX)) return undefined;
+  if (lhvShape) return "lhv";
+  return transaction.transactions_files_id && transaction.export_format ? `file:${transaction.export_format}` : undefined;
+}
+
 function directBankReferenceLookupKey(transaction: Pick<Transaction, "bank_ref_number">): string | undefined {
   return bankReferenceLookupKey(transaction.bank_ref_number ?? undefined);
 }

@@ -1,4 +1,5 @@
-import type { PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
+import type { PurchaseInvoice, SaleInvoice, Transaction, TransactionDistribution } from "../types/api.js";
+import { DUPLICATE_SCAN_WINDOW_DAYS } from "../ledger-evidence/windows.js";
 import { stripSandboxMarkers } from "../sandbox-markers.js";
 import { bankTransactionDirection, signedBankTransactionDirection } from "../bank-transaction-direction.js";
 import { extractCamtDescriptionMetadata, isTrustedCamtDescriptionMetadata } from "../camt/duplicate-identity.js";
@@ -241,9 +242,20 @@ export function invoiceDirectionConflictText(kind: "sale_invoice" | "purchase_in
 }
 
 /** RIK lists an invoice's payments and credit notes but not what is left open. */
-export const PARTLY_SETTLED_NEXT_ACTION = "e-arveldaja does not report how much of the invoice is still open, so the rest cannot be confirmed against it with these tools, and a new review will not change that. "
+const PARTLY_PAID_SALE_NEXT_ACTION = "e-arveldaja does not report how much of the invoice is still open, so the rest cannot be confirmed against it with these tools, and a new review will not change that. "
   + "Keep the unconfirmed bank row: the owner checks the remaining open balance, links the payment to the invoice in the e-arveldaja web interface and confirms it there. "
   + "Confirming the row to the receivables or payables account instead leaves the invoice partly paid.";
+
+/** The rest of a EUR purchase invoice can be confirmed directly; reviewed and automatic confirms never do it. */
+export const PARTLY_SETTLED_NEXT_ACTION = "For a EUR purchase invoice, show the payment to the owner and after approval confirm the row against the invoice with confirm_transaction: "
+  + "it works out the open amount from the linked payments and refuses when they do not prove it. If it refuses, and for every other invoice, keep the unconfirmed bank row: "
+  + "the owner checks the remaining open balance, links the payment to the invoice in the e-arveldaja web interface and confirms it there. "
+  + "Confirming the row to the receivables or payables account instead leaves the invoice partly paid.";
+
+/** Shown after a further payment: what the proven open amount cannot see. */
+export const openAmountFromLinksWarning = (): string => "The invoice was already partly paid, and its open amount was worked out from the linked payments only. "
+  + "A credit, write-off or payment booked by a manual journal on the payables account is not seen: check the supplier's balance on that account. "
+  + `The same bank payment entered twice is looked for only within ${DUPLICATE_SCAN_WINDOW_DAYS} days of this row.`;
 
 /** What to do with a bank row that matches a sale credit note, by the row's stored type: only money out can be a refund. */
 export function saleCreditNoteNextAction(type: string | null | undefined): string {
@@ -268,7 +280,37 @@ export function invoiceAllocationBar(invoice: LinkedInvoiceMaterialSnapshot, ban
       };
   }
   return invoice.payment_status === "PARTIALLY_PAID" || (invoice.payment_status !== "PAID" && (invoice.transactions?.length || invoice.settlements?.length))
-    ? { reason: "the invoice already has a payment, a settlement or a credit note", nextAction: PARTLY_SETTLED_NEXT_ACTION } : undefined;
+    ? { reason: "the invoice already has a payment, a settlement or a credit note", nextAction: invoice.table === "sale_invoices" ? PARTLY_PAID_SALE_NEXT_ACTION : PARTLY_SETTLED_NEXT_ACTION } : undefined;
+}
+
+const LINK_IN_WEB = "Keep the unconfirmed bank row: the owner checks the invoice's payments and remaining open balance in the e-arveldaja web interface and links the payment there.";
+
+/** A direct confirm's refusal on a partly paid purchase invoice; `paidCents` is null when the earlier payments are not proven. */
+export function partlyPaidBar(invoice: LinkedInvoiceMaterialSnapshot, paidCents: number | null, rows: readonly TransactionDistribution[]): InvoiceAllocationBar {
+  if (paidCents === null) {
+    return { reason: "the invoice already has a payment, a settlement or a credit note, and its bank rows do not prove how much is still open", nextAction: LINK_IN_WEB };
+  }
+  const openCents = Math.round((invoice.gross_price ?? 0) * 100) - paidCents;
+  const asked = rows.reduce((sum, row) => row.related_table === invoice.table && row.related_id === invoice.id ? sum + Math.round(row.amount * 100) : sum, 0);
+  if (asked <= openCents) {
+    return {
+      reason: "the invoice's EUR totals or currency rate do not agree, or an allocated amount is not a positive number of whole cents",
+      nextAction: "Check the invoice's total, EUR total and currency rate in e-arveldaja, and the allocated amounts, before confirming again.",
+    };
+  }
+  const open = (openCents / 100).toFixed(2);
+  return {
+    reason: `the invoice already has a payment, and only ${open} EUR of it is still open`,
+    nextAction: `Check the amount against the bank statement. Allocate at most ${open} EUR to this invoice and the rest of the bank row to what it really paid.`,
+  };
+}
+
+/** The bank row looks like a payment that is already linked to the invoice. */
+export function duplicatePaymentBar(paymentId: number): InvoiceAllocationBar {
+  return {
+    reason: `it looks like the same bank payment as transaction ${paymentId}, which is already confirmed (same bank reference, or same account and amount within a few days)`,
+    nextAction: `Compare both rows with the bank statement. If the payment is there once, show both rows to the owner and delete the unconfirmed duplicate only after the owner approves. If it is there twice, keep the row: the owner links it to the invoice in the e-arveldaja web interface.`,
+  };
 }
 
 /** A deterministic refusal BEFORE register; a prior own client write may remain. */

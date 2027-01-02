@@ -4,6 +4,8 @@ export interface ApiResponse {
   code: number;
   created_object_id?: number;
   messages: string[];
+  /** Added by this client, never by the API. */
+  warnings?: string[];
 }
 
 export interface PaginatedResponse<T> {
@@ -172,6 +174,10 @@ export interface TransactionItem {
   item_type?: string | null;
   item_date?: string | null;
   item_sum?: number | null;
+  /** The linked invoice's currency; `amount` itself is in the transaction's currency. */
+  item_currency?: string | null;
+  item_subtype?: string | null;
+  is_deleted?: boolean;
   journals_title?: string | null;
 }
 

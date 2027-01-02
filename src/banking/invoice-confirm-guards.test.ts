@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cache } from "../api/base-resource.js";
+import { withSignedCamtMarker } from "../__fixtures__/camt-marker.js";
 import { FakeRikLedger } from "../__fixtures__/fake-rik-ledger.js";
 import { parseToolPayload } from "../__fixtures__/mcp-response.js";
 import { createTestRuntimeSafetyContext } from "../__fixtures__/runtime-safety.js";
@@ -223,14 +224,14 @@ describe("storedTypeReversesInvoice", () => {
 });
 
 describe("the rest of a partly settled invoice (RC2) and a credit invoice (RC6)", () => {
-  it("says the invoice already has a payment and names the e-arveldaja route", async () => {
+  it("says how much of a partly paid invoice is still open", async () => {
     const w = world();
     const invoice = await w.purchase("P-100", 100);
     expect((await w.confirm(await w.row(40), [purchaseRow(invoice, 40)])).isError).toBe(false);
-    const rest = await w.row(60);
-    const { payload } = await w.confirm(rest, [purchaseRow(invoice, 60)]);
+    const rest = await w.row(60.01);
+    const { payload } = await w.confirm(rest, [purchaseRow(invoice, 60.01)]);
     expect(payload).toMatchObject({ changed_fields: ["open_balance_unproven"], mutation_occurred: false,
-      error: expect.stringMatching(/already has a payment/), next_action: expect.stringMatching(/e-arveldaja web/) });
+      error: expect.stringMatching(/already has a payment, and only 60\.00 EUR/), next_action: expect.stringMatching(/at most 60\.00 EUR/) });
     expect(payload.error).not.toMatch(/fresh review/);
   });
 
@@ -257,6 +258,265 @@ describe("the rest of a partly settled invoice (RC2) and a credit invoice (RC6)"
     expect(payload).toMatchObject({ changed_fields: ["open_balance_unproven"], mutation_occurred: false,
       error: expect.stringMatching(/credit invoice/), next_action: expect.stringMatching(/e-arveldaja web/) });
     expect(payload.next_action).not.toMatch(/exceeds/);
+  });
+});
+
+describe("a further payment on a partly paid purchase invoice", () => {
+  /** The shape of a live GET /transactions/{id} item (697 saved reads): no currency or rate, but the linked invoice's. */
+  const LIVE_ITEM_KEYS = ["accounts_dimensions_id", "accounts_id", "amount", "base_amount", "client_name", "clients_id", "id", "is_deleted",
+    "item_currency", "item_date", "item_number", "item_subtype", "item_sum", "item_type", "journals_title", "relation_id", "relation_table"];
+  const liveShape = (row: Json): Json => ({ ...row,
+    items: (row.items as Json[] | undefined)?.map(item => Object.fromEntries(LIVE_ITEM_KEYS.map(key => [key, item[key] ?? null]))) });
+
+  /** An imported row's description; the bank reference is only in its marker. */
+  const marked = (amount: number, date: string, reference = "REF-1") => withSignedCamtMarker({ type: "C", amount, date, cl_currencies_id: "EUR",
+    bank_account_name: CLIENT, description: "Payment" }, "DBIT", reference).description!;
+
+  /** An invoice of 100 EUR with 40 EUR paid, read in the live shapes; `answer` changes what the API then returns for a path. */
+  async function partlyPaid(kind: "sale" | "purchase" = "purchase") {
+    const w = world();
+    const sale = kind === "sale";
+    const invoice = sale ? await w.sale(100) : await w.purchase("P-1", 100);
+    let day = 10;
+    const pay = (amount: number, extra: Json = {}) => w.row(amount, { type: sale ? "D" : "C", date: `2026-03-${++day}`, ...extra });
+    const link = (amount: number) => [sale ? saleRow(invoice, amount) : purchaseRow(invoice, amount)];
+    const first = await pay(40, sale ? {} : { description: marked(40, "2026-03-11") });
+    expect((await w.confirm(first, link(40))).isError).toBe(false);
+    const client = w.ledger.client;
+    const get = client.get.bind(client);
+    const changes = new Map<string, (row: Json) => unknown>();
+    const reads: string[] = [];
+    vi.spyOn(client, "get").mockImplementation((async (path: string, ...rest: unknown[]) => {
+      reads.push(path);
+      const row = structuredClone(await (get as (...args: unknown[]) => Promise<Json>)(path, ...rest));
+      const live = /^\/transactions\/\d+$/.test(path) ? liveShape(row) : row;
+      return changes.has(path) ? changes.get(path)!(live) : live;
+    }) as never);
+    const answer = (path: string, change: (row: Json) => unknown) => { changes.set(path, change); };
+    const patch = vi.spyOn(client, "patch");
+    return { w, invoice, first, pay, link, answer, reads, patch, invoicePath: `/${kind}_invoices/${invoice}` };
+  }
+  const registered = (p: Awaited<ReturnType<typeof partlyPaid>>) => p.patch.mock.calls.filter(([path]) => String(path).endsWith("/register")).length;
+  const refused = { changed_fields: ["open_balance_unproven"], mutation_occurred: false };
+
+  it("books the second and the last payment to the cent", async () => {
+    const { w, pay, link, invoice } = await partlyPaid();
+    expect((await w.confirm(await pay(25.55), link(25.55))).isError).toBe(false);
+    expect((await w.confirm(await pay(34.46), link(34.46))).payload).toMatchObject(refused);
+    expect((await w.confirm(await pay(34.45), link(34.45))).isError).toBe(false);
+    expect((await w.api.purchaseInvoices.get(invoice)).payment_status).toBe("PAID");
+    expect((await w.confirm(await pay(0.01), link(0.01))).payload).toMatchObject(refused);
+  });
+
+  it("reads the invoice again after the earlier payments", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(60);
+    p.reads.length = 0;
+    expect((await p.w.confirm(next, p.link(60))).isError).toBe(false);
+    expect(p.reads.lastIndexOf(p.invoicePath)).toBeGreaterThan(p.reads.lastIndexOf(`/transactions/${p.first}`));
+  });
+
+  // Receipts stored before RIK's fix still read "C"; new ones read "D". Neither shows a write-off.
+  it.each(["D", "C"])("keeps a partly paid sale invoice refused for a new \"D\" receipt when the earlier one reads %s", async type => {
+    const p = await partlyPaid("sale");
+    p.answer(`/transactions/${p.first}`, row => ({ ...row, type }));
+    const next = await p.pay(10);
+    expect((await p.w.api.transactions.get(next)).type).toBe("D");
+    const { payload } = await p.w.confirm(next, p.link(10));
+    expect(payload).toMatchObject({ ...refused, next_action: expect.stringMatching(/e-arveldaja web/) });
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("counts only its own share of an earlier row that paid two invoices", async () => {
+    const p = await partlyPaid();
+    const other = await p.w.purchase("P-2", 30);
+    expect((await p.w.confirm(await p.pay(55), [...p.link(25), purchaseRow(other, 30)])).isError).toBe(false);
+    expect((await p.w.confirm(await p.pay(35.01), p.link(35.01))).payload).toMatchObject(refused);
+    expect((await p.w.confirm(await p.pay(35), p.link(35))).isError).toBe(false);
+  });
+
+  it.each([
+    ["the same account, date and amount", { date: "2026-03-11" }],
+    ["the same account and amount, dated a day later", { date: "2026-03-12" }],
+    ["the same account and amount, dated a week later", { date: "2026-03-18" }],
+    ["the same bank reference", { amount: 30, date: "2026-03-12", description: marked(30, "2026-03-12") }],
+  ] as [string, Json][])("refuses a second import of a linked payment with %s", async (_label, extra) => {
+    const p = await partlyPaid();
+    const amount = Number(extra.amount ?? 40);
+    const { payload } = await p.w.confirm(await p.pay(amount, extra), p.link(amount));
+    expect(payload).toMatchObject({ changed_fields: ["possible_duplicate_payment"], mutation_occurred: false,
+      error: expect.stringContaining(`transaction ${p.first}`), next_action: expect.stringMatching(/delete the unconfirmed duplicate only after the owner approves/) });
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("knows a raw bank reference again in a hashed import marker", async () => {
+    const p = await partlyPaid();
+    const long = "L".repeat(300);
+    p.answer(`/transactions/${p.first}`, row => ({ ...row, bank_ref_number: long }));
+    const description = marked(30, "2026-03-20", long);
+    expect(description).toContain("brh=sha256:");
+    const { payload } = await p.w.confirm(await p.pay(30, { date: "2026-03-20", description }), p.link(30));
+    expect(payload).toMatchObject({ changed_fields: ["possible_duplicate_payment"], mutation_occurred: false });
+  });
+
+  it("accepts an equal payment a day later when the bank references differ, and says what the open amount cannot see", async () => {
+    const p = await partlyPaid();
+    const { isError, payload } = await p.w.confirm(await p.pay(40, { date: "2026-03-12", description: marked(40, "2026-03-12", "REF-2") }), p.link(40));
+    expect(isError).toBe(false);
+    expect(payload.warnings).toEqual(expect.arrayContaining([expect.stringMatching(/linked payments only.*within 7 days/)]));
+  });
+
+  it.each([["the same reference", "REF-60"], ["no reference", undefined]])("refuses a payment already booked straight to the payables account, with %s", async (_label, reference) => {
+    const p = await partlyPaid();
+    const extra = { date: "2026-03-16", ...(reference ? { description: marked(60, "2026-03-16", reference) } : {}) };
+    const booked = await p.pay(60, { ...extra, clients_id: 8 });
+    expect((await p.w.confirm(booked, [{ related_table: "accounts", related_id: 2310, amount: 60 }])).isError).toBe(false);
+    p.patch.mockClear();
+    const { payload } = await p.w.confirm(await p.pay(60, extra), p.link(60));
+    expect(payload).toMatchObject({ changed_fields: ["possible_duplicate_payment"], error: expect.stringContaining(`transaction ${booked}`) });
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("accepts an equal payment beside one on another invoice only when references from one source differ", async () => {
+    const p = await partlyPaid();
+    const other = await p.w.purchase("P-2", 10);
+    const extra = (reference?: string) => ({ date: "2026-03-16", ...(reference ? { description: marked(10, "2026-03-16", reference) } : {}) });
+    const paidOther = await p.pay(10, extra("REF-10"));
+    expect((await p.w.confirm(paidOther, [purchaseRow(other, 10)])).isError).toBe(false);
+    for (const reference of ["REF-10", undefined]) {
+      expect((await p.w.confirm(await p.pay(10, extra(reference)), p.link(10))).payload).toMatchObject({
+        changed_fields: ["possible_duplicate_payment"], error: expect.stringContaining(`transaction ${paidOther}`) });
+    }
+    expect((await p.w.confirm(await p.pay(10, extra("REF-11")), p.link(10))).isError).toBe(false);
+  });
+
+  const file = { transactions_files_id: 5, export_format: "XML3" };
+  it.each([
+    ["a bare LHV one and a CAMT one", { bank_ref_number: "LHVT12345" }, undefined, false],
+    ["two bare LHV ones", { bank_ref_number: "LHVT12345" }, { bank_ref_number: "LHVT12346" }, true],
+    ["two of unknown source", { bank_ref_number: "X-1" }, { bank_ref_number: "X-2" }, false],
+    ["two from e-arveldaja's own file import", { ...file, bank_ref_number: "X-1" }, { ...file, bank_ref_number: "X-2" }, true],
+    ["one from its file import and a CAMT one", { ...file, bank_ref_number: "X-1" }, undefined, false],
+  ] as [string, Json, Json | undefined, boolean][])("compares references only within one source: %s", async (_label, first, second, accepted) => {
+    const p = await partlyPaid();
+    const date = "2026-03-11";
+    const next = await p.pay(40, { date, ...(second ? {} : { description: marked(40, date, "REF-2") }) });
+    p.answer(`/transactions/${p.first}`, row => ({ ...row, description: "Payment", ...first }));
+    if (second) p.answer(`/transactions/${next}`, row => ({ ...row, ...second }));
+    const { isError, payload } = await p.w.confirm(next, p.link(40));
+    expect(isError).toBe(!accepted);
+    if (!accepted) expect(payload).toMatchObject({ changed_fields: ["possible_duplicate_payment"], mutation_occurred: false });
+  });
+
+  it("refuses when the list of rows misses a payment it must contain", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer("/transactions", page => ({ ...page, items: [], total_items: 0 }));
+    expect((await p.w.confirm(next, p.link(10))).payload).toMatchObject({ changed_fields: ["material_read_unavailable"], mutation_occurred: false });
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the account's other rows cannot be read", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer("/transactions", () => { throw new Error("read failed"); });
+    expect((await p.w.confirm(next, p.link(10))).payload).toMatchObject({ changed_fields: ["material_read_unavailable"], mutation_occurred: false });
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("does not blame the open amount when the invoice's EUR totals disagree", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer(p.invoicePath, row => ({ ...row, base_gross_price: 99 }));
+    const { payload } = await p.w.confirm(next, p.link(10));
+    expect(payload).toMatchObject({ ...refused, error: expect.stringMatching(/EUR totals or currency rate/) });
+  });
+
+  it("reports an unreadable earlier payment before any client update", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer(`/transactions/${p.first}`, () => { throw new Error("read failed"); });
+    for (const extra of [{}, { clients_id: 8 }]) {
+      expect((await p.w.confirm(next, p.link(10), extra)).payload).toMatchObject({ changed_fields: ["material_read_unavailable"], mutation_occurred: false });
+    }
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  const item = (change: Json) => (row: Json) => ({ ...row, items: (row.items as Json[]).map(line => ({ ...line, ...change })) });
+  it.each([
+    ["void", row => ({ ...row, status: "VOID" })],
+    ["back to draft", row => ({ ...row, status: "PROJECT" })],
+    ["deleted", row => ({ ...row, is_deleted: true })],
+    ["another row", row => ({ ...row, id: 999 })],
+    ["without distributions", row => ({ ...row, items: undefined })],
+    ["money in", row => ({ ...row, type: "D" })],
+    ["in a foreign currency", row => ({ ...row, cl_currencies_id: "USD" })],
+    ["with a deleted distribution", item({ is_deleted: true })],
+    ["linked to a foreign-currency invoice", item({ item_currency: "USD" })],
+    ["linked to an invoice with another total", item({ item_sum: 90 })],
+    ["with a negative distribution", item({ amount: -40, base_amount: -40 })],
+    ["with an incomplete distribution", item({ amount: 30, base_amount: 30 })],
+    ["with a differing EUR base", item({ base_amount: 30 })],
+    ["naming another invoice", item({ relation_id: 999 })],
+  ] satisfies [string, (row: Json) => unknown][])("refuses when the linked bank row is %s", async (_label, change) => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer(`/transactions/${p.first}`, change);
+    const { payload } = await p.w.confirm(next, p.link(10));
+    expect(payload).toMatchObject({ ...refused, error: expect.stringMatching(/do not prove how much/) });
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a settlement", { settlements: [5] }],
+    ["an unreported settlement list", { settlements: undefined }],
+    ["a credit note", { credit_invoices: [5] }],
+    ["a status that says unpaid", { payment_status: "" }],
+    ["a status that says paid", { payment_status: "PAID" }],
+    ["no linked payment", { transactions: [] }],
+    ["a cash payment", { paid_in_cash: true }],
+    ["a foreign currency", { cl_currencies_id: "USD", currency_rate: 1 }],
+  ] as [string, Json][])("refuses an invoice with %s", async (_label, change) => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer(p.invoicePath, row => ({ ...row, ...change }));
+    expect((await p.w.confirm(next, p.link(10))).payload).toMatchObject(refused);
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("refuses a new payment in a foreign currency", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(10);
+    p.answer(`/transactions/${next}`, row => ({ ...row, cl_currencies_id: "USD", currency_rate: 1, base_amount: 10 }));
+    expect((await p.w.confirm(next, p.link(10))).payload).toMatchObject(refused);
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("refuses when another payment lands between the first check and registration", async () => {
+    const p = await partlyPaid();
+    const next = await p.pay(60);
+    let reads = 0;
+    p.answer(p.invoicePath, row => ++reads === 1 ? row : { ...row, transactions: [...(row.transactions as number[]), 999] });
+    expect((await p.w.confirm(next, p.link(60))).isError).toBe(true);
+    expect(reads).toBe(2);
+    expect(p.patch).not.toHaveBeenCalled();
+  });
+
+  it("lets only one of two payments confirmed at once take the open amount", async () => {
+    const p = await partlyPaid();
+    const rows = [await p.pay(60), await p.pay(60)];
+    const results = await Promise.all(rows.map(id => p.w.confirm(id, p.link(60))));
+    expect(results.map(result => result.isError).sort()).toEqual([false, true]);
+    expect(results.find(result => result.isError)!.payload).toMatchObject(refused);
+    expect(registered(p)).toBe(1);
+  });
+
+  it("does not deadlock when two rows name the same invoices in opposite order", async () => {
+    const p = await partlyPaid();
+    const other = await p.w.purchase("P-2", 50);
+    const [a, b] = [await p.pay(30), await p.pay(45)];
+    const results = await Promise.all([p.w.confirm(a, [...p.link(20), purchaseRow(other, 10)]), p.w.confirm(b, [purchaseRow(other, 20), ...p.link(25)])]);
+    expect(results.map(result => result.isError)).toEqual([false, false]);
   });
 });
 

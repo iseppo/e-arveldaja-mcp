@@ -76,7 +76,7 @@ import {
   type DuplicatePostingSuspect,
   renderDuplicatePostingSuspects,
 } from "../../bank-posting-duplicate-guard.js";
-import type { Journal, BankAccount, Transaction } from "../../types/api.js";
+import type { ApiResponse, Journal, BankAccount, Transaction } from "../../types/api.js";
 import { rateLimitBatchStop, type ApiContext, type RateLimitBatchStop } from "./shared.js";
 import { ProtectedEquityDistributionError, evaluateJournalRemoval, withEquityLock } from "../../equity-journal-policy.js";
 import { SalaryPaymentRefusedError, salaryBankConfirmCheck, salaryDeleteCheck } from "../../banking/salary-payment-guard.js";
@@ -1206,7 +1206,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
     const hadInvoiceDistribution = dist?.some(d =>
       (d.related_table === "sale_invoices" || d.related_table === "purchase_invoices") && !!d.related_id) ?? false;
     let ledgerCheck: ReceiptLedgerCheckResult | undefined;
-    const warnings: string[] = [...interAccountWarnings, ...equityWarnings];
+    const warnings: string[] = [...interAccountWarnings, ...equityWarnings, ...((result as ApiResponse | undefined)?.warnings ?? [])];
     if (hadInvoiceDistribution || reassign_client_to_invoice === true) {
       try {
         if (reassign_client_to_invoice === true) {
