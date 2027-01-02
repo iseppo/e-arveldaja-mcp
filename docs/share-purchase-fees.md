@@ -54,7 +54,7 @@ Entries you made yourself are not judged. If your report keeps shares at cost, t
 2. **Recalculate the previous year's figures in the new report** as if the other method had been used then too. Effects from even earlier years go into that year's opening retained earnings. Give the reason and the amounts in the notes.
 3. **If the previous year cannot be measured reliably,** apply the new method from the start of the reporting year and explain why.
 
-Purchases you have already booked at cost during that year need no rebooking, provided the shares are valued at market price at year-end. The total profit is the same. Only its split between fees and value changes differs.
+Purchases you have already booked at cost during that year need no rebooking, provided the shares are valued at market price at year-end. The total profit is the same. Only its split between fees and value changes differs. The yearly check still reports these purchases as a mismatch, because their entries stay at cost. You can accept that once the shares are at market value at year-end.
 
 **From fair value to cost.** This happens when a micro-enterprise starts filing the micro-enterprise abridged report. The steps are the same in the other direction: on the first day of the financial year, the book value goes back to cost including purchase fees, less any impairment, against retained earnings.
 

@@ -181,7 +181,7 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
       throw new CostBasisError("A single cost method must agree with the saved method throughout the year. Review the method periods.");
   }
   const comparison = await openingCoverage({ api, scope, rows, journals: ledger, reading: { rows, from, through: to },
-    chart, dimensions, fresh: true, ecb: deps.ecb });
+    chart, dimensions, fresh: true, ecb: deps.ecb, investment_account: resolved.investment_account });
   if (comparison.evidence.unread.length || comparison.coverage.issue || comparison.coverage.accountConflict || openWrites(ledger, coveredAccounts(chart)).open.length)
     throw new CostBasisError("Ledger comparison incomplete. Resolve unreadable journals, unfinished writes and coverage issues first.");
   const allocation = checkedAllocation(start, reading, { ...options, accounts: resolved }, ledger, comparison);

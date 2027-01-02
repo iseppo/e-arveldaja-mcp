@@ -200,13 +200,15 @@ export function shareMethodCheck({ reportType, standard, period: { from, to }, a
     return !moved.some(journal => journal.effective_date >= from && isOwn(journal)) && moved.some(journal => !isOwn(journal) &&
       journal.postings!.some(p => !p.is_deleted && p.accounts_id !== id && !["Tulud", "Kulud"].includes(chart.get(p.accounts_id)?.account_type_est ?? "")));
   };
+  const unsure = new Set<AccountScope>();
   const live = saved.filter(({ scope }) => [...new Set([...reviewed(scope), ...ever.filter(entry => entry.moved.some(isAt(scope))).flatMap(entry => entry.accounts)])].filter(id => present.includes(id))
-    .filter(id => { const mixed = isMixed(scope, id); if (mixed) ours.delete(id); return !mixed; }).length);
+    .filter(id => { const mixed = isMixed(scope, id); if (mixed) { ours.delete(id); unsure.add(scope); } return !mixed; }).length);
   const others = present.filter(id => !ours.has(id));
   const inMonths = entries.filter(entry => entry.unexplained), unexplained = inMonths.reduce((sum, entry) => sum + entry.unexplained!, 0);
   // Entries that show neither a method nor a fee decide nothing.
   const isOpen = !saved.length && entries.length > 0 && !entries.some(entry => entry.at_cost || entry.at_fair || entry.fee !== 0) && facts !== null;
 
+  const chosen = (row: typeof saved[number]) => `Lightyeari kontol ${row.lightyear_account} on ${day(row.from)}–${day(row.to)} valitud ${METHOD_ET[row.reporting_method]}.`;
   const conflicts: string[] = [], questions: string[] = [];
   if (standard === "other") questions.push("Aktsiate arvestus. Ettevõte ei koosta aruannet Eesti finantsaruandluse standardi järgi, seega RTJ 1 ja RTJ 3 põhjal järeldust ei tehta. Kontrolli koos raamatupidajaga, mida kasutatav standard aktsiate ja ostutasude kohta nõuab.");
   else if (!edition) questions.push("Aktsiate arvestus. Majandusaasta algas enne 01.01.2024, seega järeldust ei tehta. Kontrolli, millised RTJ 1 ja RTJ 3 reeglid sel aastal kehtisid.");
@@ -220,7 +222,7 @@ export function shareMethodCheck({ reportType, standard, period: { from, to }, a
       isMicro ? "Mikroettevõtja lühendatud aruandes on aktsiad soetusmaksumuses ja ostutasu aktsia hinnas. Õiglast väärtust kasutada ei tohi, ka mitte noteeritud aktsiatel (RTJ 1 p 7)."
         : "Väikeettevõtja lühendatud ja täismahus aruandes on noteeritud aktsiad õiglases väärtuses, ostutasu on kulu ja aasta lõpus viiakse väärtus turuhinnale (RTJ 3 p 11, 14, 33).",
       ...(new Set(live.map(row => row.reporting_method)).size > 1 ? ["Aasta jooksul on kasutatud kaht meetodit."] : []),
-      ...against.map(row => `Lightyeari kontol ${row.lightyear_account} on ${day(row.from)}–${day(row.to)} valitud ${METHOD_ET[row.reporting_method]}.`),
+      ...against.map(chosen),
       ...(isMicro && fair.length ? [`Õiglases väärtuses on ${fair.length} ${fair.length > 1 ? "ostukannet" : "ostukanne"}.`] : []),
       ...(!wrong.length || (isMicro && !expensed.length) ? [] : isMicro ? [`Ostutasu on kuludes ${expensed.length} ostukandes: ${[
         ...(fees.order ? [`tellimuse tasud ${euros(fees.order)}`] : []), ...(fees.exchange ? [`valuutavahetuse tasud ${euros(fees.exchange)}`] : []),
@@ -234,7 +236,7 @@ export function shareMethodCheck({ reportType, standard, period: { from, to }, a
     if (facts === null) questions.push("Aktsiate arvestus. Salvestatud ostutasu valikut ei saanud lugeda. Kontrolli, kas aktsiad on soetusmaksumuses või õiglases väärtuses.");
     const asked = isOpen ? present : others;
     if (asked.length) questions.push(`Aktsiate arvestus. Kontol ${asked.join(", ")} on aktsiaid või muid investeeringuid, mille arvestusviisi Lightyeari kirjed selle aasta kohta ei näita. ` +
-      "Kas need on soetusmaksumuses või õiglases väärtuses ja kuhu on kirjendatud ostutasud?");
+      "Kas need on soetusmaksumuses või õiglases väärtuses ja kuhu on kirjendatud ostutasud?" + saved.filter(({ scope }) => unsure.has(scope)).map(row => ` ${chosen(row)} Kas see kehtib ka nende kohta?`).join(""));
     if (dollars?.tied.count) questions.push(`Aktsiate arvestus. Dollarite ostmise vahetustasu on kuludes ${euros(dollars.tied.cents)}, kuigi kohe pärast vahetust osteti aktsiaid: kanded ${list(dollars.ids)}. ` +
       "Kas vahetus tehti selle ostu jaoks? Siis kuulub tasu aktsia hinda. Tasuta vahetustel kannet ei ole, seega kontrolli Lightyeari väljavõttelt, kas samal ajal oli veel mõni vahetus.");
     if (isMicro && !isOpen) {
