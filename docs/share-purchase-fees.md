@@ -40,11 +40,27 @@ If you sell part of a holding at cost, the same share of the fee leaves with it.
 
 - **An earlier mistake does not set your method.** Use the method that matches your report.
 - Material errors from earlier years are corrected retrospectively. Small amounts may be immaterial, but that is for you and your accountant to decide.
-- Moving to another type of report can change the method. A change of method is normally applied retrospectively too, not just from a convenient date.
+- Moving to another type of report can change the method. See the next section.
 
 The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit. If your shares are kept at cost, this includes the fee for a dollar exchange that was made for one purchase but is in expenses. Other dollar exchange fees are shown separately and are not a mismatch. If an entry does not show whether the exchange was made for one purchase, the check says so. An expense inside a monthly entry at cost is shown for information only, because that entry cannot show what the expense was for.
 
 Entries you made yourself are not judged. If your report keeps shares at cost, the check asks about those that raise the value of shares together with income, or that book an expense beside the shares. A company that reports under another standard, such as IFRS, gets no conclusion.
+
+## Moving to the other method
+
+**From cost to fair value.** A company loses micro-enterprise status when it is over the limits on a second reporting date in a row. The fuller report for that year keeps listed shares at fair value from the first day of that financial year. The report you have already filed for the year before is not redone.
+
+1. **Make one entry on the first day of that financial year.** Move the difference between the market value and the book value at the end of the previous year between investments and retained earnings. If the market value was higher, debit investments and credit retained earnings. This does not affect the profit for the year.
+2. **Recalculate the previous year's figures in the new report** as if the other method had been used then too. Effects from even earlier years go into that year's opening retained earnings. Give the reason and the amounts in the notes.
+3. **If the previous year cannot be measured reliably,** apply the new method from the start of the reporting year and explain why.
+
+Purchases you have already booked at cost during that year need no rebooking, provided the shares are valued at market price at year-end. The total profit is the same. Only its split between fees and value changes differs.
+
+**From fair value to cost.** This happens when a micro-enterprise starts filing the micro-enterprise abridged report. The steps are the same in the other direction: on the first day of the financial year, the book value goes back to cost including purchase fees, less any impairment, against retained earnings.
+
+**What the tools do.** `reporting_method_change` changes only where purchase fees go from a given day. You get a warning if that day is not the first day of a financial year, because one annual report uses one method for the whole year. A later day is right only when it corrects how small fees were booked and you have agreed to it. The tools do not calculate this move yet: take market values from your broker's report, and have the entry made only after you have approved it.
+
+The rules are in the Accounting Act, § 22 (2), and RTJ 1, points 69–73. They do not name this particular move, so confirm it with your accountant when the amounts are material.
 
 ## Currency exchange fee when buying foreign shares
 

@@ -213,6 +213,7 @@ export function shareMethodCheck({ reportType, standard, period: { from, to }, a
       ...(dollars?.tied.count ? [`Ühe ostu jaoks tehtud dollarivahetuse tasu on kuludes ${dollars.tied.count} kandes, kokku ${euros(dollars.tied.cents)}.`] : []),
       ...(listed.length ? [`Vaata üle kanded ${listed.slice(0, LISTED).join(", ")}${listed.length > LISTED ? ` ja veel ${listed.length - LISTED}` : ""}.`] : []),
       isMicro ? "Mikroettevõtja võib esitada ka väikeettevõtja lühendatud aruande, siis kehtib õiglane väärtus." : "Noteerimata aktsiad, mille väärtust ei saa usaldusväärselt mõõta, jäävad soetusmaksumusse.",
+      ...(isMicro ? [] : ["Kuidas soetusmaksumuselt õiglasele väärtusele üle minna, on juhendi docs/share-purchase-fees.md osas „Moving to the other method”."]),
       "Kas summa on oluline ja mida parandada, otsustavad omanik ja raamatupidaja (RTJ 1 p 80–85). Ühtegi kannet ei muudetud.",
     ].join(" "));
     if (facts === null) questions.push("Aktsiate arvestus. Salvestatud ostutasu valikut ei saanud lugeda. Kontrolli, kas aktsiad on soetusmaksumuses või õiglases väärtuses.");

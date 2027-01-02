@@ -43,7 +43,7 @@ import { planLightyearTrades, type LightyearTradesPlanInput } from "../lightyear
 import type { TradeResultRow } from "../lightyear/trade-projection.js";
 import { tradesFingerprint, tradesReviewCommands } from "../lightyear/trade-review.js";
 import { gainsAccountConflict, gainsMethodFromFileName } from "../lightyear/file-names.js";
-import { resolveFinancialYearContaining } from "./annual-report.js";
+import { financialYearContaining, resolveFinancialYearContaining } from "./annual-report.js";
 import { executeLightyearJournals, executionNotes } from "./lightyear-executor.js";
 import { pendingDrafts, renderTradesPayload } from "./lightyear-payloads.js";
 import { buildLightyearExecutionPlanInput, LIGHTYEAR_TRADE_CREATE_CATEGORY, LIGHTYEAR_TRADES_PLAN_DOMAIN, lightyearTradeCommandId } from "./lightyear-plan.js";
@@ -494,6 +494,11 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         else if (fees.periods.length && (fees.source !== "given" || projection.commands.some(command => command.reporting_method && !command.at_par && !KNOWN_CASH_EQUIVALENT_TICKERS.has(command.ticker)))) {
           projection.feeMethod = fees;
           if (fees.source !== "saved") projection.facts = [...projection.facts ?? [], { ...run.scope, kind: "fee_method", periods: fees.periods }];
+        }
+        if (reporting_method_change) {
+          const { first_day } = reporting_method_change, year = financialYearContaining(chart, [...run.journals], first_day, true)?.period;
+          if (year && year.from !== first_day) projection.warnings.push(`The treatment of purchase fees would change on ${first_day}, inside the financial year ${year.from} to ${year.to}${year.source === "calendar" ? " (the calendar year is assumed)" : ""}. ` +
+            "One annual report uses one method for the whole year, so a change of method starts on the first day of a financial year. A later day is right only when it corrects how small fees were booked and the owner has agreed.");
         }
         const shown = new Set(projection.planned.flatMap(entry => entry.kind === "command" ? [entry.command.reference, entry.command.conversion_reference ?? ""] : [entry.row.reference]));
         projection.warnings.push(...month ? source.notes : readingNotes(run, source, source.rows), ...unknownTypesWarning(source.rows), ...stillOpen(run, projection.replay, shown));

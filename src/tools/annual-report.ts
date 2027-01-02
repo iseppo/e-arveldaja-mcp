@@ -493,7 +493,11 @@ export function openBooksStart(accounts: Account[], journals: Journal[], monthSt
  */
 export async function resolveFinancialYearContaining(api: ApiContext, date: string, read: { fresh?: boolean; reportOnly?: boolean } = { reportOnly: true }): Promise<{ year: number; period: FinancialPeriod; unreadable_close?: Journal } | undefined> {
   const [accounts, { journals }] = await Promise.all([api.readonly.getAccounts(), loadJournalsWithOpeningBalance(api, read)]);
-  const ids = resolveCloseAccounts(accounts, undefined, read.reportOnly);
+  return financialYearContaining(accounts, journals, date, read.reportOnly);
+}
+/** The same over journals that are already read. */
+export function financialYearContaining(accounts: Account[], journals: Journal[], date: string, reportOnly?: boolean) {
+  const ids = resolveCloseAccounts(accounts, undefined, reportOnly);
   const [unreadable] = unreadableCloses(journals, ids);
   const calendarYear = Number(date.slice(0, 4));
   for (const year of [calendarYear, calendarYear + 1]) {

@@ -198,6 +198,19 @@ describe("a change of the choice", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
+  it("warns when it starts inside a financial year, and only then", async () => {
+    const closing = (from: string, to: string, effective_date: string) => ({ id: 800, title: `Tulemus (periood: ${from}-${to})`, document_number: "", effective_date, operation_type: "YEAR_CLOSING", registered: true, cl_currencies_id: "EUR",
+      postings: [line(9000, "D", 1), line(2970, "C", 1)] });
+    for (const [first_day, closes, isInside] of [["2026-07-01", false, true], ["2026-01-02", false, true], ["2026-01-01", false, false], ["2026-07-01", true, false], ["2026-08-01", true, true]] as const) {
+      const env = tool();
+      if (closes) env.ledger.set(800, closing("01.07.2025", "30.06.2026", "2026-06-30") as never);
+      load(buy("2026-08-10"));
+      const { payload } = await env.run({ reporting_method: micro, reporting_method_change: change(first_day) });
+      expect(payload.created, JSON.stringify(payload)).toBe(1);
+      expect((payload.warnings ?? []).some(warning => /One annual report uses one method/.test(warning)), `${first_day} ${closes}`).toBe(isInside);
+    }
+  });
+
   it("covers entries that were booked before the choice was saved", async () => {
     const env = await booked();
     // As an earlier version left it: booked, but nothing remembered.

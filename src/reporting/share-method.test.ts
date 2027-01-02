@@ -134,7 +134,7 @@ describe("the share method against the annual report", () => {
   it("finds cost under a fuller report", () => {
     const result = check("small", saved({ method: micro, from: "2026-01-01" }), [atCost(1), expensed(2)])!;
     expect(result).toMatchObject({ status: "conflict", purchases: { journal_ids: [1] } });
-    expect(result.attention.join(" ")).toMatch(/RTJ 3 p 11, 14, 33.*soetusmaksumus.*Noteerimata/);
+    expect(result.attention.join(" ")).toMatch(/RTJ 3 p 11, 14, 33.*soetusmaksumus.*Noteerimata.*Moving to the other method/);
   });
 
   it("asks for the report type, for shares without a Lightyear record and for a method that cannot be read", () => {
