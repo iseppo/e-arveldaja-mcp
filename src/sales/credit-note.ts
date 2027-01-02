@@ -2,7 +2,8 @@ import { decodeInvoiceStatusCritical } from "../api/critical-codecs.js";
 import { isSaleCreditNote, saleInvoiceTypeKey } from "../money.js";
 import { totalWithAbsoluteDiscount, type ApiContext } from "../tools/crud/shared.js";
 import type { SaleInvoice, SaleInvoiceItem } from "../types/api.js";
-import { hasInvoiceNumber, INVOICE_NUMBER_REQUIRED, invoiceNumberYearWarnings, nextInvoiceNumbers, type SaleInvoiceNumber } from "./invoice-number.js";
+import { hasInvoiceNumber, invoiceNumberNotNumeric, INVOICE_NUMBER_REQUIRED, invoiceNumberYearWarnings, nextInvoiceNumbers, type SaleInvoiceNumber } from "./invoice-number.js";
+import { INVOICE_TEMPLATE_REQUIRED, resolveInvoiceTemplate, type DefaultInvoiceTemplate } from "./invoice-template.js";
 
 // Rules for creating a sale credit note, live-verified 2026-12-22 (cent drafts; also VAT, a discount and a part of the quantity):
 // RIK books only the type "CREDIT-INVOICE" with its original invoice and
@@ -56,17 +57,32 @@ function numberFields(header: Readonly<Record<string, unknown>>): SaleInvoiceNum
 }
 
 /**
- * The type and number to send for a new sale invoice and, for a credit note, its checked lines and original.
+ * The type, number and template to send for a new sale invoice and, for a credit note, its checked lines and original.
  * Every create route calls this before its write. `rows` is a fresh list of all sale invoices, read here when needed otherwise.
  */
 export async function resolveSaleInvoiceCreate(
   api: ApiContext, header: Readonly<Record<string, unknown>>, items: SaleInvoiceItem[], rows?: readonly SaleInvoice[],
-): Promise<Refusal | {
+): Promise<Refusal | ResolvedKind & { readonly cl_templates_id: number; readonly filledTemplate?: DefaultInvoiceTemplate }> {
+  if (invoiceNumberNotNumeric(header)) {
+    return refuse("invoice_number_not_numeric", "e-arveldaja accepts only digits in number_suffix. Put any letters before the number into number_prefix, or leave number_suffix out to get the next free number (a credit note takes the original's number + K).");
+  }
+  const kind = await resolveTypeAndNumber(api, header, items, rows);
+  if (!kind.ok) return kind;
+  const template = await resolveInvoiceTemplate(api, header.cl_templates_id);
+  if (!template.ok) return refuse(INVOICE_TEMPLATE_REQUIRED, template.error);
+  return { ...kind, cl_templates_id: template.id as number, ...(template.filled ? { filledTemplate: template.filled } : {}) };
+}
+
+type ResolvedKind = {
   readonly ok: true; readonly sale_invoice_type: string; readonly items: SaleInvoiceItem[]; readonly number: SaleInvoiceNumber;
   /** The caller gave no number: `number` is the next free one. */
   readonly proposed?: { readonly warnings: string[] };
   readonly credit?: SaleCreditNote;
-}> {
+};
+
+async function resolveTypeAndNumber(
+  api: ApiContext, header: Readonly<Record<string, unknown>>, items: SaleInvoiceItem[], rows?: readonly SaleInvoice[],
+): Promise<Refusal | ResolvedKind> {
   const given = header.sale_invoice_type;
   const originalGiven = header.credit_sale_invoices_id != null && header.credit_sale_invoices_id !== "";
   const omitted = given == null || (typeof given === "string" && given.trim() === "");

@@ -7,6 +7,7 @@ import type { ApiContext } from "../tools/crud/shared.js";
 import { computeRecurringClone, recurringNumberRefusal, recurringPlanArgs, recurringPreviewSourceBinding, validateRecurringParams, type RecurringCloneParams } from "../tools/recurring-invoices.js";
 import type { RuntimeSafetyContext } from "../runtime-safety-context.js";
 import { desandboxAllStrings, renderExternalEntity } from "../external-text-renderer.js";
+import { HttpError } from "../http-client.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { isRecord } from "../record-utils.js";
 import { validateLegalEntityIdentity } from "../legal-entity-identity.js";
@@ -541,11 +542,19 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     let credit: SaleCreditNote | undefined;
     let number: SaleInvoiceNumber | undefined;
     let numberCard = {};
+    let templateId: number | undefined;
+    let templateCard = {};
     if (input.action === "create") {
       const payload = desandboxAllStrings(input.payload ?? {});
       const kind = await resolveSaleInvoiceCreate(this.api, { ...payload, clients_id: payload.clients_id ?? clients_id }, items!);
       if (!kind.ok) return fail(kind.category, kind.error);
-      ({ credit, items, number } = kind);
+      ({ credit, items, number, cl_templates_id: templateId } = kind);
+      if (kind.filledTemplate) {
+        templateCard = { invoice_template: {
+          id: kind.filledTemplate.id, name: wrapUntrustedOcr(kind.filledTemplate.name) ?? null, default: true,
+          note: "No template was given, so the default is used. To use another one, prepare again with cl_templates_id.",
+        } };
+      }
       if (kind.proposed) {
         numberCard = { invoice_number: {
           number: saleInvoiceNumber(kind.number), proposed: true,
@@ -571,13 +580,13 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
         ...(fingerprint ? { draft_fingerprint: fingerprint } : {}),
         ...(client_resolution ? { reviewed_client: clients_id ?? client_resolution } : {}),
         ...(credit ? { reviewed_credit_note: credit } : {}),
-        ...(number ? { reviewed_number: { ...number } } : {}) },
+        ...(number ? { reviewed_number: { ...number }, reviewed_template: templateId! } : {}) },
     });
     // Return every line for review, but do not duplicate the full invoice in
     // liveSnapshot and reviewProjection: ordinary larger invoices exceed the
     // plan store's node limit. normalizedArgs binds the canonical digest above.
     return ok({ mode: "prepare", action: input.action, ...(input.id !== undefined ? { id: input.id } : {}), planHandle, projection: {
-      ...projection, ...clientPreview.projection, ...lines, ...numberCard, ...(credit ? { credit_note: creditNoteCard(credit) } : {}),
+      ...projection, ...clientPreview.projection, ...lines, ...numberCard, ...templateCard, ...(credit ? { credit_note: creditNoteCard(credit) } : {}),
       ...(invoiceSnapshot !== undefined ? { invoice: renderExternalEntity("sale_invoice", invoiceSnapshot) } : {}),
     } });
   }
@@ -877,6 +886,9 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     if (canonicalPlanJson(kind.number) !== canonicalPlanJson(reviewed.reviewed_number ?? null)) {
       return fail("plan_drift", "The next free invoice number changed after the review. Prepare the invoice again to see the new number. Nothing was written.");
     }
+    if (canonicalPlanJson(kind.cl_templates_id) !== canonicalPlanJson(reviewed.reviewed_template ?? null)) {
+      return fail("plan_drift", "The default invoice template changed after the review. Prepare the invoice again to see the new template. Nothing was written.");
+    }
     // A lost response is then only settled by an invoice with this number.
     if (!kind.credit) intent = { ...intent, number: saleInvoiceNumber(kind.number) };
     // Reserve capacity before even creating inline master data. The namespace
@@ -943,6 +955,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
     // the drift fingerprint agree on every effective field.
     applyCreateDefaults(params);
     params.sale_invoice_type = kind.sale_invoice_type;
+    params.cl_templates_id = kind.cl_templates_id;
     delete params.number_prefix;
     Object.assign(params, kind.number);
     if (kind.credit) params.credit_sale_invoices_id = kind.credit.credits_invoice_id;
@@ -997,6 +1010,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
       // master data (the invoice it was created for did not persist). An existing
       // client is never touched. Deactivate the new client to roll it back.
       if (createdClientId === undefined) throw createError;
+      const upstream = createError instanceof HttpError && createError.upstream_detail !== undefined ? { upstream_detail: createError.upstream_detail } : {};
       const invoiceErrorMessage = createError instanceof Error ? createError.message : String(createError);
       try {
         await this.api.clients.deactivate(createdClientId);
@@ -1014,6 +1028,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
               `The sale-invoice create failed (${invoiceErrorMessage}) and the compensating deactivation of the newly-created customer (clients_id=${createdClientId}) ALSO failed (${cleanupErrorMessage}). ` +
               `A customer record may remain active. Next action: manually deactivate or delete clients_id=${createdClientId} in e-arveldaja, then retry the invoice.`,
             retry: "unknown",
+            ...upstream,
             // A client row is very likely still ACTIVE. The façade must not
             // report this as "nothing was written".
             mutationOccurred: true,
@@ -1032,6 +1047,7 @@ class SaleInvoiceOperationsImpl implements SaleInvoiceOperations {
           message:
             `The sale-invoice create failed (${invoiceErrorMessage}). The newly-created customer (clients_id=${createdClientId}) was rolled back (deactivated), so no orphaned customer remains. Retry the invoice once the create error is resolved.`,
           retry: "safe",
+          ...upstream,
           // The invoice did not persist, but a deactivated client record DOES
           // exist. Rolled back is not the same as never written.
           mutationOccurred: true,

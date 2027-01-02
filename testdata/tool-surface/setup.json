@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 276305,
+    "toolsListBytes": 276389,
     "descriptionsBytes": 33472,
-    "inputSchemasBytes": 209781,
+    "inputSchemasBytes": 209865,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -2079,7 +2079,7 @@
             "type": "string"
           },
           "cl_templates_id": {
-            "description": "Invoice template ID",
+            "description": "Invoice template ID. Omit for the company's default template; without a clear default the refusal lists them",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -2133,7 +2133,7 @@
             "type": "string"
           },
           "number_suffix": {
-            "description": "Invoice number after the prefix. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K",
+            "description": "Invoice number after the prefix, digits only. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K",
             "type": "string"
           },
           "sale_invoice_type": {
@@ -2151,7 +2151,6 @@
         },
         "required": [
           "clients_id",
-          "cl_templates_id",
           "create_date",
           "journal_date",
           "term_days",

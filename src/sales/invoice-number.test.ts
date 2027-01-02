@@ -149,6 +149,14 @@ describe("the reviewed number is bound", () => {
   };
 
   describe.each(["standalone", "guided"] as const)("recurring, %s route", route => {
+    it("keeps RIK's reason when a copy is refused", async () => {
+      const f = await setupSaleTools();
+      const { preview, execute, rows } = recurring[route](f);
+      const answer = await preview();
+      f.create.mockRejectedValue(new HttpError("refused", 409, "POST", "/sale_invoices", { upstream_detail: "Please fill required field" }));
+      expect(rows(await execute(answer.plan_handle) as Row)).toMatchObject([{ status: "error", upstream_detail: "Please fill required field" }]);
+    });
+
     it("numbers the copies one after another from the default series, not from the source's prefix", async () => {
       const f = await setupSaleTools();
       await f.sale({ clients_id: 9, number_prefix: "2025_", number_suffix: "80" });

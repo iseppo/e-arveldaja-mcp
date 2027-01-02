@@ -29,6 +29,7 @@ function makeApi(over: Record<string, unknown> = {}, clientsApi: Record<string, 
       getAccountDimensions: vi.fn().mockResolvedValue([]),
       getVatInfo: vi.fn().mockResolvedValue({}),
       getInvoiceInfo: vi.fn().mockResolvedValue({}),
+      getTemplates: vi.fn().mockResolvedValue([{ id: 1, name: "Default", is_default: true }]),
       getInvoiceSeries: vi.fn().mockResolvedValue([invoiceSeries()]),
     },
     clients: {
