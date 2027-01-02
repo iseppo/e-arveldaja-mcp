@@ -246,6 +246,25 @@ describe("review of a closed Lightyear period", () => {
       expect((await back([{ ...kept, ...wrong }])).payload).not.toHaveProperty("plan_handle");
   });
 
+  it("carries a reviewed FIFO purchase and an equal later one to the next opening under their own numbers", async () => {
+    const env = await setup();
+    expect((await env.run(await approve(env))).payload.status).toBe("opening_stored");
+    vi.setSystemTime(new Date("2027-03-20T12:00:00Z"));
+    const trades = tool("trades", { env, method: "fifo", lots: [], usd: null, text: "" });
+    trades.api.readonly.getAccounts.mockResolvedValue(await env.api.readonly.getAccounts());
+    const bought = twinOrder("2027-01-12T10:00:00Z", "Buy", "SAP", 1, 90), sale = twinOrder("2027-02-12T10:00:00Z", "Sell", "SAP", 1, 130);
+    const month = (from: string, through: string, rows: typeof activity) => ({ ...input({ from, readFrom, through, source: "mcp" }, [], [...activity, ...rows]), reporting_method });
+    const first = (await trades.book(month("2027-01-01", "2027-01-31", [bought]))).exec.payload;
+    expect(first, JSON.stringify(first)).toMatchObject({ created: 1 });
+    for (const journal of trades.ledger.values()) journal.registered = true;
+    const later = { isin, reference: "OR-20270112T100000-BUY-EUR-SAP-1", acquired_on: "2027-01-12", quantity: "1", carrying_cents: 9000 };
+    const next = async (lots: object[]) => (await trades.run({ ...month("2027-02-01", "2027-02-28", [bought, sale]),
+      cost_basis: { ...positions.cost_basis, as_of: "2027-01-31", reconciliation_id: "JANUARY", lots } })).payload;
+    const payload = await next([lot, later]);
+    expect(payload, JSON.stringify(payload)).toMatchObject({ plan_handle: expect.any(String), results: [{ cost_basis: lot.carrying_cents / 100 }] });
+    for (const wrong of [[later, lot], [{ ...lot, reference: later.reference }, later]]) expect(await next(wrong)).not.toHaveProperty("plan_handle");
+  });
+
   it("shows the treatment of purchase fees, saves it with the opening and lets the owner change it later", async () => {
     const env = await setup(), approved = await approve(env);
     const preview = (await env.run({ ...approved, dry_run: true, plan_handle: undefined })).payload;

@@ -242,7 +242,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined,
       const positions = as_of === saved.as_of ? saved.lots : replayThrough(saved, as_of);
       if (positions) {
         expected = positionsDigest(positions, saved.method);
-        if (review.closed_period) expectedLots = lotsDigest(method === "fifo" ? positions.map(lot => singlePurchase(lot, [saved, { as_of: run.since, lots: [] }], run.rows, as_of)) : positions);
+        if (review.closed_period) expectedLots = lotsDigest(method === "fifo" && saved.method === "weighted_average" ? positions.map(lot => singlePurchase(lot, [saved, { as_of: run.since, lots: [] }], run.rows, as_of)) : positions);
       }
     }
     if (review.closed_period && lotsDigest(lots) !== expectedLots)
@@ -482,7 +482,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         if (run.start.historical_review && projection.planned.some(p => p.kind === "result" && p.row.type === "Sell" && p.row.status === "skipped"))
           projection.warnings.push(reviewedSplitRemedy);
         if (opening && !cost_basis?.complete_statement_confirmed) {
-          const issue = savedSaleSplitReview(run.rows, opening, projection.commands);
+          const issue = savedSaleSplitReview(run.rows, opening, projection.commands, !!run.start.historical_review?.closed_period);
           if (issue) {
             const remedy = run.start.historical_review ? reviewedSplitRemedy : "If so, reconcile the adjusted lots in cost_basis before the sale.";
             return { error: planErrorResult("lightyear_cost_basis_review", issue + " " + remedy + " Otherwise supply cost_basis again after confirming no corporate action in this interval.") };

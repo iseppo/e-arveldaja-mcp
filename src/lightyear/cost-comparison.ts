@@ -119,7 +119,7 @@ const quote = (order: AccountStatementRow) => `${order.price_per_share} ${normal
 
 /** A saved reconciliation does not confirm later corporate actions. Remember
  * a jump on a purchase too, but only interrupt a sale from that position. */
-export function savedSaleSplitReview(rows: readonly AccountStatementRow[], opening: Opening, commands: readonly TradeCommand[]): string | undefined {
+export function savedSaleSplitReview(rows: readonly AccountStatementRow[], opening: Opening, commands: readonly TradeCommand[], isReviewed: boolean): string | undefined {
   const sales = commands.filter(command => command.tradeType === "Sell" && command.cost_basis);
   if (!sales.length) return;
   const references = new Set(sales.map(command => command.reference)), securities = new Set(sales.map(command => command.isin));
@@ -134,8 +134,8 @@ export function savedSaleSplitReview(rows: readonly AccountStatementRow[], openi
     if (parseLightyearDate(row.date) <= opening.as_of) {
       // Only carry the last historical quote across reconciliation when the
       // purchase survives intact. Adjusted and partial lots give no price.
-      // A lot can carry the printed order number, which Lightyear MCP does not show.
-      const lot = originals.get(row.reference) ?? opening.lots.find(other => !isMovementKey(other.reference) && isIntact(other, row));
+      // A lot of a reviewed close can carry the printed order number, which Lightyear MCP does not show.
+      const lot = originals.get(row.reference) ?? (isReviewed ? opening.lots : []).find(other => !isMovementKey(other.reference) && isIntact(other, row));
       if (lot && isIntact(lot, row)) last.set(isin, row);
       else last.delete(isin);
       continue;
