@@ -65,10 +65,10 @@ export interface SaleInvoicePrepareResult {
   readonly planHandle: string;
   readonly projection: SaleInvoicePrepareProjection;
 }
-/** A recurring preview that cannot be executed: no plan was issued. */
+/** A preview that cannot be executed: no plan was issued. */
 export interface SaleInvoiceRefusedPreviewResult {
   readonly mode: "refused_preview";
-  readonly action: "recurring";
+  readonly action: "recurring" | "create";
   readonly category: string;
   readonly preview: Record<string, unknown>;
 }

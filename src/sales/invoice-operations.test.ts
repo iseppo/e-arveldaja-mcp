@@ -1077,7 +1077,12 @@ describe("SaleInvoiceOperations plan-handle two-call gate", () => {
     const api = makeApi({}, {}, { listAll: vi.fn().mockResolvedValue([]), create: vi.fn() });
     const ops = createSaleInvoiceOperations(api, createTestRuntimeSafetyContext());
     const outcome = await ops.run({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Brand New Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
-    expect(outcome).toMatchObject({ ok: false, error: { code: "legal_entity_identity_required", message: expect.stringContaining("registry code") } });
+    // The owner sees which customer the question is about; there is no plan to approve.
+    expect(outcome).toMatchObject({ ok: true, value: {
+      mode: "refused_preview", category: "legal_entity_identity_required",
+      preview: { client_resolution: "would_create", client_name: expect.stringContaining("Brand New Buyer"), error: expect.stringContaining("registry code") },
+    } });
+    expect(outcome).not.toHaveProperty("value.planHandle");
   });
 
   it("FixB: prepare create with a would_create client STILL issues a plan handle (positive control)", async () => {

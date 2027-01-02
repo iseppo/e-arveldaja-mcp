@@ -173,6 +173,45 @@ describe("manage_sale_invoice façade", () => {
     expect(text).toContain("Fresh Buyer");
   });
 
+  const newCustomer = (client: Record<string, unknown>) => ({ ...DATES, number_suffix: "7", client, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] });
+
+  it("a new customer without a registry code: the preview names the customer, asks for the code and gives no plan", async () => {
+    const clientCreate = vi.fn();
+    const handler = setup(makeApi({}, { create: clientCreate }));
+    const result = await handler({ mode: "prepare", action: "create", payload: newCustomer({ name: "Fresh Buyer OÜ" }) });
+    const answer = parse(result);
+    expect(result.isError).toBe(true);
+    expect(answer).toMatchObject({ category: "legal_entity_identity_required", mutation_occurred: false, projection: { client_resolution: "would_create" } });
+    expect(answer.projection.client_name).toMatch(/UNTRUSTED_OCR_START[\s\S]*Fresh Buyer OÜ/);
+    expect(answer.error).toContain("registry code");
+    expect(answer.error).toContain("client.is_physical_entity: true");
+    expect(answer).not.toHaveProperty("plan_handle");
+    expect(clientCreate).not.toHaveBeenCalled();
+  });
+
+  it("a new private customer needs no registry code: prepared, approved and created as a private person", async () => {
+    const create = vi.fn().mockResolvedValue({ created_object_id: 500 });
+    const clientCreate = vi.fn().mockResolvedValue({ created_object_id: 77 });
+    const handler = setup(makeApi({ create }, { create: clientCreate, get: vi.fn().mockResolvedValue({ id: 77, name: "Mari Maasikas" }) }));
+    const payload = newCustomer({ name: "Mari Maasikas", is_physical_entity: true });
+    const prepared = parse(await handler({ mode: "prepare", action: "create", payload }));
+    expect(prepared).toMatchObject({ status: "ready_for_approval", projection: { client_resolution: "would_create", client_is_private_person: true } });
+    expect(clientCreate).not.toHaveBeenCalled();
+    const executed = await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload });
+    expect(executed.isError).not.toBe(true);
+    expect(clientCreate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: "Mari Maasikas", is_physical_entity: true, is_juridical_entity: false, is_client: true }));
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ clients_id: 77 }));
+  });
+
+  it("the private-person statement is part of what was approved", async () => {
+    const clientCreate = vi.fn();
+    const handler = setup(makeApi({}, { create: clientCreate }));
+    const prepared = parse(await handler({ mode: "prepare", action: "create", payload: newCustomer({ name: "Mari Maasikas", is_physical_entity: true }) }));
+    const executed = await handler({ mode: "execute", action: "create", plan_handle: prepared.plan_handle, payload: newCustomer({ name: "Mari Maasikas" }) });
+    expect(parse(executed).category).toBe("plan_drift");
+    expect(clientCreate).not.toHaveBeenCalled();
+  });
+
   it("P17: a conflicting inline client returns needs_input and creates neither client nor invoice", async () => {
     const create = vi.fn();
     const clientCreate = vi.fn();
