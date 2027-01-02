@@ -92,6 +92,15 @@ describe("statement-balance store — connection identity in a shared bundle (M3
     initAccountingRulesConnection(() => ({ name: stableIdentity, stableIdentity, connectionCount }));
   afterEach(() => initAccountingRulesConnection(() => ({ name: "default", stableIdentity: "default" })));
 
+  it("sees a balance that another server process saved after the first read", () => {
+    appendStatementBalance(RECORD);
+    expect(readStatementBalances()).toEqual([RECORD]);
+    const path = join(dir, "statement-balances.json");
+    const [own] = JSON.parse(readFileSync(path, "utf8"));
+    writeFileSync(path, JSON.stringify([own, { ...own, date: "2026-03-31" }]));
+    expect(readStatementBalances()).toEqual([RECORD, { ...RECORD, date: "2026-03-31" }]);
+  });
+
   it("does not change the normal reader's warning or cache during readOnly reads", () => {
     useConnection("a", 2);
     appendStatementBalance(RECORD);

@@ -1243,8 +1243,10 @@ export function getSessionAuditPage(selector?: string, filter?: AuditLogFilter):
     return withPendingNotice(getAuditLogFromFile(getLogFilePathForConnection(name), filter), name);
   }
   if (selector.startsWith("connection:")) return getConnectionAuditPage(selector.slice("connection:".length), filter);
-  const labelled = getAuditLogFromFile(getLogFilePathForLabel(selector), filter);
-  if (!labelled.content) return getConnectionAuditPage(selector, filter);
+  const labelPath = getLogFilePathForLabel(selector);
+  const labelled = getAuditLogFromFile(labelPath, filter);
+  // An existing log that the filter leaves empty stays selected: the connection of that name can be another company's now.
+  if (!labelled.content && !existsSync(labelPath)) return getConnectionAuditPage(selector, filter);
   // Direct file reads remain available even with broken bindings. Offer
   // the extra file only for a unique, verified connection identity.
   try {

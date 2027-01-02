@@ -201,6 +201,22 @@ export class RequestPace {
     return slot - now;
   }
 
+  /**
+   * Waits for the next send. A timer can fire late (a busy computer), so the real time
+   * replaces the reserved one: the sends after it keep their distance from what was sent.
+   */
+  async wait(minDelayMs = 0): Promise<void> {
+    const waitMs = this.reserve(minDelayMs);
+    const slot = this.slots.at(-1)!;
+    if (waitMs > 0) await new Promise(resolve => setTimeout(resolve, waitMs));
+    const now = this.monotonicNow();
+    if (now <= slot) return;
+    const index = this.slots.indexOf(slot);
+    if (index >= 0) this.slots.splice(index, 1);
+    this.slots.push(now);
+    this.slots.sort((a, b) => a - b);
+  }
+
   /** The smallest even spacing after `last` with which no later window goes over the maximum. */
   private intervalAfter(last: number): number {
     const recent = this.slots.filter(at => last - at < REQUEST_PACE.windowMs);

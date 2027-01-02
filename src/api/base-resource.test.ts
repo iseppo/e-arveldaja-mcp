@@ -432,8 +432,8 @@ describe("BaseResource", () => {
 
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3))
-        .mockResolvedValueOnce(paginated([{ id: 3, name: "c" }], 3, 3));
+        .mockResolvedValueOnce(paginated([{ id: 3, name: "c" }], 3, 3))
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3));
 
       const items = await resource.listAll();
       expect(items).toEqual([
@@ -444,6 +444,115 @@ describe("BaseResource", () => {
       expect(client.get).toHaveBeenCalledTimes(3);
     });
 
+    /** A server of 100-row pages that, like RIK, announces one page too many at a multiple of 100 and serves it empty with total_pages 1. */
+    function pagedServer(count: number, afterRead = 0, change: (rows: Item[]) => void = () => undefined) {
+      const client = makeClient();
+      const rows: Item[] = Array.from({ length: count }, (_, index) => ({ id: index + 1, name: "row" }));
+      const pages: number[] = [];
+      vi.mocked(client.get).mockImplementation(async (_path, params) => {
+        const page = Number(params?.page);
+        const items = rows.slice((page - 1) * 100, page * 100);
+        pages.push(page);
+        const answer = paginated(items, page, items.length || page === 1 ? Math.floor(rows.length / 100) + 1 : 1);
+        if (pages.length === afterRead) change(rows);
+        return answer;
+      });
+      return { resource: new BaseResource<Item>(client, "/items"), rows, pages };
+    }
+
+    it.each([
+      [0, [1]], [99, [1]], [101, [1, 2]], [250, [1, 3, 2]], [350, [1, 4, 3, 2]],
+      // At a multiple of 100 page 1 is read again at the end.
+      [100, [1, 2, 1]], [300, [1, 4, 3, 2, 1]],
+    ])("reads %i unchanged rows completely, in order, with one request a page", async (count, expected) => {
+      const { resource, rows, pages } = pagedServer(count);
+      expect(await resource.listAll()).toEqual(rows);
+      expect(pages).toEqual(expected);
+    });
+
+    it.each([150, 201, 250, 300, 350, 400])("misses no other row when one of %i is deleted at any point of the walk, also when another is added", async count => {
+      const multiple = count % 100 === 0;
+      const reads = Math.floor(count / 100) + 1 + (multiple ? 1 : 0);
+      for (let afterRead = 1; afterRead <= reads; afterRead++) {
+        for (const deleted of [0, 99, 100, 199, 200, 299, count - 1].filter(index => index < count)) {
+          for (const added of [0, 1]) {
+            // The known gap: a row of page 1 goes before the last page is read.
+            if (!multiple && deleted < 100 && afterRead === 1) continue;
+            cache.invalidate();
+            const { resource, rows } = pagedServer(count, afterRead, list => {
+              list.splice(deleted, 1);
+              if (added) list.push({ id: count + 1, name: "new" });
+            });
+            const ids = new Set((await resource.listAll()).map(row => row.id));
+            expect(rows.filter(row => row.id <= count && !ids.has(row.id)), `deleted ${deleted} after read ${afterRead}, added ${added}`).toEqual([]);
+          }
+        }
+      }
+    });
+
+    describe("rows that come and go at random during a walk", () => {
+      /** Repeatable random numbers (mulberry32). */
+      const random = (seed: number) => (below: number) => {
+        seed = (seed + 0x6D2B79F5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return Math.floor(((t ^ (t >>> 14)) >>> 0) / 4294967296 * below);
+      };
+
+      it.each([["filtered", { status: "CONFIRMED" }], ["unfiltered", {}]] as const)("misses no row that was there all along: %s list", async (kind, filters) => {
+        const next = random(kind === "filtered" ? 1 : 2);
+        const hidden: string[] = [];
+        for (let walk = 0; walk < 300; walk++) {
+          cache.invalidate();
+          const count = [201, 250, 300, 349, 350, 400][next(6)]!;
+          const afterRead = 1 + next(Math.floor(count / 100) + 2);
+          const inserts = next(2) === 0;
+          const changes = 1 + next(3);
+          const positions = Array.from({ length: changes }, () => next(count - changes));
+          // The known gap: a row of page 1 goes before the last page is read.
+          if (!inserts && afterRead === 1 && positions.some(at => at < 100)) continue;
+          const { resource, rows } = pagedServer(count, afterRead, list => {
+            positions.forEach((at, index) => {
+              if (!inserts) list.splice(at, 1);
+              // A row that starts to match a filter appears at its place; a new one comes last.
+              else list.splice(kind === "filtered" ? at : list.length, 0, { id: 1000 + index, name: "new" });
+            });
+          });
+          const before = [...rows];
+          const ids = new Set((await resource.listAll(filters)).map(row => row.id));
+          const missing = before.filter(row => rows.includes(row) && !ids.has(row.id)).map(row => row.id);
+          if (missing.length) hidden.push(`${count} rows, ${inserts ? "in" : "out"} at ${positions} after read ${afterRead}: ${missing}`);
+        }
+        expect(hidden).toEqual([]);
+      });
+    });
+
+    it.each([
+      [150, [1, 2]], [250, [1, 3, 2, 3]], [350, [1, 4, 3, 2, 4]], [200, [1, 3, 2, 3]], [100, [1, 2, 1]],
+    ])("reads the last page of %i unchanged filtered rows again only when the list has 3 pages or more", async (count, expected) => {
+      const { resource, rows, pages } = pagedServer(count);
+      expect(await resource.listAll({ status: "CONFIRMED" })).toEqual(rows);
+      expect(pages).toEqual(expected);
+    });
+
+    it("does not restart a filtered walk for a row added at the end, and only once when it opens the empty last page", async () => {
+      const append = (rows: Item[]) => { rows.push({ id: 1000, name: "new" }); };
+      const partial = pagedServer(250, 2, append);
+      await partial.resource.listAll({ status: "CONFIRMED" });
+      expect(partial.pages).toEqual([1, 3, 2, 3]);
+      const multiple = pagedServer(200, 2, append);
+      expect(await multiple.resource.listAll({ status: "PROJECT" })).toEqual(multiple.rows);
+      expect(multiple.pages).toEqual([1, 3, 2, 3, 1, 3, 2, 3]);
+    });
+
+    it("also checks an unfiltered list that is not ordered by ID", async () => {
+      const { resource, rows, pages } = pagedServer(349, 3, list => { list.splice(149, 0, { id: 1000, name: "new" }); });
+      rows.reverse();
+      const ids = (await resource.listAll()).map(row => row.id);
+      expect(rows.filter(row => !ids.includes(row.id))).toEqual([]);
+      expect(pages).toHaveLength(10);
+    });
+
     // Live /journals at exactly 3700 rows: pages 1-37 announce 38 pages, page 38
     // is empty and announces total_pages 1.
     it("ends the walk on the empty announced last page the API serves at an exact page-size multiple", async () => {
@@ -452,14 +561,13 @@ describe("BaseResource", () => {
 
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3))
         .mockResolvedValueOnce(paginated([], 3, 1))
-        .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3));
+        .mockResolvedValueOnce(paginated([{ id: 2, name: "b" }], 2, 3))
+        .mockResolvedValueOnce(paginated([{ id: 1, name: "a" }], 1, 3));
 
       const items = await resource.listAll();
       expect(items).toEqual([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
-      expect(client.get).toHaveBeenCalledTimes(5);
+      expect(client.get).toHaveBeenCalledTimes(4);
     });
 
     it.each([
@@ -469,7 +577,7 @@ describe("BaseResource", () => {
     ])("still rejects %s whose total_pages shrank", async (_label, bad, message) => {
       const client = makeClient();
       const resource = new BaseResource<Item>(client, "/items");
-      const pages = [paginated([{ id: 1, name: "a" }], 1, 3), paginated([{ id: 2, name: "b" }], 2, 3), bad];
+      const pages = [paginated([{ id: 1, name: "a" }], 1, 3), paginated([{ id: 2, name: "b" }], 2, 3), paginated([{ id: 3, name: "c" }], 3, 3)];
       vi.mocked(client.get).mockImplementation(async (_path, params) => {
         const page = Number((params as { page?: number }).page ?? 1);
         return bad.current_page === page ? bad : pages[page - 1];
@@ -506,7 +614,7 @@ describe("BaseResource", () => {
         return paginated(page === 2 && kind === "gap" ? [] : [{ id: 1, name: "a" }], page, 3);
       });
       await expect(resource.listAll()).rejects.toThrow(/Pagination page 2/);
-      expect(client.get).toHaveBeenCalledTimes(4);
+      expect(client.get).toHaveBeenCalledTimes(6);
       vi.mocked(client.get).mockResolvedValue(paginated([{ id: 4, name: "complete" }]));
       expect(await resource.listAll()).toEqual([{ id: 4, name: "complete" }]);
     });
@@ -608,8 +716,9 @@ describe("BaseResource", () => {
       const resource = new BaseResource<Item>(client, "/items");
       vi.mocked(client.get)
         .mockResolvedValueOnce(paginated([{ id: 1, name: "old" }], 1, 3))
+        .mockResolvedValueOnce(paginated([], 3, 1))
         .mockResolvedValueOnce(paginated([], 2, 1))
-        .mockResolvedValueOnce(paginated([{ id: 2, name: "new" }], 1, 1));
+        .mockResolvedValue(paginated([{ id: 2, name: "new" }], 1, 1));
       expect(await resource.listAll()).toEqual([{ id: 2, name: "new" }]);
     });
 
@@ -685,9 +794,9 @@ describe("BaseResource", () => {
       {
         label: "shrinking total_pages",
         firstTotal: 3,
-        secondPage: 2,
+        secondPage: 3,
         secondTotal: 2,
-        message: "Pagination page 2: total_pages changed from 3 to 2",
+        message: "Pagination page 3: total_pages must be a positive integer at least 3; received 2",
         checksStableTotalBeforeItems: true,
       },
       {
@@ -1048,6 +1157,8 @@ describe("BaseResource", () => {
       cache.set("connection:0:/clients:list:", "clients");
       cache.set("connection:0:/products:list:", "products");
       const networkError = new HttpError("ambiguous transport", "network", row.method, row.path);
+      // An upload reads its document back; here that says nothing either.
+      vi.mocked(client.get).mockRejectedValue(networkError);
       vi.mocked(row.requestMock(client)).mockRejectedValueOnce(networkError);
 
       const thrown = await row.invoke(resource).catch(error => error);

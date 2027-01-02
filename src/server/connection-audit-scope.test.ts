@@ -47,6 +47,11 @@ it.each([true, false])("routes the first call without adopting a former company'
     expect(current).toContain("Before first lookup");
     expect(current).toContain("After first lookup");
     expect(current).not.toContain("Company A legacy");
+    // A filter that matches nothing in the former company's log does not select the present company's.
+    expect(audit.logAudit({ tool: "delete_client", entity_type: "client", entity_id: 2, action: "DELETED", summary: "Company B deletion", details: {} })).toBe(true);
+    expect(audit.getSessionAuditPage("env").content).toContain("Company A legacy");
+    expect(audit.getSessionAuditPage("env", { action: "DELETED" })).toMatchObject({ content: "", matched: 0 });
+    expect(audit.getSessionAuditPage("connection:env", { action: "DELETED" }).content).toContain("Company B deletion");
   } finally {
     await Promise.allSettled([client.close(), server.close()]);
   }

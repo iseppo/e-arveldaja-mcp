@@ -9,6 +9,7 @@ import {
   withBundleLock,
 } from "./accounting-rules.js";
 import { writePrivateFile } from "./config.js";
+import { storeFileRevision } from "./connection-scoped-bundle-store.js";
 import { MAX_JSON_INPUT_SIZE } from "./tools/crud/shared.js";
 
 export interface StatementBalanceRecord {
@@ -58,9 +59,11 @@ export function readStatementBalances(mode: "normal" | "readOnly" = "normal"): S
     if (mode === "normal") lastIdentityWarning = null;
     return null;
   }
-  const key = `${path}\n${bundleRecordIdentityCacheKey()}`;
+  // Another server process can write the same file: a cached read must be of the file as it is now.
+  const revision = storeFileRevision(path);
+  const key = `${path}\n${bundleRecordIdentityCacheKey()}\n${revision ?? ""}`;
   if (mode === "normal" && cache && cache.key === key) { lastIdentityWarning = cache.warning; return cache.value; }
-  if (!existsSync(path)) {
+  if (revision === undefined) {
     if (mode === "normal") {
       cache = { key, value: [], warning: null };
       lastIdentityWarning = null;

@@ -110,7 +110,7 @@ describe("retained attachment or material verification holds", () => {
     ["notes drift during upload", { onUpload: row => { row.notes = "external edit"; } }],
     ["row drift during upload", { onUpload: row => { row.items[0].purchase_accounts_dimensions_id++; } }],
     ["wrong invoice ID", { onInvoiceGet: (row, nth) => nth >= 3 ? { ...row, id: row.id + 1 } : row }],
-    ["unknown upload commitment", { uploadError: new HttpError("Synthetic PUT loss", "network", "PUT", "/purchase_invoices/5555769/document_user") }],
+    ["unknown upload commitment", { onDocumentGet: () => { throw new HttpError("Synthetic GET loss", "network", "GET", "/purchase_invoices/5555769/document_user"); }, uploadError: new HttpError("Synthetic PUT loss", "network", "PUT", "/purchase_invoices/5555769/document_user") }],
   ];
   it("stops before upload when another attachment is already present", async () => {
     const fake = receiptAttachmentTransport({ ...positives[0]!,

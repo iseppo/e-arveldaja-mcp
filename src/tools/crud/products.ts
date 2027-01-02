@@ -10,6 +10,7 @@ import { toolResponse } from "../../tool-response.js";
 import { lifecycleHandler } from "./lifecycle-handler.js";
 import { applyListView, viewParam } from "../../list-views.js";
 import type { ApiContext } from "./shared.js";
+import { requireCreatedId } from "../../mutation-outcome.js";
 import {
   coerceId,
   idParam,
@@ -95,6 +96,7 @@ export function registerProductTools(server: McpServer, api: ApiContext): void {
       writable.sale_accounts_dimensions_id = alias;
     }
     const result = await api.products.create(writable);
+    requireCreatedId(result, "product", "Look for it with list_products (same code and name).");
     logAudit({
       tool: "create_product", action: "CREATED", entity_type: "product",
       entity_id: result.created_object_id,

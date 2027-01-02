@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { answerTime, HttpError, type HttpClient } from "../http-client.js";
-import { appendPage, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
+import { appendPage, assertSamePageCount, PaginationMetadataError, UnstablePageError, validatePage, validateRequestedPage, verifyPageReset } from "./pagination.js";
 import type { ApiFile, ApiResponse, PaginatedResponse } from "../types/api.js";
+import { unwrapUntrustedOcr } from "../mcp-json.js";
+import { isMutationIndeterminate } from "../mutation-outcome.js";
 import { cache } from "./resource-cache.js";
 import { log } from "../logger.js";
 import { reportProgress } from "../progress.js";
@@ -40,6 +42,24 @@ function sortedListParams(params?: ListParams): string {
 interface StitchedList<T> { items: T[]; pages: number }
 
 const rowIds = (rows: readonly unknown[]) => rows.map(row => (row as { id?: unknown }).id);
+
+const isOrderedById = (rows: readonly unknown[]) => rowIds(rows).every((id, index, ids) => index === 0 || Number(ids[index - 1]) < Number(id));
+
+/**
+ * The document `read` returns, or undefined when the record has none: a 404, the live
+ * API's 409 "No file found." (only that exact message) or an empty file body.
+ * Any other failure propagates, so an unknown state never reads as an empty slot.
+ */
+export async function documentOrNone(read: () => Promise<ApiFile | undefined>): Promise<ApiFile | undefined> {
+  try {
+    const file = await read();
+    return file && (file.name || file.contents) ? file : undefined;
+  } catch (error) {
+    if (error instanceof HttpError && (error.status === 404 ||
+      (error.status === 409 && /^No file found\.?$/i.test(unwrapUntrustedOcr(error.upstream_detail ?? "").trim())))) return undefined;
+    throw error;
+  }
+}
 
 const isPast = (deadline: number) => Date.now() > deadline;
 
@@ -220,7 +240,7 @@ export class BaseResource<T> {
    *
    * `reportOnly`: the caller only reports or previews. Its unfiltered read may
    * then be refreshed from its last full walk (`refreshList`); a full walk for
-   * it reads two pages again to prove itself a base for that. A read that a
+   * it reads page 1 again to prove itself a base for that. A read that a
    * write relies on never sets it, and never gets a refreshed list: those are
    * cached under a key of their own.
    */
@@ -325,56 +345,77 @@ export class BaseResource<T> {
     }
   }
 
+  /**
+   * Reads page 1, then the last page down to page 2. A row deleted elsewhere during the walk moves
+   * the later ones up a place. Read upwards, the first row of the next page would be missed without a
+   * trace; read downwards, a row that moves into a page still to be read has been read already, and the
+   * repeated ID restarts the walk. What no repeat shows, at most one more read at the end does:
+   * - a list that can gain a row in the middle (a filter it starts to match; or not ordered by ID), 3 pages
+   *   or more: the last page again. Its first row changes when a row entered or left before it.
+   * - a report's base, or an empty last page (a multiple of 100 rows; it has no row to repeat): page 1 again.
+   * An unfiltered list ordered by ID only gains rows at its end, which hides none.
+   * Known gaps, accepted to save requests: a row of page 1 deleted before the last page is read
+   * when page 1 is not read again, and a row entering and another leaving that cancel out on the page read again.
+   */
   private async walkPages(
     params: Omit<ListParams, "page">, maxPages: number, maxItems: number,
     stitchedKey: string, deadline: number, forBase: boolean,
   ): Promise<T[]> {
     const gen = cache.generation;
     const allItems: T[] = [];
-    const seenIds = new Set<string>();
-    let page = 1;
-    let totalPages = 1;
-    let pinnedTotalPages: number | undefined;
     const observed: PaginatedResponse<T>[] = [];
-    let pinnedTotalItems: number | undefined;
-    let lastIdsAtStart: unknown[] | undefined;
+    let loaded = 0;
+    let totalPages = 1;
+    let provenBase = false;
 
     try {
-      do {
+      for (let read = 0; read < totalPages; read++) {
+        const page = read === 0 ? 1 : totalPages + 1 - read;
         if (isPast(deadline)) {
           throw new Error(
-            `${this.basePath}: pagination timed out after 5 minutes (${allItems.length} items loaded from ${page - 1} pages). ` +
-            `Use date filters to narrow the query.`
-          );
-        }
-        if (page > maxPages) {
-          throw new Error(
-            `Data exceeds ${maxPages} pages (${allItems.length} items loaded). ` +
+            `${this.basePath}: pagination timed out after 5 minutes (${loaded} items loaded from ${read} pages). ` +
             `Use date filters to narrow the query.`
           );
         }
         const pageParams = { ...params, page };
-        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), pinnedTotalPages, observed, deadline);
+        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), observed[0]?.total_pages, [], deadline);
         observed.push(response);
-        pinnedTotalPages ??= response.total_pages;
-        pinnedTotalItems ??= response.total_items;
-        appendPage(response, pinnedTotalPages, seenIds, allItems, pinnedTotalItems);
-        if (allItems.length > maxItems) {
+        if (read === 0) totalPages = response.total_pages;
+        assertSamePageCount(response, totalPages);
+        loaded += response.items.length;
+        if (loaded > maxItems) {
           throw new Error(
-            `${this.basePath}: item count (${allItems.length}) exceeds limit of ${maxItems}. ` +
+            `${this.basePath}: item count (${loaded}) exceeds limit of ${maxItems}. ` +
             `Use date filters to narrow the query.`
           );
         }
-        totalPages = response.total_pages;
-        if (forBase && page === 1 && canKeepListBase(this.basePath, totalPages)) lastIdsAtStart = await this.readPageIds(totalPages);
-        if (totalPages > 1 && page === 1) {
-          log("info", `${this.basePath}: fetching ${totalPages} pages...`);
+        if (totalPages > maxPages) {
+          throw new Error(
+            `Data exceeds ${maxPages} pages (${loaded} items loaded). ` +
+            `Use date filters to narrow the query.`
+          );
         }
         if (totalPages > 1) {
-          await reportProgress(page - 1, totalPages);
+          if (read === 0) log("info", `${this.basePath}: fetching ${totalPages} pages...`);
+          await reportProgress(read, totalPages);
         }
-        page++;
-      } while (page <= totalPages);
+      }
+      const seenIds = new Set<string>();
+      for (const response of [...observed].sort((a, b) => a.current_page - b.current_page)) {
+        appendPage(response, totalPages, seenIds, allItems, observed[0]!.total_items);
+      }
+      const base = forBase && canKeepListBase(this.basePath, totalPages);
+      if (!base && totalPages > 2 && (Object.values(params).some(value => value !== undefined) || !isOrderedById(allItems))) {
+        const lastNow = validatePage<T>(await this.client.get(this.basePath, { ...params, page: totalPages }), totalPages, totalPages);
+        if (rowIds(lastNow.items)[0] !== rowIds(observed[1]!.items)[0]) throw new UnstablePageError(totalPages, "its first row changed during the walk");
+      } else if (totalPages > 1 && observed[1]!.items.length === 0) {
+        await verifyPageReset(observed.slice(0, 1), totalPages, page => this.client.get(this.basePath, { ...params, page }), deadline);
+        provenBase = forBase;
+      } else if (base) {
+        const firstNow = await this.readPageIds(1);
+        provenBase = firstNow !== undefined;
+        if (firstNow && !isDeepStrictEqual(firstNow, rowIds(observed[0]!.items))) throw new UnstablePageError(1, "its rows changed during the walk");
+      }
     } catch (error) {
       if (error instanceof PaginationMetadataError) {
         this.invalidateListCache();
@@ -383,14 +424,7 @@ export class BaseResource<T> {
     }
 
     cache.setIfSameGeneration(stitchedKey, { items: [...allItems], pages: totalPages }, gen, 120);
-    // A row deleted elsewhere during the walk moves the later ones up a place: the walk can keep the
-    // deleted row and miss another, with the right count. A deletion after the first read of the last
-    // page changes that page, an earlier one on page 1 changes page 1, and an earlier one on any other
-    // page came before that page was read. If either page changed, the walk is no base.
-    if (lastIdsAtStart && isDeepStrictEqual(lastIdsAtStart, rowIds(observed.at(-1)!.items)) &&
-      isDeepStrictEqual(await this.readPageIds(1), rowIds(observed[0]!.items))) {
-      rememberListBase(this.client.cacheNamespace, this.basePath, allItems, totalPages, answerTime(observed[0]), gen);
-    }
+    if (provenBase) rememberListBase(this.client.cacheNamespace, this.basePath, allItems, totalPages, answerTime(observed[0]), gen);
     return allItems;
   }
 
@@ -427,8 +461,25 @@ export class BaseResource<T> {
     return this.client.get<ApiFile>(`${this.basePath}/${id}/document_user`);
   }
 
+  /**
+   * Uploads or replaces the document. When the answer is lost, the record is read
+   * back: the same file is a success, and any other file (it may be someone else's)
+   * or a failed read leaves the outcome unknown. After a dropped connection an empty
+   * slot is filled once more.
+   */
   async uploadDocument(id: number, name: string, contents: string): Promise<ApiResponse> {
-    return this.writer.write({ action: "upload", id, body: { name, contents } });
+    const upload = () => this.writer.write({ action: "upload", id, body: { name, contents } });
+    try {
+      return await upload();
+    } catch (error) {
+      if (!isMutationIndeterminate(error)) throw error;
+      try {
+        const stored = await documentOrNone(() => this.getDocument(id));
+        if (!stored && error.cause.status === "network") return await upload();
+        if (stored && Buffer.from(stored.contents ?? "", "base64").equals(Buffer.from(contents, "base64"))) return { code: 200, messages: [] };
+      } catch { /* The first upload can still arrive: its unknown outcome stands. */ }
+      throw error;
+    }
   }
 
   async deleteDocument(id: number): Promise<ApiResponse> {

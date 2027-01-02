@@ -88,6 +88,14 @@ export function validatePage<T>(response: unknown, requestedPage: number, pinned
   return page as PaginatedResponse<T>;
 }
 
+export function assertSamePageCount(response: PaginatedResponse<unknown>, pinnedTotalPages: number): void {
+  if (response.total_pages === pinnedTotalPages) return;
+  throw new UnstablePageError(
+    response.current_page,
+    `total_pages changed from ${pinnedTotalPages} to ${describeMetadataValue(response.total_pages)}`,
+  );
+}
+
 export function appendPage<T>(
   response: PaginatedResponse<T>, pinnedTotalPages: number, seenIds: Set<string>, allItems: T[],
   pinnedTotalItems = response.total_items,
@@ -98,12 +106,7 @@ export function appendPage<T>(
     count > pinnedTotalItems || (page === pinnedTotalPages && count !== pinnedTotalItems))) {
     throw new UnstablePageError(page, "total_items changed or disagrees with returned rows");
   }
-  if (response.total_pages !== pinnedTotalPages) {
-    throw new UnstablePageError(
-      page,
-      `total_pages changed from ${pinnedTotalPages} to ${describeMetadataValue(response.total_pages)}`,
-    );
-  }
+  assertSamePageCount(response, pinnedTotalPages);
   // Even an identical repeated row can mean another one shifted out
   // of view. A terminal empty page remains valid for exact multiples.
   if (page < response.total_pages && response.items.length === 0) {

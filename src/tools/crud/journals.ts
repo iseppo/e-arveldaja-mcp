@@ -39,7 +39,7 @@ import {
   validatePostingsBalanced,
   validateUpdateFields,
 } from "./shared.js";
-import { isMutationIndeterminate } from "../../mutation-outcome.js";
+import { isMutationIndeterminate, requireCreatedId } from "../../mutation-outcome.js";
 import { stopBeforeNextItem } from "../../invocation-stop.js";
 import { CompanySwitchConfirmationRequiredError } from "../../connection-safety.js";
 import { JOURNAL_TITLE_MAX_LENGTH, journalTitleLengthMessage } from "../../api/journals.api.js";
@@ -417,6 +417,7 @@ export function registerJournalTools(server: McpServer, api: ApiContext, runtime
         cl_currencies_id: params.cl_currencies_id ?? "EUR",
         postings,
       });
+      requireCreatedId(result, "journal", "Look for it with list_journals (same date and title).");
       logAudit({
         tool: "create_journal", action: "CREATED", entity_type: "journal",
         entity_id: result.created_object_id,

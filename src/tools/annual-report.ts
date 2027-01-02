@@ -22,7 +22,7 @@ import { readOnly, batch, mutate } from "../annotations.js";
 import { isProjectTransaction } from "../transaction-status.js";
 import { validateAccounts, validatePostingDimensions } from "../account-validation.js";
 import { toolError } from "../tool-error.js";
-import { isMutationIndeterminate } from "../mutation-outcome.js";
+import { isMutationIndeterminate, requireCreatedId } from "../mutation-outcome.js";
 import { companyLedgerLockScope, withBookingKeyLock } from "../booking-guard.js";
 import {
   ANNUAL_REPORT_ACCOUNT_RULE_VALUES, getCashFlowCategoryRule, getCurrentYearProfitAccountRule, readCurrentYearProfitAccountRule,
@@ -2504,6 +2504,7 @@ export function registerAnnualReportTools(server: McpServer, api: ApiContext, ru
               cl_currencies_id: "EUR",
               postings: postingsByProposal[proposalIndex]!,
             });
+            requireCreatedId(result, "closing journal", "Look for it in the journals of the closing date.");
           } catch (error: unknown) {
             const outcomeUnknown = isMutationIndeterminate(error);
             const createdIds = created

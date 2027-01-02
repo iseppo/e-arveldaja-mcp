@@ -14,6 +14,7 @@ import { normalizeVatValue } from "../../document-identifiers.js";
 import { resolveOwnCompanyIdentifiers } from "../own-company-identity.js";
 import type { Client } from "../../types/api.js";
 import type { ApiContext } from "./shared.js";
+import { requireCreatedId } from "../../mutation-outcome.js";
 import {
   coerceId,
   idParam,
@@ -182,6 +183,7 @@ export function registerClientTools(server: McpServer, api: ApiContext): void {
       send_invoice_to_email: false,
       send_invoice_to_accounting_email: false,
     });
+    requireCreatedId(result, "client", "Look for it with list_clients (same name and registry code).");
     logAudit({
       tool: "create_client", action: "CREATED", entity_type: "client",
       entity_id: result.created_object_id,

@@ -19,11 +19,11 @@ const OTHER_BANK = 101;
 const EXPENSE = 4000;
 const MINUTE = 60_000;
 /**
- * GETs of a report's full walk of `/journals` (4 pages) and `/transactions` (3): it reads the
- * last page before the others and page 1 after them, to prove that no row moved meanwhile.
+ * GETs of a report's full walk of `/journals` (4 pages) and `/transactions` (3): it reads
+ * page 1 again at the end, to prove that no row moved meanwhile.
  */
-const WALK = 4 + 2;
-const ROWS_WALK = 3 + 2;
+const WALK = 4 + 1;
+const ROWS_WALK = 3 + 1;
 type Params = { page?: number; modified_since?: string };
 type Get = (path: string, params?: Params) => Promise<unknown>;
 type Rows = PaginatedResponse<{ id: number }>;
@@ -187,8 +187,8 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     ["399 to 400", 149, 1, 0, 3],
     ["400 to 401", 150, 1, 0, 2],
     ["400 to 399", 150, 0, 1, 2 + WALK],
-    // The full walk of exactly 400 rows reads pages 1-4 twice around the empty page 5.
-    ["401 to 400", 151, 0, 1, 3 + 9 + 2],
+    // The full walk of exactly 400 rows reads pages 1-4, the empty page 5 and page 1 again.
+    ["401 to 400", 151, 0, 1, 3 + 5 + 1],
   ])("counts rows at a multiple of 100: %s", async (_name, manual, created, deleted, expected) => {
     const { ledger, elsewhere, report } = await walked({ manual });
     for (let index = 0; index < created; index++) await elsewhere.post("/journals", journal("Uus"));
@@ -373,8 +373,10 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
         }
         return answer;
       };
-      await w.ledger.api.journals.listAll({ reportOnly: true });
+      const walk = new Set((await w.ledger.api.journals.listAll({ reportOnly: true })).map(row => row.id));
       w.client.get = recorded;
+      // The interrupted walk itself misses no row that was there all along.
+      expect(ids.filter((id, index) => !deleted.includes(index) && !walk.has(id))).toEqual([]);
       w.later(3);
       // `report` compares with the server's list.
       await w.report();

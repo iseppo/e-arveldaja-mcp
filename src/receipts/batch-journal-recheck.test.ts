@@ -106,8 +106,10 @@ describe("receipt batch journal recheck before each create (P4)", () => {
     };
     const two = await count(2);
     const five = await count(5);
-    // 1200 journals are 25 pages. Before P4 every receipt walked them again: 28 GETs per receipt, 75 journal pages for two.
-    expect([two.whole, five.whole]).toEqual([25, 25]);
+    // 1200 journals are 12 full pages and the empty 13th that RIK announces at a multiple of 100. That empty page is
+    // read second and the others after it, so only page 1 is read again at the end: 14 GETs.
+    // (That every row arrives is swept in base-resource.test.ts.) Before P4 every receipt walked the list again.
+    expect([two.whole, five.whole]).toEqual([14, 14]);
     expect([two.window, five.window]).toEqual([2, 5]);
     expect((five.total - two.total) / 3).toBe(4);
   });

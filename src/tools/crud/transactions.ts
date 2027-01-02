@@ -12,7 +12,7 @@ import { toolError } from "../../tool-error.js";
 import { toolResponse } from "../../tool-response.js";
 import { equityReviewParam, lifecycleHandler } from "./lifecycle-handler.js";
 import { isNotFoundHttpError, isRateLimitCooldownError } from "../../http-client.js";
-import { isMutationIndeterminate } from "../../mutation-outcome.js";
+import { isMutationIndeterminate, requireCreatedId } from "../../mutation-outcome.js";
 import {
   uncertainClientRollback,
   CamtReviewRequired,
@@ -645,6 +645,7 @@ export function registerTransactionTools(server: McpServer, api: ApiContext, run
       ...createFields,
       cl_currencies_id: params.cl_currencies_id ?? "EUR",
     }, direction);
+    requireCreatedId(result, "bank transaction", "Look for it with list_transactions (same date, amount and bank account).");
     logAudit({
       tool: "create_transaction", action: "CREATED", entity_type: "transaction",
       entity_id: result.created_object_id,

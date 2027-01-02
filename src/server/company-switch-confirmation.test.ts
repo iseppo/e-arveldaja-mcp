@@ -405,7 +405,10 @@ describe("owner confirmation after switch_connection (GEAR S18)", () => {
 
       // A create answered without a valid ID is not a verified write either.
       own.failNextClient = "noId";
-      await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      const unnamed = await client.callTool({ name: "create_client", arguments: { ...newClient, owner_confirmed_company_switch: true } });
+      expect(unnamed.isError).toBe(true);
+      expect(payloadOf(unnamed)).toMatchObject({ category: "mutation_indeterminate" });
+      expect(JSON.stringify(payloadOf(unnamed))).toContain("list_clients");
       expect(payloadOf(await client.callTool({ name: "create_client", arguments: newClient })).category)
         .toBe("owner_confirmation_required_after_company_switch");
       expect(own.writes).toEqual(["POST /clients (body409)", "POST /clients (noId)"]);
