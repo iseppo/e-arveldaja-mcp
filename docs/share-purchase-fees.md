@@ -42,7 +42,15 @@ If you sell part of a holding at cost, the same share of the fee leaves with it.
 - Material errors from earlier years are corrected retrospectively. Small amounts may be immaterial, but that is for you and your accountant to decide.
 - Moving to another type of report can change the method. See the next section.
 
-The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit. If your shares are kept at cost, this includes the fee for a dollar exchange that was made for one purchase but is in expenses. Other dollar exchange fees are shown separately and are not a mismatch. If an entry does not show whether the exchange was made for one purchase, the check says so. An expense inside a monthly entry at cost is shown for information only, because that entry cannot show what the expense was for.
+The yearly check compares the annual report you file with how your shares are booked, and lists the entries and fees that do not fit. It reports a mismatch when:
+
+- the saved choice for purchase fees is the other method;
+- your shares should be at cost, but a purchase fee is in expenses or an entry is marked as fair value;
+- your shares should be at fair value, but an entry is marked as cost.
+
+It asks you, and does not report a mismatch, when the entries cannot prove one. If your shares are kept at cost, this includes the fee of a dollar exchange that is in expenses although one purchase came right after it. It also asks about shares for which no method is known, and about an account that holds both other shares and those of a Lightyear account without movements that year.
+
+Other dollar exchange fees are shown separately and are not a mismatch. An expense inside a monthly entry at cost is shown for information only, because that entry cannot show what the expense was for.
 
 Entries you made yourself are not judged. If your report keeps shares at cost, the check asks about those that raise the value of shares together with income, or that book an expense beside the shares. A company that reports under another standard, such as IFRS, gets no conclusion.
 
