@@ -102,11 +102,13 @@ export function calculateAnnualCashFlow(input: Input) {
     const live=(source:Journal)=>source.registered&&!source.is_deleted;
     let open=openOtherPurpose.get(key);
     if(!open) {
+      // A client's earlier payment may have settled an opening payable that names no client.
+      const openingOwed=input.journals.some(source=>live(source)&&source.operation_type==="INITIAL"&&source.clients_id==null&&owed(source)>0);
       open=input.journals.filter(source=>{
         if(!live(source)||source.operation_type==="INITIAL"||!(owed(source)>0)||
           !source.postings.some(p=>!p.is_deleted&&p.type===payment.type&&rawAmount(p)!==0&&!cash.has(p.accounts_id)&&
             !settling(p.accounts_id)&&!chart.get(p.accounts_id)?.is_vat_account&&role(p.accounts_id)!=="operating")) return false;
-        const carried=source.effective_date>=input.dateFrom?Infinity:input.journals.filter(other=>live(other)&&other.effective_date<input.dateFrom&&
+        const carried=source.effective_date>=input.dateFrom||(source.clients_id!=null&&openingOwed)?Infinity:input.journals.filter(other=>live(other)&&other.effective_date<input.dateFrom&&
           (source.clients_id==null||other.clients_id===source.clients_id)).reduce((s,other)=>s+owed(other),0);
         return Math.min(owed(source),carried)-(linkedAmount.get(`${source.operation_type}:${source.operations_id}`)??0)>0.000001;
       });
