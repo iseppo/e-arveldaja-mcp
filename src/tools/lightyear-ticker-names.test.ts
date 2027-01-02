@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
-import { withReading } from "../lightyear/movement-list.js";
+import { isReplacement, withReading } from "../lightyear/movement-list.js";
 import { parseAccountStatement } from "../lightyear/csv.js";
-import { files, forgetBooks, TODAY } from "../__fixtures__/lightyear-books.js";
-import { apr, at, basis, history, mar, monthly, posting, reading } from "../__fixtures__/lightyear-property-history.js";
+import { files, forgetBooks, input, TODAY } from "../__fixtures__/lightyear-books.js";
+import { apr, at, basis, history, jun, mar, may, monthly, posting, reading } from "../__fixtures__/lightyear-property-history.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { twinIncome, twinOrder, twinRows, type Twin } from "../__fixtures__/lightyear-twin.js";
 
@@ -101,4 +101,46 @@ it("holds a late row under another name while its day was not read again", () =>
   const whole = withReading(late.list, { rows: csv(buy), from: "2026-02-15", through: apr, observedOn: "2026-05-11" }, since, late.covered);
   expect(whole.list.get(key("BUY", "SAP.DE"))?.changed).toBe("gone");
   expect(whole.list.get(key("BUY", "SAP"))?.changed).toBeUndefined();
+  expect(isReplacement(whole.list.get(key("BUY", "SAP.DE"))!, whole.list.get(key("BUY", "SAP"))!)).toBe(true);
+});
+
+describe.each(["csv", "mcp"] as const)("three readings of one purchase, the first from %s", source => {
+  it.each(["no lots", "fifo", "weighted_average"])("never book it twice and accept the answer (%s)", async method => {
+    const h = history(1, 0, 0), buy = inCsv(twinOrder(at(day), "Buy", "SAP", 1, 100)), sale = inCsv(twinOrder(at("2026-05-15"), "Sell", "SAP", 1, 130));
+    const lots = method === "no lots" ? {} : { cost_basis: { ...basis, method } }, second = other[source];
+    expect((await h.call({ ...reading([buy], mar, source), ...lots })).created).toHaveLength(1);
+    // The order settles late, so a reading from the next day shows it too. A CSV lists orders by their own day.
+    buy.item.bookedTime = "2026-03-12T09:00:00Z";
+    const partial = input({ source: second, from: "2026-03-11", readFrom: "2026-03-11", through: apr }, [], [buy]);
+    for (const _ of ["read", "read again"]) {
+      const late = await h.call(partial);
+      expect(late.created, late.text).toEqual([]);
+      if (second === "mcp") expect(late.text).toContain("from 2026-03-09 or earlier");
+    }
+    const asked = await h.call(reading([buy], may, second));
+    expect(asked.created, asked.text).toEqual([]);
+    expect(asked.dry.needs_decision?.map(q => q.journal_id), asked.text).toEqual([9001]);
+    const next = reading([buy, sale], jun, second);
+    const sold = await h.call(next, "trades", { 9001: [key("BUY", tickerOf[second])] });
+    if (method === "no lots") {
+      expect(sold.created, sold.text).toEqual([]);
+      expect(h.live()).toHaveLength(1);
+    } else {
+      expect(sold.created.map(j => j.postings), sold.text).toEqual([expect.arrayContaining([posting(1120, 130), posting(1550, -100), posting(8330, -30)])]);
+      expect(h.live()).toHaveLength(2);
+    }
+  });
+});
+
+it("accepts the answer when the late purchase also has other amounts now", async () => {
+  const h = history(1, 0, 0), buy = inCsv(twinOrder(at(day), "Buy", "SAP", 1, 100)), corrected = twinOrder(at(day), "Buy", "SAP", 1, 101);
+  expect((await h.call({ ...reading([buy], mar, "csv"), cost_basis: basis })).created).toHaveLength(1);
+  for (const shown of [buy, corrected, corrected]) {
+    shown.item.bookedTime = "2026-03-12T09:00:00Z";
+    const late = await h.call(input({ source: "mcp", from: "2026-03-11", readFrom: "2026-03-11", through: apr }, [], [shown]));
+    expect(late.created, late.text).toEqual([]);
+  }
+  const asked = await h.call(reading([corrected], may));
+  expect(asked.created, asked.text).toEqual([]);
+  expect(asked.dry.needs_decision?.[0]?.rows.map(row => row.reference).join(), asked.text).toContain(key("BUY", "SAP"));
 });
