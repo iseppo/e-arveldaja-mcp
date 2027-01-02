@@ -20,7 +20,7 @@ import { unwrapUntrustedOcr } from "../mcp-json.js";
 import { accountBindingRefusal, AccountNotBankBindableError } from "../banking/account-binding-refusal.js";
 import { resolvePayrollLiability, type PayrollLiabilityResolution } from "../banking/salary-payment.js";
 import {
-  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, partlyPaidBar, duplicatePaymentBar, OPEN_AMOUNT_FROM_LINKS_WARNING, TransactionMaterialDriftError,
+  compareBankTransactionMaterial, snapshotBankTransaction, snapshotLinkedInvoice, changedLinkedInvoiceFields, DIRECTION_TYPE_CONFLICT, INVOICE_DIRECTION_CONFLICT, invoiceAllocationBar, partlyPaidBar, duplicatePaymentBar, openAmountFromLinksWarning, TransactionMaterialDriftError,
   type BankTransactionMaterialSnapshot, type ExpectedLinkedInvoices, type InvoiceTable, type LinkedInvoiceMaterialSnapshot,
 } from "../banking/transaction-material-snapshot.js";
 export { TransactionMaterialDriftError } from "../banking/transaction-material-snapshot.js";
@@ -818,7 +818,7 @@ export class TransactionsApi extends BaseResource<Transaction> {
     }
     const registration = await this.writer.registerTransaction(id, body);
     if (registration.status === "success") {
-      return provenCents.size === 0 ? registration.response : { ...registration.response, warnings: [OPEN_AMOUNT_FROM_LINKS_WARNING] };
+      return provenCents.size === 0 ? registration.response : { ...registration.response, warnings: [openAmountFromLinksWarning()] };
     }
     const { error } = registration;
     if (registration.status === "indeterminate") {

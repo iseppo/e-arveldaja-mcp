@@ -253,7 +253,7 @@ export const PARTLY_SETTLED_NEXT_ACTION = "For a EUR purchase invoice, show the 
   + "Confirming the row to the receivables or payables account instead leaves the invoice partly paid.";
 
 /** Shown after a further payment: what the proven open amount cannot see. */
-export const OPEN_AMOUNT_FROM_LINKS_WARNING = "The invoice was already partly paid, and its open amount was worked out from the linked payments only. "
+export const openAmountFromLinksWarning = (): string => "The invoice was already partly paid, and its open amount was worked out from the linked payments only. "
   + "A credit, write-off or payment booked by a manual journal on the payables account is not seen: check the supplier's balance on that account. "
   + `The same bank payment entered twice is looked for only within ${DUPLICATE_SCAN_WINDOW_DAYS} days of this row.`;
 
