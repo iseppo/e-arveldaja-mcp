@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { type WorksheetInput, WorksheetError, uniqueRows } from "./annual-worksheet-input.js";
 import { noteReview } from "./annual-notes.js";
-import { limitsCover, ordinaryCompany, screenProfile } from "./annual-worksheet-profile.js";
+import { categoryRule, limitsCover, ordinaryCompany, screenProfile } from "./annual-worksheet-profile.js";
 import { comparisonQueue, explainComparison, type ComparisonDifference } from "./annual-worksheet-comparison.js";
 
 type Component = { account_id: number; amount: number };
@@ -214,8 +214,9 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   const profile = input.profile ?? {};
   const category = screenProfile(profile, val("assets"), b.from, b.to, b.assetsUnconfirmed);
   const { questions, report_contents } = noteReview(input, { from: b.from, rows: worksheetRows, chart: b.chart, relatedActivity: b.relatedActivity,
-    minimum: screenProfile(profile, val("assets"), b.from, b.to).minimum_screen, confirmed: category.minimum_screen !== null,
-    supported: ordinaryCompany(profile), periodCovered: limitsCover(b.from, b.to), assurance: category.assurance });
+    minimum: screenProfile(profile, val("assets"), b.from, b.to).minimum_screen, confirmed: !b.assetsUnconfirmed,
+    supported: ordinaryCompany(profile), periodCovered: limitsCover(b.from, b.to), to: b.to,
+    previousCategory: profile.previous_category, rule: categoryRule(profile, val("assets"), val("revenue"), b.from, b.to), assurance: category.assurance });
   const comparativeProfit = priorValue("net_profit");
   const comparativeRetained = priorValue("retained");
   const openingTotal = roundMoney(b.openingRetained + b.priorResult);

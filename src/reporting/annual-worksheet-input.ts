@@ -40,7 +40,7 @@ export const worksheetSchema = z.object({
     average_employees: z.number().finite().min(0).max(1e7).optional(),
     selected: category.optional(), first_year: z.boolean().optional(),
     previous_category: category.optional().describe("Applicable prior category, not the voluntary report format."),
-    previous_exceeded: z.boolean().optional().describe("Did the company exceed that category's limits on the preceding report date too?"),
+    previous_exceeded: z.boolean().optional().describe("Did the company exceed at least two of that category's three limits on the preceding report date too?"),
     net_assets_compliant: z.boolean().optional(),
   }).strict().optional(),
   previous: z.object({ ...source, approved: z.literal(true),

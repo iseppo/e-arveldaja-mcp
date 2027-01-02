@@ -99,7 +99,7 @@ describe("annual report parts and notes", () => {
     for (const selected of ["micro", "small"]) {
       const [a, b] = [sheet({ selected }), sheet({ selected }, next)];
       expect(b.questions).toEqual(a.questions);
-      expect(b.report_contents.caution_et).toContain("Piirmäärade kontroll seda perioodi ei kata");
+      expect(b.report_contents.caution_et).toMatch(/piirmäärade kontroll alles lisandub.*Üks aasta üle piirmäärade kategooriat ei muuda/);
     }
   });
 
@@ -112,13 +112,70 @@ describe("annual report parts and notes", () => {
       [sheet({}), "Vali enne aruande kategooria"],
       [sheet({ selected: "micro", annual_income: 1_000_000 }, { assets: 500_000 }), "lubatust väiksem"],
       [sheet({ selected: "micro", average_employees: undefined }), "ei ole kinnitatud"],
-      [sheet({ selected: "micro", first_year: false, previous_category: "small" }), "ei ole kinnitatud"],
+      [sheet({ selected: "micro", first_year: false }), "ei ole kinnitatud"],
     ];
     for (const [s, reason] of cases) {
-      expect(s.report_contents).toEqual({ report_type: null, caution_et: expect.stringContaining(reason) });
+      expect(s.report_contents).toMatchObject({ report_type: null, caution_et: expect.stringContaining(reason) });
+      expect(s.report_contents.parts).toBeUndefined();
       expect(s.questions).toHaveLength(12);
       expect(new Set(s.questions.map(q => q.level))).toEqual(new Set(["check"]));
     }
+  });
+
+  describe("two-year rule", () => {
+    const over = { first_year: false, previous_category: "micro", annual_income: 950_000, average_employees: 3 };
+    const big = { assets: 500_000, revenue: 940_000 };
+    const plain = (s: Sheet) => s.report_contents.category_rule_et?.replace(/\s/g, " ");
+
+    it("keeps the category and its list in the first year over the limits", () => {
+      const s = sheet({ ...over, selected: "micro", previous_exceeded: false }, big);
+      expect(s.report_contents.report_type).toBe("micro_abridged");
+      expect(plain(s)).toContain("tulu 950 000 eurot (piir 900 000); varad 500 000 eurot (piir 450 000).");
+      expect(plain(s)).not.toContain("töötajaid");
+      expect(plain(s)).toMatch(/jääb kategooriaks mikroettevõtja.*järgmisel aastal ületatakse jälle.*väikeettevõtja ja selle pikem lisade nimekiri/);
+    });
+
+    it("moves to the next category in the second year over the limits", () => {
+      const profile = { ...over, previous_exceeded: true };
+      expect(sheet({ ...profile, selected: "micro" }, big).report_contents).toMatchObject({ report_type: null,
+        caution_et: expect.stringContaining("lubatust väiksem"), category_rule_et: expect.stringMatching(/teine aasta järjest, seega kehtib nüüd väikeettevõtja/) });
+      expect(sheet({ ...profile, selected: "small" }, big).report_contents.report_type).toBe("small_abridged");
+    });
+
+    it("asks one question and shows no final list while the previous year is unknown", () => {
+      for (const selected of ["micro", "small"])
+        expect(sheet({ ...over, selected }, big).report_contents).toMatchObject({ report_type: null,
+          category_rule_et: expect.stringMatching(/Kas ettevõte ületas vähemalt kaks piirmäära kolmest ka eelmisel aruandekuupäeval\?/) });
+      expect(sheet({ ...over, selected: "medium" }, big).report_contents).toMatchObject({ report_type: "full", caution_et: expect.stringContaining("ei ole veel lõplik") });
+    });
+
+    it("keeps a move to a smaller category a check without claiming that two years are needed", () => {
+      const profile = { first_year: false, previous_category: "small" };
+      const s = sheet({ ...profile, selected: "micro" });
+      expect(s.report_contents).toMatchObject({ report_type: null, caution_et: expect.stringContaining("tuleb enne kontrollida") });
+      expect(plain(s)).toMatch(/juba esimesel aruandekuupäeval.*ainult kategooria kaotamise kohta/);
+      const held = sheet({ ...profile, selected: "small" });
+      expect(held.report_contents.report_type).toBe("small_abridged");
+      expect(held.report_contents.caution_et).toBeUndefined();
+    });
+
+    it("offers sales revenue when only total income pushes the company over", () => {
+      const profile = { ...over, selected: "micro", previous_exceeded: false };
+      expect(plain(sheet(profile, { ...big, revenue: 800_000 }))).toContain("Müügitulu (800 000 eurot) järgi jääks ettevõte piiridesse");
+      expect(plain(sheet(profile, big))).not.toContain("piiridesse");
+      expect(plain(sheet(profile, big))).toContain("võib kogutulu asemel võrrelda müügitulu");
+    });
+
+    it("says that one limit alone changes nothing, and is silent within the limits", () => {
+      const profile = { ...over, annual_income: 1000, selected: "micro" };
+      expect(plain(sheet(profile, big))).toMatch(/^Üle mikroettevõtja piirmäära on sel aastal varad.*Üks aasta üle piirmäärade kategooriat ei muuda/);
+      expect(sheet(profile, big).report_contents.report_type).toBe("micro_abridged");
+      expect(plain(sheet(profile))).toBeUndefined();
+    });
+
+    it("uses this year's figures alone in the first financial year", () => {
+      expect(plain(sheet({ selected: "small", annual_income: 950_000 }, big))).toContain("Esimesel aastal eelmist aruandekuupäeva ei ole");
+    });
   });
 
   it("marks the list as conditional while total assets can still change", () => {

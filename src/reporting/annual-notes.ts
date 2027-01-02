@@ -1,6 +1,6 @@
 import type { Account } from "../types/api.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import { FULL_NOTES_FROM_2027, GENERAL_NOTE_QUESTIONS, NOTE_LEVEL_NAMES, NOTE_TOPICS, REPORT_NOTES, REPORT_SCOPES, REPORT_TITLES,
+import { FULL_NOTES_FROM_2027, GENERAL_NOTE_QUESTIONS, NOTE_LEVEL_NAMES, NOTE_TOPICS, REPORT_NOTES, REPORT_SCOPES, REPORT_TITLES, TWO_YEAR_RULE,
   reportParts, type Note, type NoteLevel, type NoteTopic, type ReportType } from "../estonian-tax-rules-annual-notes.js";
 import type { WorksheetInput } from "./annual-worksheet-input.js";
 import { loanRole } from "./year-check/loans.js";
@@ -80,6 +80,9 @@ interface Facts {
   confirmed: boolean;
   supported: boolean;
   periodCovered: boolean;
+  to: string;
+  previousCategory?: string;
+  rule?: { state: string; text?: string };
   assurance: string;
   rows: Row[];
   chart: Account[];
@@ -93,11 +96,17 @@ function chooseReport(selected: string | undefined, f: Facts): { type: ReportTyp
   if (!f.supported) return none("Nimekiri on ainult tavalisele OÜ-le, kes koostab konsolideerimata aruande Eesti standardi (EFS) ja skeemi 1 järgi ega kuulu kontserni. Kinnita need andmed või kontrolli lisasid eraldi.");
   if (f.from < "2024-01-01") return none("Nimekiri on ainult majandusaastatele, mis algasid 01.01.2024 või hiljem.");
   if (!selected) return none("Vali enne aruande kategooria. Lisade nimekiri sõltub sellest.");
-  if (selected === "medium" || selected === "large") return { type: "full" };
+  const open = f.rule?.state === "unknown";
+  if (selected === "medium" || selected === "large") return { type: "full", ...(open && { caution_et: "Nimekiri ei ole veel lõplik. Vasta enne kategooria küsimusele." }) };
   const type = selected === "micro" ? "micro_abridged" : "small_abridged";
-  if (!f.periodCovered) return { type, caution_et: "Piirmäärade kontroll seda perioodi ei kata. Nimekiri kehtib, kui ettevõte võib selle aruande valida." };
-  if (!f.minimum) return none("Kategooria ei ole kinnitatud. Vasta enne kategooria küsimustele (category.attention).");
-  if (order.indexOf(selected) < order.indexOf(f.minimum)) return none("Valitud kategooria on lubatust väiksem. Vali kategooria uuesti.");
+  if (!f.periodCovered) return { type, caution_et: (f.to > "2026-12-31" ? "2027. aastal või hiljem lõppeva aasta piirmäärade kontroll alles lisandub."
+    : "Piirmäärade kontroll seda perioodi ei kata.") + " Nimekiri kehtib, kui ettevõte võib selle aruande valida. " + TWO_YEAR_RULE };
+  if (open) return none("Kategooria oleneb ühest vastusest, vaata category_rule_et.");
+  // The category held so far is never too small when this year's figures are smaller.
+  if (f.rule?.state === "smaller" && f.previousCategory) {
+    if (order.indexOf(selected) < order.indexOf(f.previousCategory)) return none("Väiksema kategooria valimist tuleb enne kontrollida, vaata category_rule_et.");
+  } else if (!f.minimum) return none("Kategooria ei ole kinnitatud. Vasta enne kategooria küsimustele (category.attention).");
+  else if (order.indexOf(selected) < order.indexOf(f.minimum)) return none("Valitud kategooria on lubatust väiksem. Vali kategooria uuesti.");
   return { type, ...(!f.confirmed && { caution_et: "Varade summa võib veel muutuda. Nimekiri kehtib, kui kategooria jääb samaks." }) };
 }
 
@@ -105,6 +114,8 @@ interface ReportContents {
   /** Null when no list applies. `caution_et` then says why. */
   report_type: ReportType | null;
   title_et?: string;
+  /** RPS § 2 lg 6 for this company: limits exceeded, the category that applies and what next year may bring. */
+  category_rule_et?: string;
   caution_et?: string;
   edition?: string;
   levels_et?: Record<NoteLevel, string>;
@@ -139,8 +150,9 @@ export function noteReview(input: WorksheetInput, f: Facts) {
     return { ...row, status: reply ? "owner_supplied" : "open",
       answer: wrapUntrustedOcr(reply?.answer), evidence: wrapUntrustedOcr(reply?.evidence) };
   });
-  const report_contents: ReportContents = !type ? { report_type: null, caution_et } : {
-    report_type: type, title_et: REPORT_TITLES[type], ...(caution_et && { caution_et }),
+  const category_rule = f.supported && f.rule?.text ? { category_rule_et: f.rule.text } : {};
+  const report_contents: ReportContents = !type ? { report_type: null, caution_et, ...category_rule } : {
+    report_type: type, title_et: REPORT_TITLES[type], ...(caution_et && { caution_et }), ...category_rule,
     edition: from2027 ? "majandusaasta algus 01.01.2027 või hiljem" : "majandusaasta algus 2024–2026",
     levels_et: NOTE_LEVEL_NAMES, parts: reportParts(type, { selected, assurance: f.assurance,
       revenue: !!f.rows.find(r => r.id === "revenue")?.current_eur, lowNetAssets: evidence.net_assets?.seen_in_books === true }), scope_et: REPORT_SCOPES[type] };

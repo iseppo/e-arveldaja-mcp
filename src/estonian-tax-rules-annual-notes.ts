@@ -165,3 +165,39 @@ export function reportParts(type: ReportType, f: PartFacts) {
       "Kontrolli, kas kohustus kehtib sellele ettevõttele ja aastale.")] : []),
   ];
 }
+
+/** What RPS § 2 lg 6 does with the category held on the previous report date. */
+export type CategoryRuleState = "first_year_over" | "second_year_over" | "unknown" | "smaller" | "new_company" | "same";
+interface CategoryRuleFacts {
+  state: CategoryRuleState;
+  /** Category held so far, and the one this year's figures point to. */
+  held: string;
+  figures: string;
+  /** This year's figures above the limits of the category held, with the limit. */
+  exceeded: string[];
+  /** Sales revenue, when it would keep the company within the limits and total income does not. */
+  salesWithin?: string;
+}
+const categoryNames: Record<string, string> = { micro: "mikroettevõtja", small: "väikeettevõtja",
+  medium: "keskmise suurusega ettevõtja", large: "suurettevõtja" };
+export const TWO_YEAR_RULE = "Üks aasta üle piirmäärade kategooriat ei muuda. Kui kaks piirmäära kolmest ületatakse teist aastat järjest, läheb ettevõte suuremasse kategooriasse (RPS § 2 lg 6).";
+
+/** The two-year rule in plain words. Undefined when no limit was exceeded and nothing changes. */
+export function categoryRuleText({ state, held, figures, exceeded, salesWithin }: CategoryRuleFacts): string | undefined {
+  const now = categoryNames[held], next = categoryNames[figures];
+  if (state === "smaller") return `Selle aasta näitajad mahuvad väiksemasse kategooriasse (${next}). Kategooria tingimused (RPS § 3 p 14–16) saavad täidetud juba esimesel aruandekuupäeval ja kahe aasta reegel (RPS § 2 lg 6) on kirjas ainult kategooria kaotamise kohta. Kontrolli üleminekut enne, kui valid väiksema kategooria. Seni jäta kategooriaks ${now}.`;
+  if (!exceeded.length) return;
+  const over = `Üle ${now} piirmäära on sel aastal ${exceeded.join("; ")}.`;
+  if (state === "same") return `${over} ${TWO_YEAR_RULE}`;
+  const sales = salesWithin
+    ? ` Müügitulu (${salesWithin}) järgi jääks ettevõte piiridesse. Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu. Kui soovid seda, kasuta annual_income väljal müügitulu.`
+    : " Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu.";
+  const longer = held === "micro" || held === "small" ? " ja selle pikem lisade nimekiri" : "";
+  const results: Record<Exclude<CategoryRuleState, "smaller" | "same">, string> = {
+    first_year_over: `Eelmisel aruandekuupäeval ei ületatud kahte piirmäära kolmest, seega jääb kategooriaks ${now} ja kehtib selle lisade nimekiri. Kui järgmisel aastal ületatakse jälle kaks piirmäära kolmest, läheb ettevõte suuremasse kategooriasse, praeguste näitajate järgi on see ${next}${longer}.`,
+    second_year_over: `See on teine aasta järjest, seega kehtib nüüd ${next}${longer} (RPS § 2 lg 6). Järgmisel aastal võrdle näitajaid uue kategooria piirmääradega.`,
+    unknown: `Kas ettevõte ületas vähemalt kaks piirmäära kolmest ka eelmisel aruandekuupäeval? Kui ei, jääb kategooriaks ${now}. Kui jah, kehtib nüüd ${next}${longer} (RPS § 2 lg 6).`,
+    new_company: `Esimesel aastal eelmist aruandekuupäeva ei ole, seega on kategooria selle aasta näitajate järgi ${next}.`,
+  };
+  return `${over} ${results[state]}${sales}`;
+}

@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 272689,
+    "toolsListBytes": 272711,
     "descriptionsBytes": 33043,
-    "inputSchemasBytes": 206594,
+    "inputSchemasBytes": 206616,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -5901,7 +5901,7 @@
                     "type": "string"
                   },
                   "previous_exceeded": {
-                    "description": "Did the company exceed that category's limits on the preceding report date too?",
+                    "description": "Did the company exceed at least two of that category's three limits on the preceding report date too?",
                     "type": "boolean"
                   },
                   "schema": {
