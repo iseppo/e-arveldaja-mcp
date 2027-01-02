@@ -149,6 +149,7 @@ describe("equal transfers between the same accounts", () => {
     nothingBooks(dry);
     expect([...dry.ambiguous_refless, ...dry.ambiguous_pairs]).toEqual([]);
     expect(dry.already_handled.map(row => [row.transaction_id, row.existing_journal_id]).sort()).toEqual([[out2, j2], [in1, j1]].sort());
+    for (const row of dry.already_handled) expect(row.reason).toContain("count the equal transfers on both bank statements");
   });
 
   it.each([false, true])("a booking 4 days later is named, never called missing (first incoming row waiting: %s)", async waiting => {
@@ -184,6 +185,34 @@ describe("equal transfers between the same accounts", () => {
     nothingBooks(dry);
     expect([...dry.already_handled.map(row => row.transaction_id), ...dry.ambiguous_refless.flatMap(row => row.transaction_ids)].sort()).toEqual([out2, out3].sort());
     expect(JSON.stringify(dry.ambiguous_refless)).not.toContain("not booked yet");
+  });
+
+  const dryWithDeletes = async (w: ReturnType<typeof setup>) =>
+    parseToolPayload<ReconInterAccountPayload>((await w.world.recon({ delete_proposed_mirrors: true })).content[0]!.text);
+
+  it.each([true, false])("offers no deletion when two journals could be the row's booking (an own booked row beside them: %s)", async ownBooked => {
+    // The other rows of the booked transfers were deleted earlier; this outgoing row is a transfer of its own.
+    const w = setup();
+    if (ownBooked) await w.confirmInUi(await w.row(LHV_A, LHV_B, -600), LHV_B, 600);
+    for (let i = 0; i < 2; i++) await w.confirmInUi(await w.row(LHV_B, LHV_A, 600), LHV_A, 600);
+    const out4 = await w.row(LHV_A, LHV_B, -600);
+    const dry = await dryWithDeletes(w);
+    expect(dry.already_handled).toEqual([expect.objectContaining({ transaction_id: out4, reason: expect.stringContaining("count the equal transfers on both bank statements") })]);
+    expect(dry.already_handled[0]).not.toHaveProperty("mirror_proposal");
+    expect(dry.already_handled[0]).not.toHaveProperty("next_action");
+    await w.world.recon({ execute: true, delete_proposed_mirrors: true, plan_handle: dry.plan_handle });
+    expect(w.ledger.transactions.get(out4)?.status).toBe("PROJECT");
+  });
+
+  it.each(["before", "while"])("a second possible booking made %s the approved deletion runs stops it", async when => {
+    const { w, out2 } = await bothBooked(0);
+    const dry = await dryWithDeletes(w);
+    expect(dry.already_handled.find(row => row.transaction_id === out2)).toHaveProperty("mirror_proposal");
+    const book = async () => { await w.confirmInUi(await w.row(LHV_B, LHV_A, 600), LHV_A, 600); };
+    if (when === "before") { await book(); w.ledger.api.journals.invalidateListCache(); w.ledger.api.transactions.invalidateListCache(); } else afterRematch(w, book);
+    const text = (await w.world.recon({ execute: true, delete_proposed_mirrors: true, plan_handle: dry.plan_handle })).content[0]!.text;
+    expect(text).toContain(when === "before" ? "plan_drift" : "mirror_not_unique");
+    expect(w.ledger.transactions.get(out2)?.status).toBe("PROJECT");
   });
 
   it("deleting the proposed mirrors leaves both transfers booked once", async () => {

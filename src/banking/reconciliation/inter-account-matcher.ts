@@ -546,6 +546,24 @@ export function nearbyTransferJournals(
 }
 
 /**
+ * The other journals that could book this row as well as `journalId` does: they
+ * move its amount the same way within `maxGap` days, and neither register nor
+ * name another row of its account, nor are `taken` by one. With any of them the
+ * row may be an equal transfer that is not booked, so it is never offered for
+ * deletion. None when `journalId` carries the row's own bank reference.
+ */
+export function otherPossibleBookings(
+  journals: readonly Journal[], rows: readonly Transaction[], tx: Transaction, targetDim: number, amountEur: number,
+  journalId: number, taken: ReadonlySet<number>, maxGap: number,
+): number[] {
+  if (journalsClaimingTransferReference([tx], journals.filter(journal => journal.id === journalId)).length > 0) return [];
+  const registersOwnRow = journalRegistersRowOn(tx.accounts_dimensions_id, rows);
+  const namesAnotherRow = journalNamesAnotherRowOf(tx, rows);
+  return nearbyTransferJournals(journals, tx, targetDim, amountEur, journal => journal.id === journalId || taken.has(journal.id!) ||
+    registersOwnRow(journal) || namesAnotherRow(journal), maxGap);
+}
+
+/**
  * The journals that already book the transfer `tx` would book against
  * `targetDim`: {@link nearbyTransferJournals} within `maxGap` days at one of
  * `amountsEur`, moving the row's account the way the row does. A stored `D`

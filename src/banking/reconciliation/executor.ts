@@ -100,6 +100,7 @@ import {
   journalNamesAnotherRowOf,
   journalRegistersForeignRow,
   nearbyTransferJournals,
+  otherPossibleBookings,
   possibleFeePair,
   hasMirrorPostingEvidence,
   journalMovesTransfer,
@@ -1349,6 +1350,8 @@ function requiresCurrencyReview(a: Transaction, b: Transaction): boolean {
 const SAME_KEY_JOURNAL_TAKEN_REASON =
   "An existing or planned transfer journal with the same amount, date and accounts already covers another row, and its reference does not tell them apart: this may be a genuine second transfer or a duplicate mirror leg. Check both statements. Only if it is a real second transfer, confirm one row of it inline, never both legs.";
 
+const COUNT_EQUAL_TRANSFERS = "count the equal transfers on both bank statements before treating it as booked";
+
 const currencyReviewReason = "The transfer legs differ in currency or nominal amount. A shared EUR value alone cannot prove the distribution. " + ONE_TRANSFER_ONE_LEG;
 
 // Every claimant is measured against the same journal, even if an earlier
@@ -1577,6 +1580,11 @@ export async function runInterAccountMatching(
       Math.min(outDay, inDay) - maxGap * DAY_MS, Math.max(outDay, inDay) + maxGap * DAY_MS);
     return otherLabelled.length > 0 ? { status: "uncovered", kind: "moves_transfer_other_label", journal_ids: otherLabelled } : { status: "none" };
   }
+
+  /** Two rows booked by two journals belong to two equal transfers, so the owner checks the count. */
+  const handledPairReason = (resolution: { journal_id: number; counterpart_journal_id?: number }): string =>
+    resolution.counterpart_journal_id === undefined || resolution.counterpart_journal_id === resolution.journal_id ? "Already journalized"
+      : `Already journalized: the two rows of this pair match two different journals (#${resolution.journal_id}, #${resolution.counterpart_journal_id}) of equal transfers, so ${COUNT_EQUAL_TRANSFERS}`;
 
   /** Review reason for an `uncovered` row, by why its journal(s) do not settle it. */
   function uncoveredReason(resolution: Extract<TransferResolution, { status: "uncovered" }>, amount: number, sourceTitle: string, targetTitle: string): string {
@@ -1925,8 +1933,8 @@ export async function runInterAccountMatching(
       consumedTxIds.add(txOut.id);
       consumedTxIds.add(txIn.id!);
       skippedAlreadyHandled.push(
-        { transaction_id: txOut.id, amount: txOut.amount, date: txOut.date, source_account: dimensionToTitle.get(txOut.accounts_dimensions_id) ?? "", existing_journal_id: resolution.journal_id, reason: "Already journalized" },
-        { transaction_id: txIn.id!, amount: txIn.amount, date: txIn.date, source_account: dimensionToTitle.get(txIn.accounts_dimensions_id) ?? "", existing_journal_id: resolution.counterpart_journal_id ?? resolution.journal_id, reason: "Already journalized" },
+        { transaction_id: txOut.id, amount: txOut.amount, date: txOut.date, source_account: dimensionToTitle.get(txOut.accounts_dimensions_id) ?? "", existing_journal_id: resolution.journal_id, reason: handledPairReason(resolution) },
+        { transaction_id: txIn.id!, amount: txIn.amount, date: txIn.date, source_account: dimensionToTitle.get(txIn.accounts_dimensions_id) ?? "", existing_journal_id: resolution.counterpart_journal_id ?? resolution.journal_id, reason: handledPairReason(resolution) },
       );
       continue;
     }
@@ -2227,7 +2235,7 @@ export async function runInterAccountMatching(
           date: source.date,
           source_account: dimensionToTitle.get(source.accounts_dimensions_id) ?? "",
           existing_journal_id: resolution.journal_id,
-          reason: "Already journalized",
+          reason: handledPairReason(resolution),
         },
         {
           transaction_id: counterpartId,
@@ -2235,7 +2243,7 @@ export async function runInterAccountMatching(
           date: counterpart.date,
           source_account: dimensionToTitle.get(counterpart.accounts_dimensions_id) ?? "",
           existing_journal_id: resolution.counterpart_journal_id ?? resolution.journal_id,
-          reason: "Already journalized",
+          reason: handledPairReason(resolution),
         },
       );
       continue;
@@ -2803,8 +2811,14 @@ export async function runInterAccountMatching(
     if (tx.clients_id == null) await resolveCompanyClientsId();
   }
 
-  // A proposal needs the journal to have no other claimant in this run.
+  // A proposal needs the journal to have no other claimant in this run, and the row no other possible booking.
   for (const { row, proposal } of mirrorProposals) {
+    const others = otherPossibleBookings(guard.journals, listedTx, allTx.get(row.transaction_id)!, row.target_dimension_id!, row.amount_eur!,
+      proposal.journal_id, journalsTakenByOtherRows(skippedAlreadyHandled, listedTx, row), maxGap);
+    if (others.length > 0) {
+      row.reason = `Journal(s) ${[proposal.journal_id, ...others].map(id => `#${id}`).join(", ")} each match this row, so it cannot be told which one books it, or whether it is one more equal transfer that is not booked: ${COUNT_EQUAL_TRANSFERS}. Its deletion is not proposed.`;
+      continue;
+    }
     const claimants = skippedAlreadyHandled.filter(other => other.existing_journal_id === proposal.journal_id).length +
       (mirrorReviewJournalClaims.get(proposal.journal_id) ?? 0);
     if (claimants !== 1) continue;
@@ -2849,6 +2863,13 @@ export async function runInterAccountMatching(
       reasons, maxDateGap: pairDateGaps.get(action.confirmedTxId) ?? maxGap, sourceSide: action.sourceMaterial.trusted_direction === "incoming" ? "D" : "C"};
   }
   return finish(companyClientsId);
+}
+
+/** The journals matched to the other waiting rows of this row's account. */
+function journalsTakenByOtherRows(handled: readonly SkippedAlreadyHandledRow[], rows: readonly Transaction[], row: Pick<SkippedAlreadyHandledRow, "transaction_id">): Set<number> {
+  const accountOf = (id: number) => rows.find(tx => tx.id === id)?.accounts_dimensions_id;
+  return new Set(handled.filter(other => other.transaction_id !== row.transaction_id && accountOf(other.transaction_id) === accountOf(row.transaction_id))
+    .map(other => other.existing_journal_id));
 }
 
 // Helper to build the account distribution used by inter-account confirms.
@@ -3224,7 +3245,8 @@ export async function executeInterAccount(
         || counterpart.accounts_dimensions_id !== action.targetDimensionId
         || !sameAmountToTheCent(counterpart.amount, action.material.amount ?? Number.NaN)) return "mirror_counterpart_drift";
       api.journals.invalidateListCache();
-      const journal = (await api.journals.listAllWithPostings()).find(j => j.id === action.journalId);
+      const journals = await api.journals.listAllWithPostings();
+      const journal = journals.find(j => j.id === action.journalId);
       if (!journal || journal.is_deleted || journal.registered !== true || journal.operation_type !== "TRANSACTION"
         || journal.operations_id !== action.counterpartTransactionId) return "mirror_journal_drift";
       // Sides alone are not enough: the journal must still move the reviewed
@@ -3241,6 +3263,8 @@ export async function executeInterAccount(
       if (competingMirrors(pending, row, action.targetDimensionId, row.amount, journal.effective_date, maxGap, lookups, new Map()).length) {
         return "mirror_not_unique";
       }
+      if (otherPossibleBookings(journals, listed, row, action.targetDimensionId, row.amount, action.journalId,
+        journalsTakenByOtherRows(match.skippedAlreadyHandled, listed, { transaction_id: action.transactionId }), maxGap).length > 0) return "mirror_not_unique";
       return undefined;
     };
     commands.push({
