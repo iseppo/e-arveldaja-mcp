@@ -102,25 +102,38 @@ export function exchangeFees({ entries, isInvestment, isElsewhere }: BookedEntri
   // Through 0.64 a monthly number did not name its members, and the fee of an exchange was always an expense.
   const isOldMonth = ({ journals }: BookedEntry) => journals.some(({ document_number }) => { const number = baseNumber(document_number ?? ""); return MONTH_NUMBER.test(number) && !claimOf(number); });
   const elsewhere = (entry: BookedEntry) => isElsewhere ? debits(entry, (account, dimension) => isElsewhere(account) && !isInvestment(account, dimension)) : [];
-  const links: DollarExchange[] = [], idsOf = ({ journals }: BookedEntry) => journals.map(journal => journal.id).join(" and ");
+  const links: DollarExchange[] = [], unsettled = new Map<BookedEntry, DollarExchange[]>(), idsOf = ({ journals }: BookedEntry) => journals.map(journal => journal.id).join(" and ");
   for (const { conversion, near, day } of possible) {
     const own = linked.find(link => link.conversion === conversion), entry = entryOf.get(conversion.reference);
-    const link = (purchase: InvestmentTrade | undefined) => { if (purchase) links.push(purchase === own?.purchase ? own : { conversion, purchase, cents: feeOfPurchase(conversion.fee_eur_cents, conversion.usd_cents, purchase.pool?.pool_usd_cents ?? 0) }); };
+    const linkTo = (purchase: InvestmentTrade): DollarExchange => purchase === own?.purchase ? own : { conversion, purchase, cents: feeOfPurchase(conversion.fee_eur_cents, conversion.usd_cents, purchase.pool?.pool_usd_cents ?? 0) };
     const inside = near.filter(purchase => entry && entryOf.get(purchase.reference) === entry), isAlone = entry && !isOldMonth(entry) && !entry.keys.some(key => buys.has(key));
-    if (!isAlone || !(debitsOf(entry).length || (entry.keys.length === 1 && elsewhere(entry).length))) { link(own?.purchase ?? (inside.length === 1 ? inside[0] : undefined)); continue; }
+    if (!isAlone || !(debitsOf(entry).length || (entry.keys.length === 1 && elsewhere(entry).length))) {
+      if (own) links.push(own);
+      else if (entry && inside.length === 1) unsettled.set(entry, [...unsettled.get(entry) ?? [], linkTo(inside[0]!)]);
+      continue;
+    }
     // The entry put the fee into the cost of a share, whatever this reading shows next to the exchange.
     const named = purchaseInTitle(entry.journals[0]?.title), among = near.length ? near : day;
     const purchase = named === undefined ? own?.purchase ?? (among.length === 1 ? among[0] : undefined) : [...buys.values()].find(trade => memberHash(trade.reference) === named);
-    if (purchase) { link(purchase); continue; }
+    if (purchase) { links.push(linkTo(purchase)); continue; }
     const unknown = `Entry ${idsOf(entry)} has an exchange fee on the investment account, but it cannot be told which purchase of ${conversion.date} it belongs to. Settle it with the owner, then confirm reconciled lots after that day in cost_basis.`;
     for (const purchase of among) if (!dollars.has(purchase.reference)) dollars.set(purchase.reference, { conversion, purchase, cents: 0, in_cost: 0, is_inside: false, unknown });
+  }
+  /** What the purchases of an entry add to the investment account: without any exchange fee, or with those of `links` and the given others. */
+  const sumOf = (entry: BookedEntry, isExpensed: boolean, others: readonly DollarExchange[] = []) => entry.keys.flatMap(key => buys.get(key) ?? [])
+    .reduce((total, trade) => total + (investmentDebit(trade, rates, isMicro(trade), isExpensed) ?? Number.NaN), isExpensed ? 0 : [...links, ...others].reduce((sum, { conversion, purchase, cents }) =>
+      sum + (isMicro(purchase) && entryOf.get(conversion.reference) === entry && entryOf.get(purchase.reference) === entry ? cents : 0), 0));
+  // This reading does not tie these exchanges. Either it never did and their fees are expenses, or a later movement hides the link. The debit tells.
+  for (const [entry, lost] of unsettled) {
+    const shown = new Set(debitsOf(entry)), fits = (others: readonly DollarExchange[]) => shown.has(sumOf(entry, false, others));
+    if (isOldMonth(entry) || shown.has(sumOf(entry, true)) || fits([])) continue;
+    const ones = lost.filter(link => fits([link]));
+    if (fits(lost)) links.push(...lost); else if (ones.length === 1) links.push(ones[0]!);
   }
   // An entry of several purchases shows one debit: with all the fees, or without them.
   const leavesOut = (entry: BookedEntry) => {
     if (isOldMonth(entry)) return true;
-    const members = entry.keys.flatMap(key => buys.get(key) ?? []), shown = new Set(debitsOf(entry));
-    const exchanged = links.reduce((sum, { conversion, purchase, cents }) => sum + (isMicro(purchase) && entryOf.get(conversion.reference) === entry && entryOf.get(purchase.reference) === entry ? cents : 0), 0);
-    const sum = (isExpensed: boolean) => members.reduce((total, trade) => total + (investmentDebit(trade, rates, isMicro(trade), isExpensed) ?? Number.NaN), isExpensed ? 0 : exchanged);
+    const shown = new Set(debitsOf(entry)), sum = (isExpensed: boolean) => sumOf(entry, isExpensed);
     return shown.has(sum(true)) && !shown.has(sum(false));
   };
   for (const entry of new Set(entryOf.values())) {
