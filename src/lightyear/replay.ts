@@ -104,7 +104,7 @@ export function replayUsd(input: {
         else {
           if (group?.by === "tool" && typeof own === "number" && open === undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });
           // The owner's valuation keeps its amount, but whoever reads it has to know that the USD is not at the rate of that day.
-          if (group?.by === "owner" && typeof step.value === "object" && "rate" in step.value && typeof own === "number" && open === undefined && own !== eur)
+          if (group?.by === "owner" && typeof step.value === "object" && "rate" in step.value && typeof own === "number" && open === undefined && Math.abs(own - eur) > 1) // A cent is rounding.
             byHand.set(step.key, `Entry ${group.ids.join(" and ")} changes the value of the USD by ${euros(eur)} EUR on ${step.date}, but the ECB rate of that day gives ${euros(own)} EUR (difference ${euros(own - eur)} EUR). The posted amount stays. Show the owner, and correct the entry if it is wrong.`);
           apply(eur);
         }

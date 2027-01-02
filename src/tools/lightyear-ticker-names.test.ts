@@ -142,5 +142,5 @@ it("accepts the answer when the late purchase also has other amounts now", async
   }
   const asked = await h.call(reading([corrected], may));
   expect(asked.created, asked.text).toEqual([]);
-  expect(asked.dry.needs_decision?.[0]?.rows.map(row => row.reference).join(), asked.text).toContain(key("BUY", "SAP"));
+  expect(asked.dry.needs_decision?.[0]?.rows?.map(row => row.reference).join(), asked.text).toContain(key("BUY", "SAP"));
 });

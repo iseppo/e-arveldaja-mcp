@@ -88,6 +88,22 @@ describe("legacy six-place trade titles", () => {
     expect(match([reversed], [order(0.25, ref, type)])).toEqual([]);
   });
 
+  it("accepts an exact quantity only with the whole cost on the investment account, apart from the fee", () => {
+    const title = "Lightyear Buy: 0.250000 SAP", rows = (fee: number) => {
+      const [row] = twinOrder(day + "T10:00:00Z", "Buy", "SAP", 0.25, 100, fee).rows;
+      row![1] = ref;
+      return [row!];
+    };
+    const booked = (fee: number, ...lines: ReturnType<typeof posting>[]) => match([{ ...hand(1, day, posting(1120, -25 - fee, 71), ...lines), title, document_number: ref }], rows(fee));
+    expect(booked(0, posting(1550, 25))).toEqual([[1]]);
+    expect(booked(1, posting(1550, 26))).toEqual([[1]]);
+    expect(booked(1, posting(1550, 25), posting(8335, 1))).toEqual([[1]]);
+    expect(booked(0, posting(1550, 1), posting(8335, 24))).toEqual([]);
+    expect(booked(0, posting(1550, 1), posting(8335, 24), posting(1020, 25), posting(2110, -25))).toEqual([]);
+    expect(booked(1, posting(1550, 24), posting(8335, 2))).toEqual([]);
+    expect(booked(0, posting(1020, 25))).toEqual([]);
+  });
+
   it("requires a unique original order reference with no contradictory saved order", () => {
     const duplicate = { ...journal, id: 2, document_number: ref };
     expect(match([journal, duplicate])).toEqual([]);
