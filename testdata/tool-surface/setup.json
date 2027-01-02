@@ -2,9 +2,9 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 274487,
+    "toolsListBytes": 274816,
     "descriptionsBytes": 33092,
-    "inputSchemasBytes": 208343,
+    "inputSchemasBytes": 208672,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -5388,6 +5388,14 @@
             "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
             "type": "boolean"
           },
+          "annual_report_standard": {
+            "description": "Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS.",
+            "enum": [
+              "EFS",
+              "other"
+            ],
+            "type": "string"
+          },
           "annual_report_type": {
             "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Needed only when the company has shares. Ask, never infer from size.",
             "enum": [
@@ -10465,6 +10473,14 @@
                   "checks"
                 ],
                 "type": "object"
+              },
+              "report_standard": {
+                "description": "Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS.",
+                "enum": [
+                  "EFS",
+                  "other"
+                ],
+                "type": "string"
               },
               "report_type": {
                 "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size.",

@@ -17,6 +17,8 @@ export interface DollarFee extends DollarExchange {
   in_cost: number;
   /** One entry holds both, so the cost that it shows includes the fee already. */
   is_inside: boolean;
+  /** The fee is on another investment account or dimension, so the purchase has to wait. */
+  is_elsewhere?: true;
   /** Why the cost of the purchase is not known. */
   unknown?: string;
 }

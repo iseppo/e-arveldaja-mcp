@@ -107,7 +107,7 @@ export function exchangeFees({ entries, isInvestment, isElsewhere }: BookedEntri
     const own = linked.find(link => link.conversion === conversion), entry = entryOf.get(conversion.reference);
     const link = (purchase: InvestmentTrade | undefined) => { if (purchase) links.push(purchase === own?.purchase ? own : { conversion, purchase, cents: feeOfPurchase(conversion.fee_eur_cents, conversion.usd_cents, purchase.pool?.pool_usd_cents ?? 0) }); };
     const inside = near.filter(purchase => entry && entryOf.get(purchase.reference) === entry), isAlone = entry && !isOldMonth(entry) && !entry.keys.some(key => buys.has(key));
-    if (!isAlone || !(debitsOf(entry).length || elsewhere(entry).length)) { link(own?.purchase ?? (inside.length === 1 ? inside[0] : undefined)); continue; }
+    if (!isAlone || !(debitsOf(entry).length || (entry.keys.length === 1 && elsewhere(entry).length))) { link(own?.purchase ?? (inside.length === 1 ? inside[0] : undefined)); continue; }
     // The entry put the fee into the cost of a share, whatever this reading shows next to the exchange.
     const named = purchaseInTitle(entry.journals[0]?.title), among = near.length ? near : day;
     const purchase = named === undefined ? own?.purchase ?? (among.length === 1 ? among[0] : undefined) : [...buys.values()].find(trade => memberHash(trade.reference) === named);
@@ -132,8 +132,8 @@ export function exchangeFees({ entries, isInvestment, isElsewhere }: BookedEntri
     if (!entry) return { ...link, in_cost: purchase || !isMicro(link.purchase) ? 0 : link.cents, is_inside: false };
     if (entry === purchase) return { ...link, in_cost: isMicro(link.purchase) && !leavesOut(entry) ? link.cents : 0, is_inside: true };
     if (isOldMonth(entry)) return { ...link, in_cost: 0, is_inside: false };
-    const in_cost = debitsOf(entry).reduce((sum, cents) => sum + cents, 0), [other] = entry.keys.some(key => buys.has(key)) ? [] : elsewhere(entry);
-    if (other) return { ...link, in_cost, is_inside: false, unknown: `Entry ${idsOf(entry)} has the fee of the exchange before this purchase on another investment account or dimension (${[other.accounts_id, other.accounts_dimensions_id].filter(Boolean).join("/")}). Use the same one for the purchase, or correct that entry first.` };
+    const in_cost = debitsOf(entry).reduce((sum, cents) => sum + cents, 0), [other] = entry.keys.length === 1 ? elsewhere(entry).filter(posting => posting.amount_cents <= link.conversion.fee_eur_cents) : [];
+    if (other) return { ...link, in_cost, is_inside: false, is_elsewhere: true, unknown: `Entry ${idsOf(entry)} has the fee of the exchange before this purchase on another investment account or dimension (${[other.accounts_id, other.accounts_dimensions_id].filter(Boolean).join("/")}). Use the same one for the purchase, or correct that entry first.` };
     return { ...link, in_cost, is_inside: false, ...(in_cost > link.conversion.fee_eur_cents
       ? { unknown: `Entry ${idsOf(entry)} of the exchange before this purchase moves more than its fee on the investment account. Check it first.` } : {}) };
   };
@@ -255,7 +255,7 @@ export function planLightyearTrades(input: LightyearTradesPlanInput): TradesProj
     const state = of(fee.conversion.reference), journals = state.state === "disputed" ? run.coverage.journals.filter(journal => state.ids.includes(journal.id!)) : [];
     const isInCost = journals.some(journal => !journal.is_deleted && journal.postings?.some(posting => !posting.is_deleted && posting.accounts_id === accounts.investment_account));
     if (isInCost) fee.unknown = `Entry ${journals.map(journal => journal.id).join(" and ")} may hold the exchange fee of this purchase. Settle it first.`;
-    if (fee.unknown && isOpen(fee.purchase) && !held.has(fee.purchase.reference)) held.set(fee.purchase.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: fee.unknown });
+    if (fee.unknown && fee.is_elsewhere && isOpen(fee.purchase) && !held.has(fee.purchase.reference)) held.set(fee.purchase.reference, { ...fxReason("usd_pool_prerequisite_unbooked"), message: fee.unknown });
   }
   // A fee-bearing exchange that arrives after its purchase is booked could no longer reach the cost.
   const canBeInCost = (trade: InvestmentTrade) => feeMethodOn(reporting_method, trade.date) !== "efs_fair_value";

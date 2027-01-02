@@ -2,12 +2,12 @@
   "profile": "guided",
   "measurement": {
     "toolCount": 19,
-    "toolsListBytes": 53839,
+    "toolsListBytes": 54000,
     "descriptionsBytes": 4932,
-    "inputSchemasBytes": 44275,
+    "inputSchemasBytes": 44436,
     "largestTool": {
       "name": "run_accounting_report",
-      "bytes": 13138
+      "bytes": 13299
     },
     "serverInstructionsBytes": 1376,
     "promptMetadataBytes": 8931,
@@ -1674,6 +1674,14 @@
                   "checks"
                 ],
                 "type": "object"
+              },
+              "report_standard": {
+                "description": "Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS.",
+                "enum": [
+                  "EFS",
+                  "other"
+                ],
+                "type": "string"
               },
               "report_type": {
                 "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size.",
