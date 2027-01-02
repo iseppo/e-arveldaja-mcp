@@ -184,8 +184,8 @@ digest of the touched local files; execute re-checks both under `withBundleLock`
 (`plan_drift`). A differing rule file is replaced only when named in
 `apply_rule_files`. An imported booking rule whose supplier match and category
 a local file of another name already holds is compared with that file
-(`local_file`) and replaces it, so the two never compete; several such files hold
-it. An export without a registry code, tax reference number or company name is
+(`local_file`) and replaces it, so the two never compete; several such files,
+here or in the export, hold it. An export without a registry code, tax reference number or company name is
 refused (`company_not_identified`). A state store with existing records for this connection is
 held (`state_store_exists`) unless named in `replace_state_stores`.
 The three current Lightyear stores move as one group. Naming any one replaces all three.

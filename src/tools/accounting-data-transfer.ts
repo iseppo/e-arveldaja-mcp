@@ -617,7 +617,13 @@ function buildImportPlan(
 ): ImportPlan {
   const plan: ImportPlan = { rules: [], state: [], ruleWrites: [], stateWrites: [], lightyearNotes: [] };
   const localRules = autoBookingRuleKeys(dir, legacy?.concepts);
-  const taken = new Set<string>();
+  const byRule = (rules: ReadonlyMap<string, string>) => {
+    const files = new Map<string, string[]>();
+    for (const [file, key] of rules) files.set(key, [...files.get(key) ?? [], file]);
+    return files;
+  };
+  const localFilesOf = byRule(localRules);
+  const incomingFilesOf = byRule(autoBookingRuleKeys(dir, new Map(doc.files.filter(file => file.kind === "rule" && file.path !== "auto-booking/index.md").map(file => [file.path, file.content]))));
   let detailed = 0;
   const names = new Set(doc.files.map(file => file.path)), replacesLightyear = LIGHTYEAR_FILES.some(name => replaceStateStores.has(name));
   // A Lightyear file that the export does not have is an empty one.
@@ -646,17 +652,20 @@ function buildImportPlan(
         }
         // Two files with one rule: the file names would silently decide which of them books.
         if (inspected.kind === "rule" && localRules.get(file.path) !== savedRuleKey(inspected.rule)) {
-          const same = [...localRules].filter(([rel, key]) => rel !== file.path && key === savedRuleKey(inspected.rule)).map(([rel]) => rel);
-          if (same.length === 1 && !names.has(same[0]!) && !taken.has(same[0]!) && !legacy?.concepts.has(file.path) && !existsSync(localPath)) {
+          const others = (files: ReadonlyMap<string, string[]>) => (files.get(savedRuleKey(inspected.rule)) ?? []).filter(rel => rel !== file.path);
+          const same = others(localFilesOf);
+          const incoming = others(incomingFilesOf);
+          if (same.length === 1 && !incoming.length && !names.has(same[0]!) && !legacy?.concepts.has(file.path) && !existsSync(localPath)) {
             target = same[0]!;
-            taken.add(target);
-          } else if (same.length) {
+          } else if (same.length || incoming.length) {
             plan.rules.push({
               path: file.path,
               status: legacy?.concepts.has(file.path) || existsSync(localPath) ? "differs" : "new",
               action: "held",
               hold: "rule_file_invalid",
-              problem: `${same.join(", ")} already holds the rule for the same supplier and category. Save the wanted rule there instead.`,
+              problem: same.length
+                ? `${same.join(", ")} already holds the rule for the same supplier and category. Save the wanted rule there instead.`
+                : `The export also holds a rule for the same supplier and category in ${incoming.join(", ")}. Save the wanted rule on this computer instead, or keep only one of the files and export again.`,
             });
             continue;
           }

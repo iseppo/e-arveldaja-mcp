@@ -649,7 +649,7 @@ describe("accounting_data_transfer export → import", () => {
     const content = doc.files.find(f => /^auto-booking\/zone/.test(f.path))!.content;
     const paths = Array.from({ length: 150 }, (_, i) => `auto-booking/long-supplier-rule-${i}.md`);
     doc.files = [...doc.files.filter(f => f.path === "limited-vat.json"),
-      ...paths.map(path => ({ path, kind: "rule" as const, content }))];
+      ...paths.map((path, i) => ({ path, kind: "rule" as const, content: content.replace(/^match:.*$/m, `match: Supplier ${i}`) }))];
     writeFileSync(file_path, JSON.stringify(doc));
     useMachine("b", "fp-b");
     limitedVatStore.upsert([{ ...limitedStatus, status: "full" } as LimitedVatStoreRecord]);
@@ -681,7 +681,8 @@ describe("accounting_data_transfer export → import", () => {
     const doc = JSON.parse(readFileSync(out, "utf8")) as CompanyDataExportFile;
     const content = doc.files.find(f => /^auto-booking\/zone/.test(f.path))!.content;
     const paths = Array.from({ length: 201 }, (_, i) => `auto-booking/rule-${i}.md`);
-    doc.files = paths.map((path, i) => ({ path, kind: "rule" as const, content: i === 0 ? content + "x".repeat(5000) : content }));
+    doc.files = paths.map((path, i) => ({ path, kind: "rule" as const,
+      content: content.replace(/^match:.*$/m, `match: Supplier ${i}`) + (i === 0 ? "x".repeat(5000) : "") }));
     writeFileSync(out, JSON.stringify(doc));
 
     useMachine("b", "fp-b");
@@ -1040,6 +1041,16 @@ describe("accounting_data_transfer export → import", () => {
       const late = await tool.call({ mode: "import", file_path: same.out, execute: true, plan_handle: fresh.plan_handle });
       expect(late.text).toContain("plan_drift");
       expect(existsSync(join(same.dir, "auto-booking/prisma.md"))).toBe(false);
+    });
+
+    it("is held twice when the export holds it in two files and this computer has none", async () => {
+      const { out } = await prepare({ "auto-booking/prisma.md": rule("24"), "auto-booking/z-old.md": rule("-") }, {});
+      const plan = parseToolPayload<AccountingDataImportPreviewPayload>((await dryRun(ACME, { file_path: out })).text);
+      expect(plan.held).toEqual([
+        { path: "auto-booking/prisma.md", code: "rule_file_invalid" }, { path: "auto-booking/z-old.md", code: "rule_file_invalid" },
+      ]);
+      expect(plan.rule_files[0]!.problem).toContain("auto-booking/z-old.md");
+      expect(plan.will_write.rule_files).toEqual([]);
     });
 
     it("is held without a write when several local files hold it", async () => {
