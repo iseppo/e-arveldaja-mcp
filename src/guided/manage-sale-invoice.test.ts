@@ -164,7 +164,7 @@ describe("manage_sale_invoice façade", () => {
     const create = vi.fn();
     const clientCreate = vi.fn();
     const handler = setup(makeApi({ create }, { listAll: vi.fn().mockResolvedValue([]), create: clientCreate }));
-    const result = await handler({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Fresh Buyer OÜ" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
+    const result = await handler({ mode: "prepare", action: "create", payload: { ...DATES, client: { name: "Fresh Buyer OÜ", reg_code: "17133416" }, items: [{ products_id: 9, custom_title: "Service", amount: 1, unit_net_price: 10 }] } });
     const prepared = parse(result);
     expect(prepared.projection.client_resolution).toBe("would_create");
     expect(clientCreate).not.toHaveBeenCalled();
