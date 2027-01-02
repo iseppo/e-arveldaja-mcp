@@ -74,7 +74,13 @@ describe("the share method against the annual report", () => {
     expect(check("micro", [], [month(1, fair, buys), month(2, fair, mixed)])!).toMatchObject({ status: "conflict", purchases: { order_and_exchange_fees_eur: 1.5, entries_with_unknown_fee: 1, journal_ids: [1, 2] } });
     // At cost the expense of such a month can be that of a sale.
     expect(check("micro", [], [month(2, micro, mixed)])).toMatchObject({ status: "compatible" });
-    expect(check("micro", [], [month(1, micro, buys)])).toMatchObject({ status: "conflict", purchases: { exchange_fees_eur: 1.5 } });
+    // The expense can be the fee of an exchange into dollars that no purchase caused, or the rest of a larger one.
+    for (const lines of [buys, [[1550, "D", 101], [8335, "D", 0.3], [1120, "C", 101.3]] as Line[]]) {
+      const result = check("micro", [], [month(1, micro, lines)])!;
+      expect(result).toMatchObject({ status: "compatible", purchases: { with_expensed_fee: 0, exchange_fees_eur: 0, order_and_exchange_fees_eur: 0 },
+        unexplained_expenses: { amount_eur: lines[1]![2], journal_ids: [1] } });
+      expect(result.unexplained_expenses!.note_et).toContain(`${lines[1]![2].toFixed(2).replace(".", ",")} eurot`);
+    }
   });
 
   const fee = (amount: number, account = 8335): Line[] => [[account, "D", amount], [1120, "C", amount]];
@@ -138,6 +144,58 @@ describe("the share method against the annual report", () => {
     expect(check("micro", saved({ method: micro, from: "2026-01-01" }), [atCost(1), byHand(2, 1560)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("1560")] });
     expect(check("micro", saved({ method: fair, from: "2026-01-01" }), [expensed(1), byHand(2, 1560)])).toMatchObject({ status: "conflict", attention: [expect.anything(), expect.stringContaining("1560")] });
     expect(check("micro", null, [atCost(1)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("ei saanud lugeda")] });
+  });
+
+  it("asks about entries made by hand on the account of these tools", () => {
+    const own = saved({ method: micro, from: "2026-01-01" }), hand = (id: number, ...lines: Line[]) => entry(id, `KD-${id}`, "Käsitsi kanne", lines);
+    const revalued = hand(2, [1550, "D", 300], [8330, "C", 300]), bought = hand(3, [1550, "D", 500], [8335, "D", 5], [1120, "C", 505]);
+    const both = check("micro", own, [atCost(1), revalued, bought])!;
+    expect(both).toMatchObject({ status: "needs_answer", attention: [expect.stringMatching(/tuluga.*kanne 2\./i), expect.stringMatching(/kulu.*kanne 3\./i)] });
+    expect(check("micro", own, [atCost(1), revalued])!.attention).toHaveLength(1);
+    // A fee moved into the cost, shares moved between accounts, a purchase, a sale and a write-down say nothing against cost.
+    const silent = [hand(4, [1550, "D", 5], [8335, "C", 5]), hand(5, [1550, "D", 50], [1550, "C", 50]), hand(6, [1550, "D", 505], [1120, "C", 505]),
+      hand(7, [1120, "D", 120], [1550, "C", 100], [8330, "C", 20]), hand(8, [8335, "D", 10], [1550, "C", 10])];
+    expect(check("micro", own, [atCost(1), ...silent])).toMatchObject({ status: "compatible" });
+    expect(check("small", saved({ method: fair, from: "2026-01-01" }), [expensed(1), revalued, bought])).toMatchObject({ status: "compatible" });
+  });
+
+  it("holds a saved choice against the report only when its account had shares", () => {
+    const gone = [expensed(1, 2025), entry(2, "LY:OR-SELL", "Lightyear Sell: 1.000000 SAP", [[1120, "D", 100], [1550, "C", 100]], 2025)];
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [...gone, byHand(3, 1560)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("1560")] });
+    expect(check("small", saved({ method: micro, from: "2025-01-01" }), [byHand(3, 1560)])).toMatchObject({ status: "needs_answer", attention: [expect.stringContaining("1560")] });
+    // Still held at the end of the year, without any movement in it.
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [expensed(1, 2025)])).toMatchObject({ status: "conflict" });
+  });
+
+  it("judges each Lightyear account by its own choice", () => {
+    const second = { lightyear_account: "TESTACCT2", broker_account: 1120, broker_dimension_id: 7 };
+    const facts = [{ ...scope, broker_dimension_id: 6, kind: "fee_method", periods: [{ method: micro, from: "2026-01-01" }] }, { ...second, kind: "fee_method", periods: [{ method: fair, from: "2026-01-01" }] }] as AccountFact[];
+    const on = (journal: Journal, dimension: number) => ({ ...journal, postings: journal.postings!.map(p => p.accounts_id === 1120 ? { ...p, accounts_dimensions_id: dimension } : p) });
+    const result = check("micro", facts, [on(atCost(1), 6), on(expensed(2), 7)])!;
+    expect(result).toMatchObject({ status: "conflict", purchases: { journal_ids: [2] } });
+    expect(result.attention.join(" ")).toMatch(/kontol TESTACCT2 on .* õiglane väärtus/);
+    expect(result.attention.join(" ")).not.toContain("TESTACCT1");
+    // The second one held nothing this year.
+    expect(check("micro", facts, [on(atCost(1), 6)])).toMatchObject({ status: "compatible" });
+  });
+
+  it("does not take the broker's cash account for shares because of its name", () => {
+    const accounts = chart.map(row => row.id === 1120 ? account(1120, "Lightyear väärtpaberikonto", "Varad") : row);
+    expect(shareMethodCheck({ reportType: "micro", period: { from: "2026-01-01", to: "2026-12-31" }, accounts, journals: [atCost(1)], facts: saved({ method: micro, from: "2026-01-01" }) })).toMatchObject({ status: "compatible" });
+  });
+
+  it("draws no conclusion under another standard", () => {
+    const result = shareMethodCheck({ reportType: "medium", standard: "other", period: { from: "2026-01-01", to: "2026-12-31" }, accounts: chart, journals: [atCost(1)], facts: saved({ method: micro, from: "2026-01-01" }) })!;
+    expect(result).toMatchObject({ status: "needs_answer", rules: null, attention: [expect.stringContaining("ei koosta aruannet Eesti finantsaruandluse standardi järgi")] });
+  });
+
+  it("names 20 entries and counts the rest", () => {
+    for (const [count, more] of [[20, 0], [21, 1]] as const) {
+      const result = check("micro", [], Array.from({ length: count }, (_, i) => expensed(i + 1)))!;
+      expect(result.purchases.journal_ids).toHaveLength(20);
+      expect(result.purchases.more_journals).toBe(more);
+      expect(result.attention[0]!.includes("ja veel")).toBe(more > 0);
+    }
   });
 
   it("uses only what applied in the period", () => {

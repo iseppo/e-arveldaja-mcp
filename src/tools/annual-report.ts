@@ -1906,7 +1906,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       // The applied INITIAL status is informational. Keep it on the report
       // without blocking an allocation on otherwise clean books.
       journals: journalRows, rows, ledgerIssues: openingBalanceApiIncomplete ? finalWarnings : warnings,
-      shareMethod: shareMethodCheck({ reportType: worksheet.profile?.selected, period: { from, to }, accounts, journals: allJournals, facts: savedShareMethods() }),
+      shareMethod: shareMethodCheck({ reportType: worksheet.profile?.selected, standard: worksheet.profile?.standard, period: { from, to }, accounts, journals: allJournals, facts: savedShareMethods() }),
     });
     const revenueAccounts = new Set(accounts.filter(a => a.account_type_est === "Tulud" && inRange(a.id, 3100, 3799)).map(a => a.id));
     const preparation = annualPreparation(basis, worksheet.preparation, invoiceInfo.invoice_company_name,
