@@ -61,7 +61,7 @@ describe("Lightyear historical close for the first opening", () => {
       { ...hand(9002, day, posting(1120, -100), posting(account, 100)), title: "Lightyear Buy: 1.000000 SAP", document_number: "OR-ABCDEFGHI1" }]));
     const { payload } = await env.run({ ...opening(), ...activity([twinDeposit("2026-03-01T10:00:00Z", 200), twinOrder(day + "T10:00:00Z", "Buy", "SAP", 1, 100)]), expected_usd_holding: 0, historical_close: undefined });
     expect(payload, JSON.stringify(payload)).toMatchObject({ status: "would_store_opening", not_booked_count: count });
-    expect(payload.note!.includes("not recognised as investments")).toBe(count > 0);
+    expect(String(payload.note).includes("not recognised as investments")).toBe(count > 0);
   });
 
   it.each([99, 100])("checks repeated orders and FIFO with an initial deposit of €%i", async deposit => {
