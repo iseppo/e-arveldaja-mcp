@@ -534,6 +534,30 @@ describe("MCP Server Setup Mode", () => {
   });
 });
 
+it("exposes only ledger lookups and reports over stdio when read-only mode is enabled", async () => {
+  const tempDir = mkdtempSync(join(tmpdir(), "earveldaja-mcp-read-only-"));
+  const client = new Client({ name: "read-only-stdio-test", version: "1.0.0" });
+  try {
+    await client.connect(createTransport({
+      cwd: tempDir,
+      env: buildTransportEnv({
+        EARVELDAJA_CONFIG_DIR: tempDir,
+        EARVELDAJA_READ_ONLY: "1",
+      }, { inheritEarveldaja: false }),
+    }));
+    const { tools } = await client.listTools();
+    const names = tools.map(tool => tool.name);
+    expect(names).toContain("get_purchase_invoice");
+    expect(names).not.toContain("create_purchase_invoice");
+    expect(names).not.toContain("import_apikey_credentials");
+    expect(client.getServerCapabilities()?.prompts).toBeUndefined();
+    expect(client.getInstructions()).toContain("Read-only mode");
+  } finally {
+    await client.close();
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
 describe("MCP Server Startup Credential Import", () => {
   let client: Client;
   let transport: StdioClientTransport;

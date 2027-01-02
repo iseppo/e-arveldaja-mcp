@@ -52,6 +52,7 @@ export interface RegisterDomainToolsContext {
   readonly toolProfile: ToolProfile;
   readonly setupMode: boolean;
   readonly setupInfo: CredentialSetupInfo;
+  readonly readOnlyMode: boolean;
   /** The active connection's index for connection-scoped cache clears; undefined in setup mode. */
   readonly getActiveConnectionIndex?: () => number | undefined;
 }
@@ -64,7 +65,7 @@ export interface RegisterDomainToolsContext {
  * server. Moved verbatim from `createMcpServer` — only its file location changed.
  */
 export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
-  const { publicServer, server, api, toolExposure, runtimeSafetyContext, toolProfile, setupMode, setupInfo, getActiveConnectionIndex } = ctx;
+  const { publicServer, server, api, toolExposure, runtimeSafetyContext, toolProfile, setupMode, setupInfo, readOnlyMode, getActiveConnectionIndex } = ctx;
 
   // Every public tool registration crosses the same profile/catalog boundary;
   // that boundary delegates into the scoped server above.
@@ -120,6 +121,7 @@ export function registerDomainTools(ctx: RegisterDomainToolsContext): void {
   registerDynamicResources(server, api);
   registerAccountingKnowledgeResources(server);
 
-  // Register prompts
-  registerPrompts(server, { setupInfo: setupMode ? setupInfo : undefined, toolExposure, toolProfile });
+  if (!readOnlyMode) {
+    registerPrompts(server, { setupInfo: setupMode ? setupInfo : undefined, toolExposure, toolProfile });
+  }
 }

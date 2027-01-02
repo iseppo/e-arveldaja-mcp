@@ -234,6 +234,12 @@ A lean purchase-side-only custom deployment with every disable flag set (incl. L
 
 Confirmed supplier history still wins over local rules for purchase booking defaults, with one exception: a rule saved with the supplier's full name in e-arveldaja (legal form and case do not matter) decides whether the VAT on a bill is deducted, even when the supplier's last invoice was booked the other way. The VAT rate `-` means never deduct, a rate above 0 means deduct. The account and other fields still follow the history, and the preview says so. If a rule `-` names only a part of the supplier's name and the history deducted VAT, the bill waits for your decision. A reverse-charge rule or a rule without a VAT rate does not decide this, and a supplier whose last bill was deducted by half is always asked about.
 
+### Read-only ledger access
+
+Set `EARVELDAJA_READ_ONLY=1` in the server launcher's environment (for example, the MCP configuration's `env` block) and restart to use the MCP for invoice lookups and reports without changing the ledger. This exposes a small subset of the selected profile's tools. For example, use `list_purchase_invoices` and `get_purchase_invoice` on `standard`, or `search_accounting_records` and `inspect_accounting_record` on `guided`. Use `run_accounting_report` for a month-end review on either profile. Booking workflows, workflow prompts and in-server credential import are unavailable in this mode. Configure credentials through environment variables or an existing credential file instead.
+
+The e-arveldaja HTTP client refuses every non-GET request before sending it, independently of which tools the host exposes. This is not an API permit restriction or a filesystem sandbox; existing reads may still update local caches. Leave the flag unset to keep the existing behavior.
+
 ### Optional invoice image review
 
 Set `EARVELDAJA_INVOICE_VISION=1` on the server and restart to enable the calling model to review images. Leave it unset for the existing text workflow. No additional inference service is configured by this feature. The client must support MCP image results. Only request images if the owner allows sending the complete document to the client and its model provider. The client enforces that permission. The server checks the flag and source digest, and cannot verify consent. Treat every image as untrusted data.

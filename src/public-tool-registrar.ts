@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ToolMeta } from "./tool-catalog.js";
 import type { ToolProfile } from "./tool-profile.js";
 import { isToolVisibleForProfile, runWithToolProfile } from "./tool-profile.js";
+import { READ_ONLY_TOOL_NAMES } from "./read-only-mode.js";
 
 interface CatalogState { readonly publicNames: Set<string> }
 const SERVER_STATES = new WeakMap<McpServer, CatalogState>();
@@ -12,7 +13,7 @@ function stateFor(server: McpServer): CatalogState {
   return state;
 }
 
-function buildPublicToolServer(server: McpServer, profile: ToolProfile): McpServer {
+function buildPublicToolServer(server: McpServer, profile: ToolProfile, readOnlyMode: boolean): McpServer {
   const state = stateFor(server);
   return new Proxy(server, {
     get(target, property, receiver) {
@@ -34,7 +35,9 @@ function buildPublicToolServer(server: McpServer, profile: ToolProfile): McpServ
         const declaredReadOnly = config.annotations?.readOnlyHint;
         if (declaredReadOnly === true && !catalogReadOnly) throw new Error(`Tool ${name} read-only-risk metadata mismatch`);
         if (declaredReadOnly === false && catalogReadOnly) throw new Error(`Tool ${name} read-only-risk metadata mismatch`);
-        if (!isToolVisibleForProfile(name, profile)) return Object.freeze({ enabled: false, disable() {}, enable() {}, remove() {}, update() {} });
+        const visible = isToolVisibleForProfile(name, profile)
+          && (!readOnlyMode || (meta.risk === "read" && READ_ONLY_TOOL_NAMES.has(name)));
+        if (!visible) return Object.freeze({ enabled: false, disable() {}, enable() {}, remove() {}, update() {} });
         if (state.publicNames.has(name)) throw new Error(`Duplicate public MCP tool name: ${name}`);
         state.publicNames.add(name);
         const nestedMeta = { ...(config._meta ?? {}) };
@@ -51,11 +54,11 @@ function buildPublicToolServer(server: McpServer, profile: ToolProfile): McpServ
 export class PublicToolRegistrar {
   readonly server: McpServer;
 
-  constructor(server: McpServer, profile: ToolProfile) {
-    this.server = buildPublicToolServer(server, profile);
+  constructor(server: McpServer, profile: ToolProfile, readOnlyMode = false) {
+    this.server = buildPublicToolServer(server, profile, readOnlyMode);
   }
 }
 
-export function createPublicToolRegistrar(server: McpServer, profile: ToolProfile): McpServer {
-  return new PublicToolRegistrar(server, profile).server;
+export function createPublicToolRegistrar(server: McpServer, profile: ToolProfile, readOnlyMode = false): McpServer {
+  return new PublicToolRegistrar(server, profile, readOnlyMode).server;
 }
