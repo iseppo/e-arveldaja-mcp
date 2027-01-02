@@ -252,6 +252,13 @@ describe("auditable indirect cash flow", () => {
       expect(run([old,other,paid(100)]).operating_bridge.direct_operating_cash).toBe(-100);
       for(const rows of [[old,other],[old,other,paid(60)]]) expect(run(rows).unresolved_cash.net).toBe(-100);
     });
+    it("keeps older equipment open when a payment may have settled an opening payable without a client",()=>{
+      const opening=(account:number)=>dated("2024-01-01",j(6,[p(2960,"D",100),p(account,"C",100)],{operation_type:"INITIAL"}));
+      const paid=dated("2024-04-01",j(8,[p(2310,"D",100),p(1020,"C",100)],{clients_id:5}));
+      const old=dated("2025-03-01",invoice(1820,5));
+      expect(run([opening(2310),paid,old]).unresolved_cash.net).toBe(-100);
+      expect(run([opening(2110),paid,old]).operating_bridge.direct_operating_cash).toBe(-100);
+    });
     it("stays operating for costs, for another client's equipment and under an explicit rule",()=>{
       const rule={categoryRule:(id:number)=>id===2310?"operating" as const:undefined};
       for(const r of [run([invoice(5990,5)]),run([invoice(1820,6)]),run([invoice(1820,5)],rule)]) {

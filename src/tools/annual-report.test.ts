@@ -2144,6 +2144,26 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
     expect(docNumbers(await prepare([...profitYear(), nextYearEntry(3246, 49), reversal]))).toEqual(both);
   });
 
+  it.each(["2025-12-01", "2026-01-05"])("does not count a draft reversal of a registered result entry dated %s", async (effective_date) => {
+    const reversal = (registered: boolean) => makeJournal(effective_date, [makePosting(2970, "D", 49), makePosting(9000, "C", 49)], { id: 3249, registered });
+    const booked = nextYearEntry(3248, 49, { effective_date });
+    const held = await prepare([...profitYear(), booked, reversal(false)]);
+    expect(docNumbers(held)).toEqual([]);
+    expect(held.warnings.join(" ")).toContain("Journal 3248");
+    expect(docNumbers(await prepare([...profitYear(), booked, reversal(true)]))).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+  });
+
+  it.each(["2026-12-31", "2027-02-01"])("holds on an entry of exactly this result dated %s, and on no other amount, number or titled period", async (effective_date) => {
+    const late = (amount: number, overrides: Partial<Journal> = {}) => prepare([...profitYear(), nextYearEntry(3270, amount, { effective_date, ...overrides })]);
+    const held = await late(50);
+    expect(docNumbers(held)).toEqual([]);
+    expect(held.warnings.join(" ")).toContain("Journal 3270");
+    for (const other of [await late(70), await late(50, { document_number: "YEC-RESULT-2026" }),
+      await late(50, { title: "Aruandeperioodi tulemuse kinnitamine (periood: 01.01.2026-31.12.2026)" })]) {
+      expect(docNumbers(other)).toEqual(["YEC-RESULT-2025", "YEC-RETAINED-2025"]);
+    }
+  });
+
   it.each(["2025-12-31", "2026-01-01"])("proposes no second result beside a one-step close of 9000 into retained earnings dated %s", async (date) => {
     const oneStep = makeJournal(date, [makePosting(9000, "D", 50), makePosting(2960, "C", 45), makePosting(2940, "C", 5)], { id: 3250 });
     const payload = await prepare([...profitYear(), oneStep]);

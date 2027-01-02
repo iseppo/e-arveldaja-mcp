@@ -258,8 +258,10 @@ export function resolveResultEntries(
  * year's own result stays open once they are registered (`openResult` = open
  * P&L incl. 9000 at year-end): then they closed earlier years only. In the next
  * year any amount counts (the result may have changed since), except what
- * exactly closed the earlier years. The caller leaves out journals whose title
- * names another financial period.
+ * exactly closed the earlier years. From that year's last day on only exactly
+ * this result counts, as far as the given journals reach. A draft never undoes
+ * a registered entry: the registered ones must also settle on their own. The
+ * caller leaves out journals whose title names another financial period.
  */
 export function findMisplacedResultEntries(
   journals: Journal[],
@@ -278,12 +280,17 @@ export function findMisplacedResultEntries(
     return ids.size > 1 && ids.has(calculatedResult) && [...ids].every((id) => id === calculatedResult || equityAccounts.has(id));
   });
   const inPeriod = shaped.filter((journal) => journal.effective_date >= period.from && journal.effective_date <= period.to);
+  const registered = (rows: Journal[]) => rows.filter((journal) => journal.registered);
   const earlierYears = roundMoney(openResult - moved(inPeriod.filter((journal) => !journal.registered)) - netProfit);
-  if (moved(inPeriod) !== 0 && !eurosWithinTolerance(earlierYears, 0, 0)) return inPeriod;
+  if ((moved(inPeriod) !== 0 && !eurosWithinTolerance(earlierYears, 0, 0)) ||
+    (moved(registered(inPeriod)) !== 0 && !eurosWithinTolerance(openResult, netProfit, 0))) return inPeriod;
   if (Math.abs(netProfit) < 0.01) return [];
   const closedEarlier = (amount: number) => eurosWithinTolerance(amount, earlierYears, 0) && !eurosWithinTolerance(amount, netProfit, 0);
-  const next = shaped.filter((journal) => journal.effective_date > period.to && journal.effective_date < nextPeriodEnd && !closedEarlier(moved([journal])));
-  return moved(next) === 0 || closedEarlier(moved(next)) ? [] : next;
+  const later = shaped.filter((journal) => journal.effective_date > period.to && (journal.effective_date < nextPeriodEnd
+    ? !closedEarlier(moved([journal]))
+    : eurosWithinTolerance(moved([journal]), netProfit, 0)));
+  const settled = (rows: Journal[]) => moved(rows) === 0 || closedEarlier(moved(rows));
+  return settled(later) && settled(registered(later)) ? [] : later;
 }
 
 // Net credit − debit on one account across the given journals' live postings.
