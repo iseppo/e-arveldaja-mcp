@@ -14,6 +14,7 @@ import { extractDistributions } from "./distribution-extraction.js";
 import { dollarExchanges } from "./exchange-fees.js";
 import type { FeePolicy } from "./fee-method.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS, normalizedCurrency } from "./fx.js";
+import { isMovementKey } from "./movement-key.js";
 import { LOGGED_POOL_ROLES, type StatementPoolEvent } from "./pool-statement.js";
 import type { Opening } from "./positions.js";
 import { simulateLightyearBookings, type RebuildAccounts } from "./rebuild.js";
@@ -79,9 +80,22 @@ export function withSplits(rows: AccountStatementRow[], splits: Options["splits"
       open.add(row);
       if (held === 0n) open.clear();
     }
+    if (!open.size) return current;
+    // Only the shares held at the split have to divide exactly. An order that does not takes the change of the
+    // exact holding in billionths of a share, so the earlier sales and the holding still add up.
+    if (held < 0n) throw new CostBasisError(`The statement sells more ${isin} than it buys before ${first_day}. Check missing orders and earlier splits.`);
+    splitQuantity(decimal(held), split);
+    const quantities = new Map<AccountStatementRow, bigint>(), restated = (shares: bigint) => (shares * BigInt(new_shares) * 2n + BigInt(old_shares)) / (BigInt(old_shares) * 2n);
+    held = 0n;
+    for (const row of open) {
+      const before = restated(held);
+      held += signedShares(row);
+      const change = restated(held) - before;
+      quantities.set(row, change < 0n ? -change : change);
+    }
     return current.map(row => {
       if (!open.has(row)) return row;
-      const quantity_text = splitQuantity(row.quantity_text ?? String(row.quantity), split);
+      const quantity_text = decimal(quantities.get(row)!);
       return { ...row, quantity_text, quantity: Number(quantity_text), price_per_share: row.price_per_share * old_shares / new_shares };
     });
   }, rows);
@@ -111,6 +125,8 @@ export function savedSaleSplitReview(rows: readonly AccountStatementRow[], openi
   const references = new Set(sales.map(command => command.reference)), securities = new Set(sales.map(command => command.isin));
   const balances = new Map<string, bigint>(), last = new Map<string, AccountStatementRow>(), questions = new Map<string, string>();
   const originals = new Map(opening.lots.map(lot => [lot.reference, lot]));
+  const isIntact = (lot: Opening["lots"][number], row: AccountStatementRow) => row.type === "Buy" && lot.isin === row.isin &&
+    lot.acquired_on === parseLightyearDate(row.date) && units(lot.quantity) === signedShares(row);
   for (const lot of opening.lots) balances.set(lot.isin, (balances.get(lot.isin) ?? 0n) + units(lot.quantity));
   const trades = rows.filter(row => securities.has(row.isin) && !skip.has(row.ticker) && validStatementOrder(row)).sort(byTime);
   for (const row of trades) {
@@ -118,9 +134,9 @@ export function savedSaleSplitReview(rows: readonly AccountStatementRow[], openi
     if (parseLightyearDate(row.date) <= opening.as_of) {
       // Only carry the last historical quote across reconciliation when the
       // purchase survives intact. Adjusted and partial lots give no price.
-      const lot = originals.get(row.reference);
-      if (row.type === "Buy" && lot?.isin === isin && lot.acquired_on === parseLightyearDate(row.date) &&
-        units(lot.quantity) === signedShares(row)) last.set(isin, row);
+      // A lot can carry the printed order number, which Lightyear MCP does not show.
+      const lot = originals.get(row.reference) ?? opening.lots.find(other => !isMovementKey(other.reference) && isIntact(other, row));
+      if (lot && isIntact(lot, row)) last.set(isin, row);
       else last.delete(isin);
       continue;
     }

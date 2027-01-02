@@ -157,7 +157,7 @@ function recordedFifo(input: Proposal, context: Context, assigned: ReturnType<ty
   }
   const closing = replay.lots.map(lot => {
     const doc = numbers.get(lot.reference)!;
-    checkSurvivingPurchase(documents.get(doc)!, doc, links.get(doc)!);
+    checkSurvivingPurchase(context, documents.get(doc)!, doc, links.get(doc)!);
     return { ...lot, reference: doc };
   });
   const verified = checkedOpening(positions, history, closing);

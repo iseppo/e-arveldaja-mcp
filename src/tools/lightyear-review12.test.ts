@@ -179,6 +179,20 @@ it("a minor: revaluation saves the answer using the hand number", async () => {
   expect(factsOf("answer")[0]?.books).toEqual(["FX:" + mar]);
 });
 
+it.each([[1, true], [10, false]])("reports a hand valuation of EUR %i that misses the rate of its day", async (amount, isOff) => {
+  const call = books(10000, [hand(mar, { 8500: amount, 1120: -amount })]), rows = [amd("04-15")];
+  const ask = await call("fx_revaluation", [], fx(mar, 100));
+  const saved = await call("fx_revaluation", [], { ...fx(mar, 100), ...answer(ask.dry, "FX:" + mar) });
+  expect(saved.result.status).toBe("already_booked");
+  const again = await call("fx_revaluation", [], fx(mar, 100)), text = JSON.stringify(again.dry.warnings ?? []);
+  expect(again.dry).toMatchObject({ status: "already_booked", note: isOff ? expect.stringContaining("at another value") : "The USD is already valued for this date." });
+  if (isOff) expect(text).toContain("by -1.00 EUR on 2026-03-31, but the ECB rate of that day gives -10.00 EUR (difference -9.00 EUR)");
+  else expect(text).not.toContain("the ECB rate of that day gives");
+  // The posted amount stays the basis of later purchases.
+  const bought = await call("trades", rows, {});
+  postings(bought.created, isOff ? { 1550: 80, 8500: 9, 1120: -89 } : { 1550: 80, 1120: -80 });
+});
+
 it("a minor: dropping a deleted hand valuation leaves the other answer for the day intact", async () => {
   const call = books(10000, [hand(mar, { 1120: -10, 8500: 10 }), hand(mar, { 1120: 5, 8400: -5 }, { id: 8961 })]);
   const rows = [twinIncome(time("03-31"), "Interest", "EUR", 5), amd("04-15")];

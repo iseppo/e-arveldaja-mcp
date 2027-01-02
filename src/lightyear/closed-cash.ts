@@ -1,7 +1,7 @@
 import { isMonthEnd } from "../financial-period.js";
 import { MAX_UNAMBIGUOUS_MONEY_CENTS } from "../money.js";
 import { isStrictDate } from "../strict-date.js";
-import { fundAggregate, isAdjustment, isTransfer, type ClosedEntry, type ClosedLedgerContext } from "./closed-ledger.js";
+import { fundAggregate, isAdjustment, isToolEntry, isTransfer, type ClosedEntry, type ClosedLedgerContext } from "./closed-ledger.js";
 import { isPosting } from "./journal-evidence.js";
 import { claimOf, hasStatementPrefix, legacyNumber } from "./numbers.js";
 import { CostBasisError, requireKnownMovements, validOrderAmounts } from "./cost-basis.js";
@@ -74,6 +74,8 @@ export function checkCashJournals(context: ClosedLedgerContext, entries: Iterabl
       continue;
     }
     if (linked.has(id)) continue;
+    if (entry.receivable !== undefined && !rows.some(row => row.tax_amount > 0 && row.type !== "Buy" && row.type !== "Sell" && isToolEntry(context, row, entry)))
+      throw new CostBasisError("Link the receipt whose withheld tax is a receivable to its original document. Check journal " + id + ".");
     // The opening retains unresolved income. It never certifies it as booked.
     const fx = other.some(p => p.accounts_id === 8500) || /valuutakurs|exchange (gain|loss)/i.test(journal.title ?? "");
     if (journal.operation_type !== "ENTRY" || isAdjustment(entry) || (!fx && !incomeDays.has(day) && !sources.has(document)))

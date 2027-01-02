@@ -33,3 +33,12 @@ it("does not split a completed round trip when a new holding is open", async () 
 it("still refuses an unrepresentable split of an open position", async () => {
   await expect(opening([first], [reverse])).rejects.toThrow(/fraction of a share/);
 });
+
+it("divides what is left after earlier sales, not each earlier order", async () => {
+  const [bought, sold, later] = ["Buy", "Sell", "Sell"].map((side, i) => twinOrder(`2025-12-${11 + i}T10:00:00Z`, side as "Buy" | "Sell", "SAP", [4, 1, 1][i]!, 12));
+  expect((await opening([bought!, sold!], [reverse])).lots).toMatchObject([{ acquired_on: "2025-12-11", quantity: "1", carrying_cents: 3600 }]);
+  // Two shares are two thirds of a new one.
+  await expect(opening([bought!, sold!, later!], [reverse])).rejects.toThrow(/fraction of a share/);
+  const all = twinOrder("2025-12-31T10:00:00Z", "Sell", "SAP", 1, 36);
+  expect((await opening([bought!, sold!, all], [reverse])).lots).toEqual([]);
+});
