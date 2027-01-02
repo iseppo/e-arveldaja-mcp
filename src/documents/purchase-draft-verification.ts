@@ -164,6 +164,12 @@ export function draftReadbackMismatches(
     // clears the VAT account and VAT article the create sent; with no VAT there is no VAT posting either way.
     const zeroRateNulls = isVatRegistered && item.vat_rate_dropdown === "0" && vat === 0
       && actual.vat_accounts_id === null && actual.cl_vat_articles_id === null && (actual.vat_accounts_dimensions_id ?? null) === null;
+    // Observed live (5 invoices, 2025-02 to 2026-07): a "-" row of a VAT-registered company reads back with every VAT
+    // field empty, next to taxed rows and on a negative discount row too. Only that whole shape is accepted.
+    const noVatNulls = isVatRegistered && item.vat_rate_dropdown === "-" && actual.vat_rate_dropdown === "-" && !item.vat_rate
+      && !item.vat_amount && vat === 0
+      && (["vat_rate", "vat_amount", "vat_accounts_id", "vat_accounts_dimensions_id", "cl_vat_articles_id", "reversed_vat_id",
+        "project_no_vat_gross_price"] as const).every((field) => actual[field] === null);
     // Observed live (2026-10-28, Tele2 94905034: net 483.07 at 24%, invoice VAT 115.93): on a VAT-registered row the
     // API ignores the residue's project_no_vat_gross_price, reads it back empty and keeps the item VAT at net × rate
     // (115.94); the invoice VAT stays the approved one (checked on the header). Only the last row carries the residue.
@@ -184,6 +190,8 @@ export function draftReadbackMismatches(
       ...(foldedNulls ? { vat_amount: null, vat_rate: null, cl_vat_articles_id: null } : {}),
       ...(foldedNulls && actual.project_no_vat_gross_price === null ? { project_no_vat_gross_price: null } : {}),
       ...(zeroRateNulls ? { vat_accounts_id: null, cl_vat_articles_id: null, vat_accounts_dimensions_id: null } : {}),
+      ...(noVatNulls ? { vat_rate: null, vat_amount: null, vat_accounts_id: null, vat_accounts_dimensions_id: null,
+        cl_vat_articles_id: null, project_no_vat_gross_price: null } : {}),
     };
     // Not sent: the API leaves it empty or echoes the predicted value (live 2026-10-18: unit_net_price reads back null).
     const defaults = (field: string) => (field === "project_no_vat_gross_price" ? [roundMoney(net + vat)]

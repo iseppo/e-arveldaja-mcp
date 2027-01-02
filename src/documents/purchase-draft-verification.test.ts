@@ -89,6 +89,62 @@ describe("shared purchase draft evidence", () => {
     expect(draftReadbackMismatches(at24Draft, at24, { vatPrice: 24, grossPrice: 124 }, true)).toEqual(expect.arrayContaining(["items[0].vat_accounts_id", "items[0].cl_vat_articles_id"]));
   });
 
+  describe("a row without VAT (\"-\") in a VAT-registered company", () => {
+    type Row = Record<string, unknown> & { total_net_price: number };
+    const sent = (net: number, extra: object = {}): Row => ({ custom_title: "Row", purchase_accounts_id: 5000, purchase_accounts_dimensions_id: 9, total_net_price: net,
+      vat_rate_dropdown: "-", vat_accounts_id: 1510, cl_vat_articles_id: 1, ...extra });
+    const noVat = { vat_rate: null, vat_amount: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, cl_vat_articles_id: null,
+      reversed_vat_id: null, project_no_vat_gross_price: null };
+    const read = (row: Row, extra: object = noVat): Row => ({ ...row, amount: 1, cl_fringe_benefits_id: 1, unit_net_price: null, base_total_net_price: row.total_net_price, ...extra });
+    const taxed = (net: number) => sent(net, { vat_rate_dropdown: "24" });
+    const mismatches = (rows: Row[], readRows: Row[], vat: number, isVatRegistered = true) => {
+      const net = Math.round(rows.reduce((sum, row) => sum + row.total_net_price, 0) * 100) / 100;
+      const gross = Math.round((net + vat) * 100) / 100;
+      const intended = { ...model, items: rows };
+      return draftReadbackMismatches({ ...intended, id: 8, status: "PROJECT", net_price: net, vat_price: vat, gross_price: gross,
+        base_net_price: net, base_vat_price: vat, base_gross_price: gross, items: readRows }, intended, { vatPrice: vat, grossPrice: gross }, isVatRegistered);
+    };
+
+    it("accepts the live shape with every VAT field empty: alone, beside a taxed row, and as a discount", () => {
+      const plain = sent(10, { vat_accounts_id: undefined, cl_vat_articles_id: undefined });
+      expect(mismatches([sent(10)], [read(sent(10))], 0)).toEqual([]);
+      expect(mismatches([plain], [read(plain)], 0)).toEqual([]);
+      const t100 = read(taxed(100), { vat_rate: 24, vat_amount: 24 });
+      expect(mismatches([taxed(100), sent(10)], [t100, read(sent(10))], 24)).toEqual([]);
+      expect(mismatches([sent(10), taxed(100)], [read(sent(10)), t100], 24)).toEqual([]);
+      expect(mismatches([taxed(119.92), sent(-104)], [read(taxed(119.92), { vat_rate: 24, vat_amount: 28.78 }), read(sent(-104))], 28.78)).toEqual([]);
+    });
+
+    it.each([
+      ["a kept VAT account", { vat_accounts_id: 1510 }, "cl_vat_articles_id"],
+      ["another VAT account", { vat_accounts_id: 1520 }, "vat_accounts_id"],
+      ["a VAT account dimension", { vat_accounts_dimensions_id: 3 }, "vat_accounts_dimensions_id"],
+      ["a kept VAT article", { cl_vat_articles_id: 1 }, "vat_accounts_id"],
+      ["a reverse charge", { reversed_vat_id: 1 }, "reversed_vat_id"],
+      ["a VAT rate", { vat_rate: 24 }, "vat_rate"],
+      ["a VAT amount", { vat_amount: 2.4 }, "vat_amount"],
+      ["a zero VAT amount", { vat_amount: 0 }, "vat_accounts_id"],
+      ["a gross override", { project_no_vat_gross_price: 10 }, "vat_accounts_id"],
+      ["an omitted field", { vat_amount: undefined }, "vat_amount"],
+      ["another rate", { vat_rate_dropdown: "0" }, "vat_rate_dropdown"],
+      ["another net", { total_net_price: 11 }, "total_net_price"],
+      ["another cost account", { purchase_accounts_id: 5001 }, "purchase_accounts_id"],
+      ["another dimension", { purchase_accounts_dimensions_id: 10 }, "purchase_accounts_dimensions_id"],
+    ] as [string, object, string][])("refuses %s", (_label, change, field) => {
+      expect(mismatches([sent(10)], [read(sent(10), { ...noVat, ...change })], 0)).toContain(`items[0].${field}`);
+    });
+
+    it("refuses the empty shape on a taxed row, with non-zero VAT, and for a company without VAT registration", () => {
+      const withVat = { ...sent(100), vat_amount: 24 };
+      expect(mismatches([withVat], [read(sent(100))], 0)).not.toEqual([]);
+      expect(mismatches([taxed(100)], [read(taxed(100))], 24)).toEqual(expect.arrayContaining(["items[0].vat_amount", "items[0].vat_accounts_id"]));
+      expect(mismatches([sent(100)], [read(sent(100))], 24)).not.toEqual([]);
+      expect(mismatches([sent(10, { vat_rate: 24 })], [read(sent(10))], 0)).toContain("items[0].vat_rate");
+      const unregistered = sent(10, { vat_accounts_id: undefined, cl_vat_articles_id: 1 });
+      expect(mismatches([unregistered], [read(unregistered)], 0, false)).not.toEqual([]);
+    });
+  });
+
   it("accepts the API ignoring the last row's VAT residue on a VAT-registered invoice, and nothing wider", () => {
     // Live 2026-10-28 (Tele2): net 483.07 at 24% is 115.94; the invoice prints VAT 115.93.
     const residueModel = { ...model, items: [{ ...model.items[0], total_net_price: 483.07 }] };
