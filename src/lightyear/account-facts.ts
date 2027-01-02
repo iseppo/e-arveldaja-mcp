@@ -41,6 +41,8 @@ export interface StartFact extends AccountScope {
     /** The owner's source links are audit evidence only, never movement coverage. */
     links: { journal_id: number; reference: string }[];
   };
+  /** How much of it was cash, not in the cash fund. Only when the movements prove it. */
+  usd_cash_cents?: number;
   /** Where the EUR value comes from. */
   basis: "ecb" | "carried" | "owner"; rate: string; rate_date: string;
   /** The highest journal id at that time. A later journal dated up to the start is asked about. */
@@ -77,8 +79,12 @@ export interface AnswerFact extends AccountScope {
   /** Tool journals already booking the movement when the owner identified a correction. */
   claims?: [string, number][];
 }
+/** Where the fee of a purchase goes from a day on. `changed_from` and `reason`: the owner changed it on that day. */
+export interface FeeMethodPeriod { method: ReportingMethod; from: string; changed_from?: ReportingMethod; reason?: string }
+/** The owner's choice and its later changes, oldest first. */
+export interface FeeMethodFact extends AccountScope { kind: "fee_method"; periods: FeeMethodPeriod[] }
 interface BrokerlessFact extends AccountScope { kind: "brokerless"; id: number; number: string; day: string }
-export type AccountFact = BrokerlessFact | StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact;
+export type AccountFact = BrokerlessFact | StartFact | LotsFact | ReadingFact | ValuationFact | RateFact | SaleCostFact | UnfinishedFact | AnswerFact | FeeMethodFact;
 
 // Bind each confirmation to the evidence used when consuming it.
 export const evidenceDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -91,6 +97,7 @@ export function ledgerDigest(journals: readonly Journal[], account: number, dime
 
 const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const cents = (value: unknown) => Number.isSafeInteger(value), keys = (value: unknown) => Array.isArray(value) && value.every(key => typeof key === "string"), method = (value: unknown) => value === "fifo" || value === "weighted_average";
+const feeMethod = (value: unknown) => value === "efs_micro_abridged_cost" || value === "efs_fair_value";
 const rate = (row: { rate: unknown; rate_date: unknown }) => typeof row.rate === "string" && /^\d+(\.\d+)?$/.test(row.rate) && Number(row.rate) > 0 && Number.isFinite(Number(row.rate)) && isStrictDate(row.rate_date as string);
 export function isAccountFact(row: AccountFact): boolean {
   if (!row || typeof row.lightyear_account !== "string" || !/^[A-Z0-9]{3,32}$/.test(row.lightyear_account) || !cents(row.broker_account) || (row.broker_dimension_id !== null && !cents(row.broker_dimension_id))) return false;
@@ -99,7 +106,7 @@ export function isAccountFact(row: AccountFact): boolean {
     const review = row.historical_review;
     if (!review || !digest(review.review_id) || !digest(review.ledger_sha256) || !digest(review.positions_sha256) ||
       (review.split_decisions_sha256 !== undefined && !digest(review.split_decisions_sha256)) ||
-      !digest(review.account_digest) || (review.reporting_method !== "efs_micro_abridged_cost" && review.reporting_method !== "efs_fair_value") ||
+      !digest(review.account_digest) || !feeMethod(review.reporting_method) ||
       !Array.isArray(review.links) || review.links.length > MAX_BLOCKING_JOURNALS || !review.links.every(link =>
         link && cents(link.journal_id) && link.journal_id > 0 && typeof link.reference === "string" && link.reference.length > 0 && link.reference.length <= 128) ||
       review.as_of !== row.as_of ||
@@ -119,6 +126,7 @@ export function isAccountFact(row: AccountFact): boolean {
     case "brokerless": return cents(row.id) && typeof row.number === "string" && isStrictDate(row.day);
     case "start": return (row.balanced === undefined || row.balanced === true) && isStrictDate(row.as_of) && cents(row.usd_cents) && row.usd_cents >= 0 && cents(row.eur_cents) &&
       (row.eur_position === undefined || (cents(row.eur_position?.cash_cents) && row.eur_position.cash_cents >= 0 && cents(row.eur_position.fund_units_cents) && row.eur_position.fund_units_cents >= 0)) &&
+      (row.usd_cash_cents === undefined || (cents(row.usd_cash_cents) && row.usd_cash_cents >= 0 && row.usd_cash_cents <= row.usd_cents)) &&
       (row.residual_cents === undefined || (cents(row.residual_cents) && cents(row.eur_cents - row.residual_cents))) &&
       ["ecb", "carried", "owner"].includes(row.basis) && rate(row) && cents(row.last_journal_id) && isStrictDate(row.seen_from) && (row.first_movement === undefined || isStrictDate(row.first_movement)) && keys(row.before) &&
       (row.supporting === undefined || (Array.isArray(row.supporting) && row.supporting.every(Number.isSafeInteger))) &&
@@ -133,6 +141,11 @@ export function isAccountFact(row: AccountFact): boolean {
     case "valuation": return isStrictDate(row.day) && typeof row.has_journal === "boolean" && (row.has_journal || (cents(row.usd_cents) && cents(row.eur_cents)));
     case "rate": return isStrictDate(row.day) && rate(row);
     case "sale_cost": return typeof row.key === "string" && isStrictDate(row.day) && method(row.method) && cents(row.cost_cents) && row.cost_cents >= 0;
+    case "fee_method": return Array.isArray(row.periods) && row.periods.length > 0 && row.periods.every((period, i) => {
+      const before = row.periods[i - 1];
+      return period && feeMethod(period.method) && isStrictDate(period.from) && (!before || (before.from < period.from && period.changed_from === before.method)) &&
+        (period.changed_from === undefined ? period.reason === undefined : feeMethod(period.changed_from) && period.changed_from !== period.method && typeof period.reason === "string");
+    });
     case "unfinished": return typeof row.number === "string" && isStrictDate(row.date) && typeof row.at === "string";
     case "answer": return cents(row.journal_id) && isStrictDate(row.date) && /^[a-f0-9]{64}$/.test(row.digest) && keys(row.books) && keys(row.shown) && (row.versions === undefined || keys(row.versions)) &&
       (row.former === undefined || keys(row.former)) && (row.missing === undefined || keys(row.missing)) &&

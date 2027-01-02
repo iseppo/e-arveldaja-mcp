@@ -57,7 +57,7 @@ function activity(items: Array<{ bookedTime: string }>, window: Record<string, s
 
 const tradeArgs = {
   file_path: undefined, investment_account: 1550, broker_account: 1120, fee_account: 8335, gain_loss_account: 8330, loss_account: 8335,
-  fx_account: 8500, lightyear_account: ACCOUNT,
+  fx_account: 8500, lightyear_account: ACCOUNT, reporting_method: "efs_fair_value",
 };
 const distributionArgs = { file_path: undefined, broker_account: 1120, income_account: 8330, tax_account: 8610, lightyear_account: ACCOUNT };
 /** `since`: the start line that the owner has confirmed. */

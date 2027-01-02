@@ -2,12 +2,12 @@
   "profile": "setup",
   "measurement": {
     "toolCount": 137,
-    "toolsListBytes": 273222,
-    "descriptionsBytes": 33423,
-    "inputSchemasBytes": 206747,
+    "toolsListBytes": 275771,
+    "descriptionsBytes": 33472,
+    "inputSchemasBytes": 209247,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
-      "bytes": 21359
+      "bytes": 21565
     },
     "serverInstructionsBytes": 762,
     "promptMetadataBytes": 13387,
@@ -5388,6 +5388,24 @@
             "description": "Only when the owner confirms the annual report is NOT made in e-arveldaja (its 'Majandusaasta aruanne' books the closing entries itself): lets execute_year_end_close book the fallback entries. Bound to the plan",
             "type": "boolean"
           },
+          "annual_report_standard": {
+            "description": "Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS.",
+            "enum": [
+              "EFS",
+              "other"
+            ],
+            "type": "string"
+          },
+          "annual_report_type": {
+            "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Needed only when the company has shares. Ask, never infer from size.",
+            "enum": [
+              "micro",
+              "small",
+              "medium",
+              "large"
+            ],
+            "type": "string"
+          },
           "fresh": {
             "description": "Clear cached API and reference data first.",
             "type": "boolean"
@@ -6782,7 +6800,7 @@
         "openWorldHint": true,
         "readOnlyHint": false
       },
-      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). Choose reporting_method for purchase fees and cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
+      "description": "Book Lightyear stock Buy/Sell trades and conversions. DRY RUN by default (dry_run=true). The owner decides once where purchase fees go (reporting_method), and the choice is saved. Use cost_basis for reconciled FIFO or weighted average. Without reconciled lots, use capital_gains_file for the cost basis of sales with expensed fees. monthly_mixed makes one entry of a closed month. USD is kept at its average EUR cost. Check both the fee and exchange result of hand conversions. A combined purchase or sale can require reconciled lots before the next sale. Needs the start that the owner confirms once with book_lightyear_fx_revaluation. Movements of the last 7 days wait. Keeps its records with the company rules (with EARVELDAJA_RULES_FILE in a .data folder beside that file).",
       "execution": {
         "taskSupport": "forbidden"
       },
@@ -6851,7 +6869,7 @@
           },
           "cost_basis": {
             "additionalProperties": false,
-            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. Requires reporting_method. No gains file or custom filters.",
+            "description": "Reconciled holdings and FIFO or weighted average. Use lots or opening_from_history with MCP. For combined or split hand purchases, including a debit shared by brokers, shared fees and corrections, confirm lots after the relevant entries and before the sale under either method. For tied FIFO purchases give lots in acquisition order after the tie and before selling. No gains file or custom filters.",
             "properties": {
               "as_of": {
                 "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
@@ -7048,7 +7066,7 @@
             "type": "object"
           },
           "fee_account": {
-            "description": "Expensed trade and FX-conversion fees (default 8335). Micro abridged cost includes purchase platform fees in the investment.",
+            "description": "Expensed trade and currency exchange fees (default 8335). At cost, the fee of an exchange made for one purchase goes into the share instead.",
             "type": "number"
           },
           "file_path": {
@@ -7190,7 +7208,7 @@
           },
           "monthly_mixed": {
             "additionalProperties": false,
-            "description": "One month-end entry for all trades and conversions of a closed month. Requires reporting_method. Income and transfers remain separate.",
+            "description": "One month-end entry for all trades and conversions of a closed month. Income and transfers remain separate.",
             "properties": {
               "balances_and_fees_reconciled": {
                 "const": true,
@@ -7269,12 +7287,47 @@
             "type": "string"
           },
           "reporting_method": {
-            "description": "Confirmed policy. Micro abridged cost capitalizes purchase platform fees and needs cost_basis for sales. Fair value expenses fees.",
+            "description": "Where purchase fees go, by the annual report the company files. efs_micro_abridged_cost: into the share's cost (micro-enterprise abridged report, sales need cost_basis). efs_fair_value: into expenses (small-enterprise abridged or full report with listed shares). No default. Omit once saved.",
             "enum": [
               "efs_micro_abridged_cost",
               "efs_fair_value"
             ],
             "type": "string"
+          },
+          "reporting_method_change": {
+            "additionalProperties": false,
+            "description": "Only when the owner changes the treatment of purchase fees from a day on. Give the new one in reporting_method.",
+            "properties": {
+              "first_day": {
+                "description": "First day of the new treatment (YYYY-MM-DD). Entries and lots from before it stay as they are.",
+                "type": "string"
+              },
+              "from": {
+                "description": "The treatment before the change.",
+                "enum": [
+                  "efs_micro_abridged_cost",
+                  "efs_fair_value"
+                ],
+                "type": "string"
+              },
+              "owner_confirmed": {
+                "const": true,
+                "description": "Owner confirmed the change, its first day, and that leaving earlier amounts as they are is immaterial or agreed with the accountant.",
+                "type": "boolean"
+              },
+              "reason": {
+                "description": "The owner's reason. Never supply one yourself.",
+                "pattern": "^\\S[^\\r\\n]{4,199}$",
+                "type": "string"
+              }
+            },
+            "required": [
+              "from",
+              "first_day",
+              "reason",
+              "owner_confirmed"
+            ],
+            "type": "object"
           },
           "skip_tickers": {
             "description": "Comma-separated tickers to skip (default: BRICEKSP, ICSUSSDP). Pass \"none\" to disable; the empty string is treated as the default.",
@@ -7889,7 +7942,7 @@
                     "type": "array"
                   },
                   "reporting_method": {
-                    "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                    "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                     "enum": [
                       "efs_micro_abridged_cost",
                       "efs_fair_value"
@@ -8218,7 +8271,7 @@
                     "type": "array"
                   },
                   "reporting_method": {
-                    "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                    "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                     "enum": [
                       "efs_micro_abridged_cost",
                       "efs_fair_value"
@@ -8545,7 +8598,7 @@
                 "type": "boolean"
               },
               "reporting_method": {
-                "description": "The company's purchase fee treatment, as in book_lightyear_trades.",
+                "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                 "enum": [
                   "efs_micro_abridged_cost",
                   "efs_fair_value"
@@ -8978,6 +9031,7 @@
                 "type": "integer"
               },
               "reporting_method": {
+                "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                 "enum": [
                   "efs_micro_abridged_cost",
                   "efs_fair_value"
@@ -9277,6 +9331,7 @@
                 "type": "string"
               },
               "reporting_method": {
+                "description": "efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner.",
                 "enum": [
                   "efs_micro_abridged_cost",
                   "efs_fair_value"
@@ -10426,6 +10481,24 @@
                   "checks"
                 ],
                 "type": "object"
+              },
+              "report_standard": {
+                "description": "Accounting standard of the annual report: EFS (Estonian), or other, for example IFRS.",
+                "enum": [
+                  "EFS",
+                  "other"
+                ],
+                "type": "string"
+              },
+              "report_type": {
+                "description": "Annual report the owner files: micro-enterprise abridged, small-enterprise abridged or full (medium, large). Ask, never infer from size.",
+                "enum": [
+                  "micro",
+                  "small",
+                  "medium",
+                  "large"
+                ],
+                "type": "string"
               },
               "scope": {
                 "description": "Copy scope from the first review before supplying evidence.",

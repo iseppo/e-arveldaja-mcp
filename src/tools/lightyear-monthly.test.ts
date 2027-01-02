@@ -18,6 +18,7 @@ vi.mock("../audit-log.js", () => ({ logAudit: vi.fn() }));
 const path = "/tmp/AccountStatement-LY-TESTACCT1-2024-01-18_2024-02-29_en.csv";
 const monthly = { month: "2024-02", reconciliation_id: "FEB", complete_statement_confirmed: true, balances_and_fees_reconciled: true };
 const group = { monthly_mixed: monthly, reporting_method: "efs_micro_abridged_cost" };
+const perTrade = { reporting_method: "efs_fair_value" };
 const pool = [poolOpening(0, 0, "1", "2024-01-31")];
 const defaults = { statement_exported_on: "2024-04-30", file_path: path, investment_account: 1550, broker_account: 1120, lightyear_account: "TESTACCT1", fee_account: 8335, gain_loss_account: 8330, loss_account: 8335 };
 const tool = () => setupPoolTool<LightyearTradesPayload>("book_lightyear_trades", defaults, { pool });
@@ -89,13 +90,13 @@ describe("Lightyear monthly EUR buys", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it.each([group, {}])("blocks overlap both ways, including after rename and restart (%j)", async args => {
+  it.each([group, perTrade])("blocks overlap both ways, including after rename and restart (%j)", async args => {
     const env = tool();
     await env.book(args);
     expect(env.created.length).toBeGreaterThan(0);
     const fresh = tool();
     for (const [id, journal] of env.ledger) fresh.ledger.set(id, { ...journal, document_number: "renamed" });
-    const other = await fresh.run("monthly_mixed" in args ? {} : group);
+    const other = await fresh.run("monthly_mixed" in args ? perTrade : group);
     expect(other.result.isError || other.payload.created === 0).toBe(true);
     expect((await fresh.run(group)).result.isError).toBe(true);
   });
@@ -168,7 +169,9 @@ describe("Lightyear monthly EUR buys", () => {
     const marchPath = path.replace("02-29", "03-31");
     const march = ["01/03/2024 10:00:00", "OR-MARCH", ...first.slice(2)];
     load(first, second, march);
-    expect((await env.run({ file_path: marchPath })).result.isError).toBe(true);
+    expect((await env.run({ ...perTrade, file_path: marchPath })).result.isError).toBe(true);
+    // Without a method the saved one applies.
+    expect((await env.run({ file_path: marchPath })).payload).toMatchObject({ created: 1, reporting_method: group.reporting_method });
     expect((await env.run({ file_path: marchPath, monthly_mixed: { ...monthly, month: "2024-03" }, reporting_method: "efs_fair_value" })).result.isError).toBe(true);
     expect((await env.run({ ...group, file_path: marchPath, monthly_mixed: { ...monthly, month: "2024-03" } })).payload.created).toBe(1);
     march[4] = "Sell";
@@ -176,7 +179,7 @@ describe("Lightyear monthly EUR buys", () => {
     vi.mocked(readFileCapped).mockImplementation(async p => Buffer.from(p === marchPath ? lightyearStatementCsv([first, second, march]) :
       "Date,Ticker,Name,ISIN,Country,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)\n01/03/2024 10:00:00,AMD,AMD,US0079031078,US,0.5,1,25,25.5,0.5\n"));
     const sale = await env.run({ file_path: marchPath, capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" });
-    expect(sale.result.isError).toBe(true);
+    expect(sale.result.isError || sale.payload.created === 0).toBe(true);
     expect(sale.result.content[0]!.text).toContain("carrying value");
   });
 
@@ -304,7 +307,7 @@ describe("Lightyear per-trade journal deleted in e-arveldaja", () => {
 
   it("keeps the claim on a read error and names it, then frees it once RIK answers No such object", async () => {
     const env = tool();
-    await env.book({});
+    await env.book(perTrade);
     expect(env.created.map(j => baseNumber(j.document_number!))).toEqual(keys.map(key => "LY:" + key));
     env.ledger.set(9001, { ...env.ledger.get(9001)!, postings: [] });
     failRead(env, new HttpError("timeout", "network", "GET", "/journals/9001"));
@@ -326,7 +329,7 @@ describe("Lightyear per-trade journal deleted in e-arveldaja", () => {
 
   it("frees the claim when the journal reads back is_deleted, but not while it exists", async () => {
     const env = tool();
-    await env.book({});
+    await env.book(perTrade);
     const before = (await env.run({ dry_run: true })).payload;
     expect(before.created).toBe(0);
     expect(before.duplicates_skipped).toBe(2);

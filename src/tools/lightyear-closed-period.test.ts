@@ -6,8 +6,9 @@ import { rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows } from "../__fixtures__/lightyear-twin.js";
-import { factsOf } from "../lightyear/account-facts.js";
+import { accountFacts, factsOf } from "../lightyear/account-facts.js";
 import { costMethodPeriods } from "../lightyear/cost-method-periods.js";
+import { withDigest } from "../lightyear/numbers.js";
 import type { LightyearFxRevaluationPayload } from "./lightyear-fx-revaluation.js";
 import type { LightyearMonthSimulationPayload } from "./lightyear-month-simulation.js";
 import { MAX_JSON_INPUT_SIZE } from "./crud/shared.js";
@@ -180,6 +181,26 @@ describe("review of a closed Lightyear period", () => {
       lots: lots.map((lot, index) => ({ ...lot, carrying_cents: index ? 19900 : 100 })) } } }, request);
   });
 
+  it.each([[0.3, 8030], [0, 8000]])("adds the exchange fee of %d EUR that its own entry holds to the cost of the dollar purchase", async (held, carrying_cents) => {
+    const env = await setup();
+    const rows = [activity[0]!, twinConversion("2026-03-02T10:00:00Z", "EUR", 80.3, 100, 0.3), twinOrder("2026-03-02T10:00:01Z", "Buy", "AMD", 1, 100)];
+    for (const id of [9013, 9014, 9015, 9016, 9017, 9018]) env.ledger.delete(id);
+    const [, reference, , isin] = rows[2]!.rows[0]!, numbered = (journal: ReturnType<typeof hand>, number: string) => ({ ...journal, document_number: withDigest("LY:" + number, journal.effective_date, journal.postings, id => id !== 8335) });
+    const fee = (amount: number) => numbered(hand(9013, "2026-03-02", posting(held ? 1550 : 8335, amount), posting(1120, -amount)), "CN-20260302T100000-CONVERSION-EUR-USD");
+    env.ledger.set(9012, { ...hand(9012, "2026-03-02", posting(1550, 80), posting(1120, -80)), document_number: reference!, title: "aktsiad AMD +1" });
+    env.ledger.set(9013, fee(0.3));
+    const lot = { reference: reference!, isin: isin!, quantity: "1", acquired_on: "2026-03-02", carrying_cents };
+    const closed_period = { ...proposal(rows), unrelated_journal_ids: [], offsets: [],
+      links: [{ journal_id: 9012, reference, order_evidence: { evidence_id: "USD-PURCHASES", isin, quantity: "1", investment_cents: 8000 } }],
+      positions: { investment_account: 1550, reporting_method: "efs_micro_abridged_cost", holdings: [{ isin, quantity: "1" }], cost_basis: { ...positions.cost_basis, lots: [lot] } } };
+    const request = base(rows, 919.7), preview = (await env.run({ ...request, closed_period })).payload;
+    expect(preview, JSON.stringify(preview)).toMatchObject({ closed_period: { review_id: expect.any(String), carrying_cents } });
+    await expectHeld(env, { ...closed_period, positions: { ...closed_period.positions, cost_basis: { ...positions.cost_basis, lots: [{ ...lot, carrying_cents: 8015 }] } } }, request);
+    // Another amount is not the fee of this exchange.
+    env.ledger.set(9013, fee(0.31));
+    await expectHeld(env, closed_period, request);
+  });
+
   it("explains the reversal, replays recorded FIFO and carries only the surviving purchase into a later sale", async () => {
     const env = await setup();
     expect((await env.run(base())).payload.plan_handle).toBeUndefined();
@@ -198,6 +219,38 @@ describe("review of a closed Lightyear period", () => {
     sales.ledger.get(Math.max(...sales.ledger.keys()))!.registered = true;
     expect((await sales.run(next())).payload).toMatchObject({ new_entries: 0, duplicates_skipped: 1 });
     expect(sales.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the treatment of purchase fees, saves it with the opening and lets the owner change it later", async () => {
+    const env = await setup(), approved = await approve(env);
+    const preview = (await env.run({ ...approved, dry_run: true, plan_handle: undefined })).payload;
+    expect(preview.purchase_fee_method).toMatchObject({ status: "saved_on_execution", periods: [{ reporting_method, applies_from: "2026-04-01" }] });
+    expect(preview.note).toContain("purchase fee into expenses");
+    expect(preview.note).toContain("carrying amounts of the opening lots are taken as given");
+    expect(factsOf("fee_method")).toEqual([]);
+    const stored = (await env.run({ ...approved, plan_handle: preview.plan_handle })).payload;
+    expect(stored, JSON.stringify(stored)).toMatchObject({ status: "opening_stored", purchase_fee_method: { status: "saved" } });
+    expect(factsOf("fee_method")).toMatchObject([{ periods: [{ method: reporting_method, from: "2026-04-01" }] }]);
+
+    const trades = tool("trades", { env, method: "fifo", lots: [], usd: null, text: "" });
+    trades.api.readonly.getAccounts.mockResolvedValue(await env.api.readonly.getAccounts());
+    const args = { ...next(), reporting_method: undefined }, micro = "efs_micro_abridged_cost";
+    expect((await trades.run(args)).payload).toMatchObject({ reporting_method, results: [{ cost_basis: 120 }] });
+    expect((await trades.run({ ...args, reporting_method: micro })).payload).toMatchObject({ category: "lightyear_reporting_method" });
+    // The change can begin before the opening. The lots keep what the books hold.
+    const reporting_method_change = { from: reporting_method, first_day: "2026-01-01", reason: "The abridged report requires cost", owner_confirmed: true };
+    const { exec } = await trades.book({ ...args, reporting_method: micro, reporting_method_change });
+    expect(exec.payload, JSON.stringify(exec.payload)).toMatchObject({ created: 1, reporting_method: micro, results: [{ cost_basis: 120 }] });
+    expect(factsOf("fee_method")).toMatchObject([{ periods: [{ method: micro, from: "2026-01-01", changed_from: reporting_method }] }]);
+    expect(factsOf("lots")).toMatchObject([{ lots: [lot] }]);
+  });
+
+  it("refuses an opening whose treatment of purchase fees differs from the saved one", async () => {
+    const env = await setup(), scope = { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null };
+    accountFacts.upsert([{ ...scope, kind: "fee_method", periods: [{ method: "efs_micro_abridged_cost", from: "2026-01-01" }] }]);
+    const refused = (await env.run({ ...base(), closed_period: proposal() })).payload;
+    expect(refused.plan_handle).toBeUndefined();
+    expect(JSON.stringify(refused)).toMatch(/efs_fair_value.*efs_micro_abridged_cost.*2026-01-01/);
   });
 
   it("withholds the review for missing, conflicting, stale or purely net evidence", async () => {

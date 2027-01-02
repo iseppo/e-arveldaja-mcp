@@ -50,7 +50,7 @@ const mockedResolveFileInput = vi.mocked(resolveFileInput);
 const GAINS_PATH = "/tmp/CapitalGainsStatement-TESTACCT1-2026,FIFO.csv";
 const GAINS_HEADER = "Date,Ticker,Name,ISIN,Country,Asset Class,Fees (EUR),Quantity,Cost Basis (EUR),Proceeds (EUR),Capital Gains (EUR)";
 /** Synthetic accounts: 1120 broker (plan 1020), 1550 investment (plan 1100). */
-const ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500 };
+const ACCOUNTS = { statement_exported_on: "2026-11-10", investment_account: 1550, broker_account: 1120, gain_loss_account: 8330, loss_account: 8335, fee_account: 8335, fx_account: 8500, reporting_method: "efs_fair_value" };
 
 let statementRows: string[][] = [];
 let gainsRows: string[][] = [];

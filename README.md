@@ -401,7 +401,7 @@ An `activity_ref` can reuse a reading. To resolve a disputed same-day correction
 
 **Choose one entry per trade or one per complete month.** You can switch at the start of a full month after reconciling earlier entries. A month includes purchases, sales and exchanges. For a reviewed cutoff within the month, the tool checks the full month for earlier trades and exchanges and verifies any savings sweeps before allowing a single entry. Existing drafts and prior monthly claims on the same broker account and dimension still block duplicates. Keep the dated order list, totals and journal number together. See the [mid-year transition checklist in Estonian](docs/lightyear-uleminek.md). Income stays separate. Check every draft and approve registration separately. Recently settled activity can arrive late, so a reading on 7 April can cover March. Each new reading overlaps the previous one by two weeks.
 
-Under [EFS RTJ 3, paragraphs 9–12](https://www.fin.ee/finantspoliitika-valissuhted/arvestusvaldkond/raamatupidamise-toimkond), a micro-enterprise using the micro abridged report includes direct purchase fees in acquisition cost. For listed shares measured at fair value, fees are expensed. Confirm the applicable policy before using the default individual workflow, which expenses fees. [Accounting Act documentation rules](https://www.riigiteataja.ee/akt/110072025003.pdf) require timely documentation and traceability. The tool supports a monthly summary with dated detail. It offers no annual shortcut.
+Under [EFS RTJ 3, paragraphs 9–12](https://www.fin.ee/finantspoliitika-valissuhted/arvestusvaldkond/raamatupidamise-toimkond), a micro-enterprise using the micro abridged report includes direct purchase fees in acquisition cost, also the fee of a currency exchange made for that one purchase. For listed shares measured at fair value, fees are expensed. [Which one applies to your company](docs/share-purchase-fees.md) depends on the annual report you file. The assistant asks once, saves the answer with the first approved booking and uses it from then on. It never assumes one. You can change it from a given day; earlier entries and holdings then stay as they are. [Accounting Act documentation rules](https://www.riigiteataja.ee/akt/110072025003.pdf) require timely documentation and traceability. The tool supports a monthly summary with dated detail. It offers no annual shortcut.
 
 **Use your company’s disposal method** across all accounts, either oldest lots first (FIFO) or moving weighted average. Changing it needs a documented reason and a new financial year. If you expense purchase fees and the books agree, you can use Lightyear’s **Capital Gains** CSV for sales. Export it with the company’s method and keep the original file name. Moving from that report to calculated costs requires a new start with reconciled lots. A split, transfer or impairment outside the statement also needs a fresh reconciliation.
 
@@ -412,8 +412,11 @@ To check a year of individual Lightyear bookings against what the tools would bo
 ```bash
 npm run lightyear:rebuild-compare -- --statement AccountStatement-LY-<ACCOUNT>-2026-01-01_2026-10-30_en.csv \
   --gains CapitalGainsStatement-2026.csv --from 2026-01-01 --to 2026-10-30 \
-  --opening-as-of 2025-12-31 --start-usd-holding 0.37 --broker-dimension <id> --out lightyear-2026.md
+  --opening-as-of 2025-12-31 --start-usd-holding 0.37 --broker-dimension <id> \
+  --reporting-method efs_micro_abridged_cost --out lightyear-2026.md
 ```
+
+Use `--reporting-method efs_fair_value` if your company books purchase fees as expenses. The script needs one of the two when a purchase has a fee or you give a gains report.
 
 It never writes: its API client refuses anything but GET, and it touches no Lightyear store, plan or audit log (`--no-books` skips the API entirely). The report lists the proposed journals, the USD pool per month end, realised FX per month and the differences to your books per account, month and `LY:` reference. Replacing journals is a separate decision.
 

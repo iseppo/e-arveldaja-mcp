@@ -1300,13 +1300,27 @@ const LightyearTradesPayloadSchema = z.strictObject({
     status: z.enum(["recorded", "not_recorded"]).optional(),
   }).optional(),
   reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional(),
+  purchase_fee_method: z.strictObject({
+    status: z.enum(["already_saved", "saved_on_execution", "saved", "not_saved"]), note: z.string(),
+    periods: z.array(z.strictObject({
+      treatment: z.string(), reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]), applies_from: z.string(),
+      changed_from: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).optional(),
+    })),
+  }).optional(),
   fee_policy: z.union([z.strictObject({
+  trade_fee: z.literal("undecided"),
+  paired_fx_conversion_fee: z.literal("undecided"),
+  fx_conversion_fee: z.literal("expensed"),
+  account: z.number(),
+}), z.strictObject({
   trade_fee: z.literal("expensed"),
+  paired_fx_conversion_fee: z.literal("expensed"),
   fx_conversion_fee: z.literal("expensed"),
   account: z.number(),
   cost_basis: z.literal("fee_exclusive"),
 }), z.strictObject({
   trade_fee: z.literal("capitalized"),
+  paired_fx_conversion_fee: z.literal("capitalized"),
   fx_conversion_fee: z.literal("expensed"),
   fx_fee_account: z.number(),
   account: z.number(),

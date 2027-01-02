@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { forgetBooks, input, start, TODAY, tool } from "../__fixtures__/lightyear-books.js";
+import { rateFetch } from "../__fixtures__/lightyear-pool-harness.js";
 import { hand, posting } from "../__fixtures__/lightyear-property-history.js";
-import { twinDeposit, twinIncome, twinOrder, twinPages } from "../__fixtures__/lightyear-twin.js";
+import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
+import { twinConversion, twinDeposit, twinIncome, twinOrder, twinPages, twinRows } from "../__fixtures__/lightyear-twin.js";
 import { factsOf } from "../lightyear/account-facts.js";
 import { savePeriods, storedPeriods } from "../lightyear/cost-method-periods.js";
+import { parseAccountStatement } from "../lightyear/csv.js";
+import { checkHistoricalPositions } from "../lightyear/historical-positions.js";
+import { withDigest } from "../lightyear/numbers.js";
 import type { LightyearFxRevaluationPayload } from "./lightyear-fx-revaluation.js";
 
 vi.mock("../progress.js", () => ({ reportProgress: vi.fn().mockResolvedValue(undefined) }));
@@ -124,6 +129,18 @@ describe("Lightyear historical close for the first opening", () => {
     const after = { ...confirmed, as_of: "2026-04-08", lots: [lastLot] };
     expect((await sales.run({ ...next, cost_basis: after })).payload.plan_handle).toBeDefined();
     expect((await sales.run({ ...next, cost_basis: { ...after, lots: [{ ...lastLot, quantity: "2" }] } })).payload.plan_handle).toBeUndefined();
+  });
+
+  it.each([["cost", 1550, 8110], ["expenses", 8335, 8080]] as const)("follows the exchange fee of a dollar purchase where its own entry holds it: %s", async (_, account, carrying_cents) => {
+    const day = "2026-03-06", isin = "US0079031078", numbered = (entry: ReturnType<typeof hand>, number: string) => ({ ...entry, operation_type: "ENTRY" as const, document_number: withDigest("LY:" + number, day, entry.postings, () => true) });
+    const journals = [numbered(hand(9002, day, posting(account, 0.3), posting(1120, -0.3)), "CN-20260306T100000-CONVERSION-EUR-USD"), numbered(hand(9003, day, posting(1550, 80.8), posting(1120, -80.8)), "OR-20260306T100001-BUY-USD-AMD-1")];
+    const statement = parseAccountStatement(lightyearStatementCsv(twinRows([twinDeposit("2026-03-01T10:00:00Z", 100), twinConversion(day + "T10:00:00Z", "EUR", 81.1, 101, 0.3), twinOrder(day + "T10:00:01Z", "Buy", "AMD", 1, 100, 1)])));
+    const check = (cents: number) => checkHistoricalPositions({ investment_account: 1550, reporting_method: "efs_micro_abridged_cost", holdings: [{ isin, quantity: "1" }],
+      cost_basis: { method: "fifo", as_of, balances_and_fees_reconciled: true, complete_statement_confirmed: true, reconciliation_id: "CHECKED", lots: [{ isin, reference: "LOT", acquired_on: day, quantity: "1", carrying_cents: cents }] } },
+    { rows: statement, journals, scope: { lightyear_account: "TESTACCT1", broker_account: 1120, broker_dimension_id: null }, as_of, investments: new Set([1550]), ecb: { fetch: rateFetch("1.25"), today: () => TODAY, now: () => new Date(TODAY + "T12:00:00Z"), cache: new Map() } });
+    const good = await check(carrying_cents);
+    expect(good, JSON.stringify(good)).toMatchObject({ ok: true, evidence: { carrying_cents } });
+    expect(await check(carrying_cents === 8110 ? 8080 : 8110)).toMatchObject({ ok: false });
   });
 
   it("renews a ten-share review for a confirmed split and books fifteen shares on the first trading day", async () => {

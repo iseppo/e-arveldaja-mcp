@@ -3,6 +3,7 @@ import { readFileCapped } from "../bounded-read.js";
 import { resolveFileInput } from "../file-validation.js";
 import { lightyearStatementCsv } from "../__fixtures__/lightyear-rows.js";
 import { poolOpening, rateFetch, setupPoolTool } from "../__fixtures__/lightyear-pool-harness.js";
+import { accountFacts } from "../lightyear/account-facts.js";
 import { movementStore } from "../lightyear/movement-list.js";
 import type { LightyearTradesPayload } from "./lightyear-investments.js";
 
@@ -32,7 +33,7 @@ beforeEach(() => {
 });
 
 describe("Lightyear explicit purchase fee policy", () => {
-  it.each([micro, fair])("keeps funding, conversion expenses and realised FX unchanged (%s)", async reporting_method => {
+  it.each([micro, fair])("keeps funding and realised FX unchanged, whatever account takes the conversion fee (%s)", async reporting_method => {
     load(trade("10", "OR-EUR", "EUR"), ...conversion("11", 100), trade("11", "OR-PAIR", "USD"),
       trade("12", "OR-HELD", "USD"), ...conversion("13", 80), trade("13", "OR-PART", "USD"));
     const env = tool();
@@ -44,7 +45,8 @@ describe("Lightyear explicit purchase fee policy", () => {
     expect(exec.payload.fee_policy).toMatchObject({ trade_fee: cost ? "capitalized" : "expensed", fx_conversion_fee: "expensed" });
     const posting = (account: number, amount: number, type = "D") => ({ accounts_id: account, amount, type });
     const fee = (amount: number) => cost ? [] : [posting(8335, amount)];
-    const usd = [posting(1550, cost ? 80 : 79.2), ...fee(0.8)], conversionFee = [posting(8335, 0.3), posting(1120, 0.3, "C")];
+    // Each exchange comes right before one purchase, so at cost its fee belongs to that share.
+    const usd = [posting(1550, cost ? 80 : 79.2), ...fee(0.8)], conversionFee = [posting(cost ? 1550 : 8335, 0.3), posting(1120, 0.3, "C")];
     const sorted = (rows: object[]) => [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     expect(env.created.map(j => sorted(j.postings!))).toEqual([
       [posting(1550, cost ? 100 : 99), ...fee(1), posting(1120, 100, "C")],
@@ -66,18 +68,17 @@ describe("Lightyear explicit purchase fee policy", () => {
     const env = tool();
     load(trade("12", "OR-BUY", currency));
     await env.book({ reporting_method: micro });
-    for (const args of [{}, { reporting_method: fair }]) {
-      const wrongMethod = await env.run(args);
-      expect(wrongMethod.payload).toMatchObject({ created: 0, duplicates_skipped: 1, pending_duplicate_journal_ids: [9001] });
-    }
+    // The saved choice is used when the call names none. Another one is refused.
+    expect((await env.run()).payload).toMatchObject({ created: 0, duplicates_skipped: 1, pending_duplicate_journal_ids: [9001], reporting_method: micro });
+    expect((await env.run({ reporting_method: fair })).payload).toMatchObject({ category: "lightyear_reporting_method" });
     env.ledger.get(9001)!.document_number = "renamed";
     const retry = await env.run({ reporting_method: micro });
     expect(retry.result.isError || retry.payload.created === 0).toBe(true);
     expect(retry.payload).toMatchObject({ created: 0, needs_decision: [{ journal_id: 9001 }] });
     env.ledger.get(9001)!.document_number = env.created[0]!.document_number!;
     load(trade("12", "OR-BUY", currency), trade("14", "OR-NEXT", "EUR"));
-    for (const args of [{}, { reporting_method: fair }]) expect((await env.run(args)).result.isError).toBe(true);
-    expect((await env.run({ reporting_method: micro })).payload.created).toBe(1);
+    expect((await env.run({ reporting_method: fair })).result.isError).toBe(true);
+    for (const args of [{}, { reporting_method: micro }]) expect((await env.run(args)).payload).toMatchObject({ created: 1, reporting_method: micro });
     load(trade("12", "OR-BUY", currency), trade("20", "OR-SALE", "EUR", "Sell"));
     const gains = { capital_gains_file: "/tmp/CapitalGainsStatement-gains,FIFO.csv" };
     expect((await env.run(gains)).result.content[0]!.text).toContain("carrying value");
@@ -97,13 +98,15 @@ describe("Lightyear explicit purchase fee policy", () => {
     expect(env.create).toHaveBeenCalledOnce();
   });
 
-  it.each([fair, undefined])("does not silently switch a prior expense to the micro basis (%s)", async reporting_method => {
+  it.each(["saved", "not saved"])("does not silently switch a prior expense to the micro basis (%s)", async remembered => {
     const env = tool();
     load(trade("12", "OR-FAIR", "EUR"));
-    await env.book({ reporting_method });
+    await env.book({ reporting_method: fair });
+    // As an earlier version left it.
+    if (remembered === "not saved") accountFacts.replace(accountFacts.read()!.filter(fact => fact.kind !== "fee_method"));
     load(trade("12", "OR-FAIR", "EUR"), trade("14", "OR-NEW", "USD"));
     expect((await env.run({ reporting_method: micro })).result.isError).toBe(true);
-    expect((await env.run()).payload.created).toBe(1);
+    expect((await env.run({ reporting_method: fair })).payload.created).toBe(1);
     expect(env.create).toHaveBeenCalledOnce();
   });
 

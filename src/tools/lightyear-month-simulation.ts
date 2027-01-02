@@ -12,6 +12,7 @@ import { costBasisSchema, CostBasisError, holdingsFromLots, lotsDigest, units, v
 import { periodAt, storedPeriods } from "../lightyear/cost-method-periods.js";
 import { brokerSnapshot, reviewedLedgerDigest } from "../lightyear/coverage.js";
 import { parseLightyearDate } from "../lightyear/csv.js";
+import { feeMethodAt, savedFeeMethods, type FeePolicy } from "../lightyear/fee-method.js";
 import { HISTORY_FROM, wholeHistory, wholeReading, type ActivityInput, type LightyearActivity } from "../lightyear/mcp-activity.js";
 import { neutralTradePrefix } from "../lightyear/monthly-mixed.js";
 import { movements } from "../lightyear/movements.js";
@@ -28,7 +29,7 @@ export const simulateMonthSchema = costBasisSchema.pick({ as_of: true, method: t
   lightyear_account: z.string().regex(LIGHTYEAR_ACCOUNT_RE),
   usd_cents: cents,
   usd_carrying_eur_cents: cents.describe("EUR carrying cost of the opening USD, including savings. Both balances are in cents."),
-  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]),
+  reporting_method: z.enum(["efs_micro_abridged_cost", "efs_fair_value"]).describe("efs_micro_abridged_cost: purchase fee into the share's cost. efs_fair_value: purchase fee into expenses. Use the choice saved by book_lightyear_trades, or ask the owner."),
   accounts: z.object({
     broker_account: id, broker_dimension_id: id.optional(), investment_account: id, investment_dimension_id: id.optional(),
     income_account: id, interest_account: id, fund_distribution_account: id, reward_account: id,
@@ -52,15 +53,15 @@ export type LightyearMonthSimulationPayload = Awaited<ReturnType<typeof simulate
 function checkedAllocation(start: StartFact | undefined, { activity, input }: Reading, options: z.infer<typeof simulateMonthSchema>,
   ledger: Journal[], { banks, chart, dimensions, coverage, scanAvailable }: Awaited<ReturnType<typeof openingCoverage>>) {
   const { as_of, accounts, lots, method, reporting_method, unrelated_journal_ids: ids = [] } = options;
-  const review = start?.historical_review, closed = review?.closed_period;
+  const review = start?.historical_review, closed = review?.closed_period, fees = start ? savedFeeMethods(start, start) : [];
   if (!start || !review || !closed) {
     if (ids.length) throw new CostBasisError("Use unrelated_journal_ids only with a reviewed shared investment balance.");
     return;
   }
   if (!scanAvailable) throw new CostBasisError("Bank accounts are unavailable. Recheck them before comparing a reviewed opening.");
-  if (as_of < review.as_of || reporting_method !== review.reporting_method || accounts.investment_account !== review.investment_account ||
+  if (as_of < review.as_of || reporting_method !== feeMethodAt(fees, activity.period.to) || accounts.investment_account !== review.investment_account ||
       (accounts.investment_dimension_id ?? null) !== review.investment_dimension_id)
-    throw new CostBasisError("Use the investment account, dimension and reporting method of the reviewed opening, from that cutoff onwards.");
+    throw new CostBasisError("Use the investment account, dimension and reporting method saved for the reviewed opening, from that cutoff onwards.");
   if (closedActivityDigest(activity, input, review.as_of, { readOnly: true }) !== closed.activity_sha256 ||
       reviewedLedgerDigest(ledger, start, review.as_of, review) !== review.ledger_sha256)
     throw new CostBasisError("Activity or journals through the reviewed opening changed. Repeat the historical review.");
@@ -145,6 +146,9 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
   if (targetIssue) throw new CostBasisError(targetIssue);
   if (review && review.account_digest !== evidence.account_digest)
     throw new CostBasisError("Use the same Lightyear account as the reviewed opening.");
+  // A recorded change inside the period applies from its own day, as in the bookings.
+  const fees = savedFeeMethods(scope, start), agrees = !fees.length || reporting_method === feeMethodAt(fees, to);
+  const policy: FeePolicy = agrees && fees.some(p => p.changed_from && p.from > from && p.from <= to) ? day => feeMethodAt(fees, day) : reporting_method;
   const ledger = await api.journals.listAllWithPostings(undefined, { fresh: true });
   let financialYear: FinancialPeriod | undefined;
   if (annual) {
@@ -178,11 +182,13 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
     // The pool starts from exact carrying cents. The simulator never converts the opening at a market rate.
     opening: { as_of, usd_cents, eur_cents: usd_carrying_eur_cents, rate: "1" },
     opening_lots: { method, as_of, lots, reconciliation_id: "SIMULATION" },
-    reporting_method, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
+    reporting_method: policy, chart: { accounts: chart, dimensions }, ecb: deps.ecb,
+    // Entries keep the exchange fee where they have it.
+    booked: { entries: comparison.coverage.groups, isInvestment: account => account === resolved.investment_account },
   });
   return {
     ...simulationPage({ ...reading, activity: { ...reading.activity, rows } }, { ...options, accounts: resolved },
-      { ...comparison, ledger, allocation }, result, api.journals.connectionFingerprint, financialYear),
+      { ...comparison, ledger, allocation, fees, agrees, policy }, result, api.journals.connectionFingerprint, financialYear),
     ...(prior.length && { opening_settlements: {
       count: prior.length, sample: prior.slice(0, 5).map(row => ({ date: parseLightyearDate(row.date), reference: sandboxExternalText(row.reference) })),
       note: "Settled in this year but dated earlier. Excluded from replay. Check that the supplied opening includes them.",
@@ -191,11 +197,12 @@ export async function simulateMonth({ api, deps }: LightyearToolContext, reading
 }
 
 function simulationPage({ activity, input, activity_ref }: Reading, options: z.infer<typeof simulateMonthSchema>,
-  comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[]; allocation: ReturnType<typeof checkedAllocation> }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
+  comparison: Awaited<ReturnType<typeof openingCoverage>> & { ledger: Journal[]; allocation: ReturnType<typeof checkedAllocation>;
+    fees: ReturnType<typeof savedFeeMethods>; agrees: boolean; policy: FeePolicy }, result: Awaited<ReturnType<typeof simulateLightyearBookings>>,
   connection: string, financialYear?: FinancialPeriod) {
   const { page = 1, as_of, method, reporting_method } = options;
   const { rows, evidence, period: { from, to } } = activity;
-  const { coverage, ledger, allocation } = comparison;
+  const { coverage, ledger, allocation, fees, agrees, policy } = comparison;
   const projected = new Map(result.journals.map(j => [j.document_number, j]));
   const drafts = new Set(comparison.evidence.journals.filter(j => !j.registered).map(j => j.id));
   const held = new Set(activity.perTradeHeld.map(m => m.reference));
@@ -211,7 +218,7 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
     coverage.groups.some(group => group.monthly) && wholeHistory(activity, input, as_of).rows.length === 0;
   const { checks, reconciliation, corrections } = compareClosing({ activity, input, ledger, coverage, projected, movements: list, allocation,
     annual: financialYear && { journals: result.journals, chart: comparison.chart },
-    banks: comparison.scanAvailable ? comparison.banks : new Set<string>(), monthly: { account: options.lightyear_account, reporting_method, commands: result.trades.commands,
+    banks: comparison.scanAvailable ? comparison.banks : new Set<string>(), monthly: { account: options.lightyear_account, reporting_method: policy, commands: result.trades.commands,
       verifiedPrefix: allocation?.verifiedPrefix || emptyPrefix, complete: complete && to <= cutoff },
     accounts: options.accounts, provisional: to > cutoff, closing: options.closing, simulated: complete ? { holdings, pool: balance } : undefined });
   const items = list.map(({ reference, date, kind, transfer, is_cash_fund, part_of }, index) => {
@@ -236,11 +243,12 @@ function simulationPage({ activity, input, activity_ref }: Reading, options: z.i
   return {
     status: "simulation_only" as const, from, to, as_of, method, reporting_method, activity_ref, reused_activity: !!activity.cached,
     reconciliation, ...(financialYear && { financial_year: financialYear }),
-    comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined, financialYear },
+    comparison_id: evidenceDigest([connection, activity_ref, evidence.activity_sha256, cutoff, { ...options, page: undefined, financialYear, ...(fees.length && { fees }) },
       reviewedLedgerDigest(ledger, comparison.start, to, options.accounts), allocation, reconciliation, checks, corrections,
       [...brokerSnapshot(comparison.evidence)], result.journals, result.trades.cost_basis?.closing_sha256, balance.usd_cents, balance.eur_cents,
       items.map(item => [item.coverage, item.journal_ids, item.journal_count]), result.reviews.map(r => [r.reference, r.status])]),
-    note: "Replay includes booked and held rows. Booked includes drafts. Open means no verified link. Agreement assumes the supplied opening, method and fee policy before revaluation. Bank matches compare signed EUR amounts and dates only. Check unresolved transfers and grouped entries separately. Compare only pages with the same comparison_id. No booking or approval.",
+    note: "Replay includes booked and held rows. Booked includes drafts. Open means no verified link. Agreement assumes the supplied opening, method and fee policy before revaluation. Bank matches compare signed EUR amounts and dates only. Check unresolved transfers and grouped entries separately. Compare only pages with the same comparison_id. No booking or approval." +
+      (agrees ? "" : ` The saved choice for purchase fees is ${feeMethodAt(fees, to)}, not ${reporting_method}, so the fees can differ from the books.`),
     complete_through: cutoff, provisional: to > cutoff, page, pages, movement_count: items.length, movements: slice(items),
     review_count: result.reviews.length, warning_count: result.warnings.length,
     warnings: result.warnings.slice(0, 3).map(text => sandboxExternalText(text.slice(0, 240))),

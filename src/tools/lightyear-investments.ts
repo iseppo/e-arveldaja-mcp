@@ -33,6 +33,7 @@ import { resolveFinancialYearContaining } from "./annual-report.js";
 import { registerLightyearDistributions } from "./lightyear-distributions.js";
 import { registerLightyearFxRevaluation } from "./lightyear-fx-revaluation.js";
 import { simulateMonth, simulateMonthSchema, simulateYearSchema } from "./lightyear-month-simulation.js";
+import { onAccount } from "../lightyear/trade-planner.js";
 import { mcpPayloadBytes, RESPONSE_BUDGETS } from "../response-budget.js";
 import { renderPortfolioTicker, sandboxResultRow } from "./lightyear-payloads.js";
 import { fileInputSource, LIGHTYEAR_ACCOUNT_RE, onceByName, outstanding, planErrorResult, readActivity, readCsvSnapshot, readSource, resolvedDimension, runOf, type LightyearToolDeps } from "./lightyear-support.js";
@@ -669,7 +670,12 @@ export function registerLightyearTools(
           const comparison = await compareCostMethods(source.rows, source.period, compare_cost_methods, async date => {
               const year = await resolveFinancialYearContaining(api, date);
               return year?.unreadable_close ? undefined : year?.period;
-            }, deps.ecb);
+            }, deps.ecb, async () => {
+              const [journals, chart] = await Promise.all([api.journals.listAllWithPostings(), api.readonly.getAccounts()]);
+              // This tool is not told the accounts. The saved starts name those of Lightyear, and without one any asset account can be it.
+              const starts = factsOf("start"), isAsset = coveredAccounts(chart), isStart = (account: number) => starts.some(start => start.broker_account === account);
+              return { journals, isInvestment: account => isAsset(account) && !isStart(account), isBroker: (account, dimension) => starts.length ? starts.some(start => onAccount(start.broker_account, start.broker_dimension_id)(account, dimension)) : isAsset(account) };
+            });
           return { content: [{ type: "text", text: toMcpJson(comparison) }] };
         } catch (error) {
           if (error instanceof CostBasisError) return planErrorResult("lightyear_cost_comparison_refused", error.message);

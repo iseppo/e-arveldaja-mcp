@@ -65,12 +65,15 @@ describe("Lightyear reconciled security cost", () => {
       expect(payload.plan_handle).toBeUndefined();
     }
     for (const changes of [{ investment_account: 1390 }, { investment_account: 1390, cost_basis: undefined },
-      { investment_dimension_id: 71, cost_basis: undefined }, { reporting_method: fair }, { cost_basis: undefined },
+      { investment_dimension_id: 71, cost_basis: undefined }, { cost_basis: undefined },
       { cost_basis: { ...cost, as_of: "2026-01-01", lots: [{ ...opening, carrying_cents: 5001 }] } }]) {
       const { payload } = await env.run(changes);
       expect(payload).toMatchObject({ category: "lightyear_cost_basis_review", mutation_occurred: false });
       expect(payload.plan_handle).toBeUndefined();
     }
+    const differs = await env.run({ reporting_method: fair });
+    expect(differs.payload).toMatchObject({ category: "lightyear_reporting_method", mutation_occurred: false });
+    expect(differs.payload.plan_handle).toBeUndefined();
     const same = await env.run({ cost_basis: { ...cost, lots: [{ ...opening, reference: "CSV", quantity: "1.000" }] } });
     expect(same.payload.plan_handle).toBeDefined();
     expect(env.create).not.toHaveBeenCalled();

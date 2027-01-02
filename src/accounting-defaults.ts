@@ -115,7 +115,7 @@ export const SECURITIES_INCOME_ACCOUNT = 8330;
 
 /**
  * Securities expense (Kulu aktsiatelt ja osadelt), standard chart 8335 — realized
- * losses on sells and securities-trade fees. Name-resolved first.
+ * losses on sells and securities-trade fees that are not part of the cost. Name-resolved first.
  */
 export const SECURITIES_EXPENSE_ACCOUNT = 8335;
 

@@ -8,11 +8,14 @@ import { CostBasisError, costBasisSchema, decimal, holdingsFromLots, holdingsSch
 import { costComparisonSchema, openingFromHistory, splitQuantity, withSplits } from "./cost-comparison.js";
 import { reviewedLedgerDigest } from "./coverage.js";
 import { isCashEquivalentTicker, parseLightyearDate, type AccountStatementRow } from "./csv.js";
+import type { FeePolicy } from "./fee-method.js";
 import { moneyToSafeCents } from "./fx.js";
 import { balancedEuroPostings, hasCorrectionMarker, isEurJournal, isPosting, journalBrokerNetCents } from "./journal-evidence.js";
 import { HISTORY_FROM } from "./mcp-activity.js";
+import { claimOf } from "./numbers.js";
 import { samePositions } from "./positions.js";
 import { isWholeHistory } from "./start.js";
+import { onAccount } from "./trade-planner.js";
 
 export const historicalPositionsSchema = z.object({
   investment_account: z.number().int().positive(),
@@ -34,6 +37,8 @@ interface Context {
   investments: ReadonlySet<number>;
   ecb?: EcbRateDeps;
   frozen?: FrozenFxOutcomes;
+  /** The saved treatment of purchase fees by day, when it has changed. */
+  fees?: FeePolicy;
 }
 
 type Positions = z.infer<typeof historicalPositionsSchema>;
@@ -74,7 +79,7 @@ function investmentLedger(input: Positions, { journals, scope, investments, as_o
     const entry = selected[0]!, cost = Math.round(entry.amount * 100) * (entry.type === "D" ? 1 : -1);
     carrying += cost;
     if (!Number.isSafeInteger(carrying)) return;
-    const key = day + "/" + journalBrokerNetCents(journal, scope);
+    const key = isExchangeFee(journal) ?? day + "/" + journalBrokerNetCents(journal, scope);
     if (costs.has(key)) return;
     costs.set(key, cost);
     ids.add(journal.id);
@@ -127,6 +132,9 @@ export function checkedOpening(input: ReviewPositions, history: ReturnType<typeo
     ...(splits.length && { splits }), ...(no_split_isins.length && { no_split_isins }), ...(next_opening.length && { next_opening }) } };
 }
 
+/** The entry of an exchange before a purchase, which holds only its fee on the investment account. It names the exchange itself. */
+const isExchangeFee = ({ document_number }: Journal) => { const claim = claimOf(document_number ?? ""); return claim?.kind === "movement" && claim.key.startsWith("CN-") ? claim.key : undefined; };
+
 /** The caller already checked full history, first deposit, settled day, account and cash. */
 export async function checkHistoricalPositions(input: Positions, context: Context): Promise<Result> {
   const { scope, rows, as_of, ecb, frozen } = context;
@@ -136,13 +144,14 @@ export async function checkHistoricalPositions(input: Positions, context: Contex
   try {
     const history = historicalOrders(input, context), { orders, throughClose } = history;
     const replay = await openingFromHistory({ rows: [...rows], period: { from: HISTORY_FROM, to: as_of } }, [],
-      { method: "fifo", reporting_method, splits: throughClose, no_split_isins }, ecb, frozen);
+      { method: "fifo", reporting_method: context.fees ?? reporting_method, splits: throughClose, no_split_isins }, ecb, frozen,
+      async () => ({ journals: context.journals, isInvestment: onAccount(input.investment_account, input.investment_dimension_id),
+        isBroker: onAccount(context.scope.broker_account, context.scope.broker_dimension_id), lightyear_account: context.scope.lightyear_account }));
     const { opening, evidence } = checkedOpening(input, history, replay.lots);
-    const costs = new Map(replay.orderCosts.map(c => [c.reference, c.cents]));
-    for (const row of orders) {
-      const cents = costs.get(row.reference), cash = replay.orderBrokerCents.get(row.reference);
-      const key = parseLightyearDate(row.date) + "/" + cash;
-      if (cents === undefined || !cash || ledger.costs.get(key) !== (row.type === "Buy" ? cents : -cents))
+    const dates = new Map(orders.map(row => [row.reference, parseLightyearDate(row.date)])), entries = replay.investmentEntries;
+    for (const reference of new Set([...dates.keys(), ...entries.keys()])) {
+      const entry = entries.get(reference), date = dates.get(reference), key = date === undefined ? reference : date + "/" + entry?.broker;
+      if (!entry?.broker || ledger.costs.get(key) !== entry.investment)
         return { ok: false, message: "Match each trade by date, signed broker cash and FIFO cost. Check ambiguous or missing entries." };
       ledger.costs.delete(key);
     }

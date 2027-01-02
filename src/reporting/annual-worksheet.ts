@@ -8,6 +8,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { type WorksheetInput, WorksheetError, uniqueRows } from "./annual-worksheet-input.js";
 import { noteReview } from "./annual-notes.js";
 import { categoryRule, limitsCover, ordinaryCompany, screenProfile } from "./annual-worksheet-profile.js";
+import type { ShareMethodCheck } from "./share-method.js";
 import { comparisonQueue, explainComparison, type ComparisonDifference } from "./annual-worksheet-comparison.js";
 
 type Component = { account_id: number; amount: number };
@@ -38,6 +39,8 @@ interface Basis {
   chart: Account[];
   /** A client marked as a related party has postings or invoices in the period. */
   relatedActivity: boolean;
+  /** Whether the chosen report allows how shares are booked. Undefined without shares. */
+  shareMethod?: ShareMethodCheck;
 }
 
 function validate(input: WorksheetInput, b: Basis) {
@@ -213,6 +216,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   const profit = val("net_profit");
   const profile = input.profile ?? {};
   const category = screenProfile(profile, val("assets"), b.from, b.to, b.assetsUnconfirmed);
+  category.attention.push(...b.shareMethod?.attention ?? []);
   const { questions, report_contents } = noteReview(input, { from: b.from, rows: worksheetRows, chart: b.chart, relatedActivity: b.relatedActivity,
     minimum: screenProfile(profile, val("assets"), b.from, b.to).minimum_screen, confirmed: !b.assetsUnconfirmed,
     supported: ordinaryCompany(profile), periodCovered: limitsCover(b.from, b.to), to: b.to, figures: category.quantitative_category,
@@ -241,7 +245,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   return {
     status: b.preliminary ? "preliminary" : "review", period: { from: b.from, to: b.to },
     scope: "Tööleht, mitte esitamisvalmiduse kinnitus. Kulu on negatiivne. Konto liikumised on jooksva perioodi suurimad kirjendid, mitte muutuse lõplik selgitus.",
-    ledger_issues: b.ledgerIssues, category, previous: source(previous),
+    ledger_issues: b.ledgerIssues, category, share_method: b.shareMethod ?? null, previous: source(previous),
     taxonomy: taxonomy?.version ?? "worksheet-v1", rows: worksheetRows,
     comparative_balance_difference_eur: priorDifference("assets", ["liabilities", "equity"]),
     missing_previous: input.profile?.first_year ? [] : worksheetRows.filter(r => r.previous_eur == null).map(r => r.id),
