@@ -1,3 +1,4 @@
+import { HttpError } from "../http-client.js";
 import { stopBeforeNextItem } from "../invocation-stop.js";
 import { saleCreateRecoveryFor, saleCreateRecoveryRoute, saleLedgerScope, saleCreateIntent, heldSaleCreate, postSaleWithRecovery, type SaleCreateRecoverySession } from "../sales/create-recovery.js";
 import { classifyMutationFailure } from "../mutation-outcome.js";
@@ -95,6 +96,10 @@ function appendRecurringCloneMarker(notes: string | null | undefined, marker: st
     .trimEnd();
   return stripped ? `${stripped}\n${marker}` : marker;
 }
+
+/** RIK's own reason for a refusal, already bounded and sandboxed by HttpClient. */
+const upstreamReason = (error: unknown): { upstream_detail?: string } =>
+  error instanceof HttpError && error.upstream_detail !== undefined ? { upstream_detail: error.upstream_detail } : {};
 
 /**
  * Clone eligibility: only a live, CONFIRMED, ordinary INVOICE (type absent or
@@ -442,6 +447,7 @@ async function runRecurringClone(
             client: wrapUntrustedOcr(source.client_name ?? undefined),
             status: "error",
             error: wrapUntrustedOcr(err instanceof Error ? err.message : String(err)),
+            ...upstreamReason(err),
           });
           continue;
         }
@@ -596,6 +602,7 @@ async function runRecurringClone(
 
           let confirmed = false;
           let confirmError: string | undefined;
+          let confirmReason: ReturnType<typeof upstreamReason> = {};
           let status = "created";
           let confirming = false;
           let uncertainConfirm = false;
@@ -624,6 +631,7 @@ async function runRecurringClone(
               uncertainConfirm = confirming && classifyMutationFailure(err) === "indeterminate";
               if (uncertainConfirm) logAudit({ tool: "create_recurring_sale_invoices", action: "MUTATION_INDETERMINATE", entity_type: "sale_invoice",
                 entity_id: result.created_object_id, summary: "Recurring invoice confirmation outcome unknown", details: { source_id: source.id } });
+              confirmReason = upstreamReason(err);
               confirmError = wrapUntrustedOcr(err instanceof Error ? err.message : String(err));
               status = "confirm_error";
             }
@@ -635,7 +643,7 @@ async function runRecurringClone(
             number: saleInvoiceNumber(number),
             confirmed,
             ...(uncertainConfirm ? { mutation_may_have_occurred: true, retry: "never", next_action: "Read this invoice before any further confirmation." } : {}),
-            ...(confirmError ? { confirm_error: confirmError } : {}),
+            ...(confirmError ? { confirm_error: confirmError, ...confirmReason } : {}),
             status,
           });
         } catch (err: unknown) {
@@ -645,6 +653,7 @@ async function runRecurringClone(
             client: wrapUntrustedOcr(source.client_name ?? undefined),
             status: "error",
             error: wrapUntrustedOcr(err instanceof Error ? err.message : String(err)),
+            ...upstreamReason(err),
           });
         }
       }

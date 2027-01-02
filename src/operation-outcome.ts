@@ -58,6 +58,8 @@ export interface OperationFailure {
   readonly mutatedObjects?: readonly MutatedObject[];
   readonly recovery?: OperationRecoveryContext;
   readonly invoiceCleanup?: Pick<InvoiceCreationError, "invoiceId" | "cleanup" | "next_actions">;
+  /** RIK's own reason, already bounded and sandboxed by HttpClient. */
+  readonly upstream_detail?: string;
   /** Why an execute-time source re-read failed (`plan_drift` only). */
   readonly reason?: string;
   /** A plan-handle confirmation refused on a duplicate: the kept draft, the matches and the fresh handle. */
@@ -82,6 +84,7 @@ export function failureResponsePayload(error: OperationFailure): Record<string, 
   return {
     error: error.message,
     category: error.code,
+    ...(error.upstream_detail !== undefined ? { upstream_detail: error.upstream_detail } : {}),
     ...(error.reason !== undefined ? { reason: error.reason } : {}),
     retry: error.retry,
     mutation_occurred: error.mutationOccurred === true ? true : error.mutationMayHaveOccurred === true ? null : false,

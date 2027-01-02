@@ -181,6 +181,10 @@ describe("the share method against the annual report", () => {
     const unlisted = entry(3, "KD-1", "Osa ost", [[1550, "D", 500], [1020, "C", 500]]), asks = { status: "needs_answer", attention: [expect.stringMatching(/Kontol 1550/)] };
     expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [...gone(expensed), unlisted])).toMatchObject(asks);
     expect(check("small", saved({ method: micro, from: "2025-01-01" }), [...gone(atCost), unlisted])).toMatchObject(asks);
+    // The question says what is saved, because the shares can still be those of Lightyear.
+    expect(check("micro", saved({ method: fair, from: "2025-01-01" }), [expensed(1, 2025), { ...unlisted, effective_date: "2024-05-05" }])).toMatchObject({ status: "needs_answer",
+      attention: [expect.stringMatching(/Kontol 1550 .*Lightyeari kontol TESTACCT1 on 01\.01\.2026–31\.12\.2026 valitud õiglane väärtus/)] });
+    expect(check("micro", saved({ method: fair, from: "2026-01-01" }), [byHand(3, 1560)])!.attention.join()).not.toContain("TESTACCT1");
     const on = (journal: Journal, dimension: number) => ({ ...journal, postings: journal.postings!.map(p => p.accounts_id === 1120 ? { ...p, accounts_dimensions_id: dimension } : p) });
     const facts = [{ ...scope, broker_dimension_id: 6, kind: "fee_method", periods: [{ method: fair, from: "2025-01-01" }] },
       { ...scope, lightyear_account: "TESTACCT2", broker_dimension_id: 7, kind: "fee_method", periods: [{ method: micro, from: "2026-01-01" }] }] as AccountFact[];

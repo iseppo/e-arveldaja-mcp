@@ -52,9 +52,8 @@ const API_ONLY_FIELDS = new Set([
 /** Required create fields this check enforces. applyCreateDefaults fills
  * sale_invoice_type, cl_currencies_id, cl_countries_id, number_suffix and
  * show_client_balance; the operation checks clients_id/client. The API also
- * requires a non-empty number_suffix (the create proposes one) and
- * cl_templates_id, which guided create neither defaults nor checks:
- * the caller supplies it (live behaviour without one is unverified). */
+ * requires a numeric number_suffix (the create proposes one) and
+ * cl_templates_id (the create fills in the default or asks for one). */
 export const SALE_INVOICE_REQUIRED_CREATE_FIELDS = {
   create_date: "invoice date, YYYY-MM-DD",
   journal_date: "turnover date, YYYY-MM-DD (usually the same as create_date)",

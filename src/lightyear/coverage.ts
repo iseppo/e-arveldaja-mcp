@@ -599,7 +599,7 @@ export function coverageOf(input: {
           : changedAmounts ? "Lightyear showed this movement earlier with other amounts" : "The Lightyear readings disagree about this movement";
         const until = listed.parts.find(part => part.undatedUntil)?.undatedUntil;
         const retry = until ? ` A CSV had no export date. To confirm the original payment, read MCP activity on a later day, or use a CSV exported after ${until} with statement_exported_on.` : "";
-        return disputed(tool, `${wrap(row.title ?? key)}. ${reason}.${retry} Read Lightyear again from ${addUtcDays(row.date, -LIGHTYEAR_REPLACEMENT_DAYS)} or earlier, so that the reading covers every version of it. If it is still held, answer the question about its entry, or confirm a later start.`);
+        return disputed(tool, `${wrap(row.title ?? key)}. ${reason}.${retry} Read Lightyear again from ${addUtcDays(row.date, -LIGHTYEAR_REPLACEMENT_DAYS)} or earlier, so that the reading covers every version of it. If it is still held, answer the question about its entry. If no entry books it, book it by hand, then preview again and answer the question about that entry. Look for an entry first, so that it is never booked twice. You can also confirm a later start.`);
       }
       const unread = input.unread.filter(journal => isNear(row, { date: journal.effective_date.slice(0, 10) }));
       // Only a nearby manual journal, never a named claim or a changed tool

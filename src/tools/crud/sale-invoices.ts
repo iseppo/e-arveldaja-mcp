@@ -11,7 +11,7 @@ import { saleInvoiceNumber } from "../../banking/reconciliation/document-referen
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool } from "../../mcp-compat.js";
-import { toMcpJson } from "../../mcp-json.js";
+import { toMcpJson, wrapUntrustedOcr } from "../../mcp-json.js";
 import { desandboxAllStrings, renderExternalEntity } from "../../external-text-renderer.js";
 import { readOnly, create, mutate, destructive, send } from "../../annotations.js";
 import { logAudit } from "../../audit-log.js";
@@ -271,9 +271,9 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
 
   registerTool(server, "create_sale_invoice", "Create a sales invoice", {
     clients_id: coerceId.describe("Buyer client ID"),
-    cl_templates_id: coerceId.describe("Invoice template ID"),
+    cl_templates_id: coerceId.optional().describe("Invoice template ID. Omit for the company's default template; without a clear default the refusal lists them"),
     number_prefix: z.string().optional().describe("Invoice number prefix, for example 2026_. If you give number_suffix without it, the number has no prefix"),
-    number_suffix: z.string().optional().describe("Invoice number after the prefix. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K"),
+    number_suffix: z.string().optional().describe("Invoice number after the prefix, digits only. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K"),
     create_date: isoDateString("Invoice date (YYYY-MM-DD)"),
     journal_date: isoDateString("Turnover date (YYYY-MM-DD)"),
     term_days: z.number().describe("Payment term in days"),
@@ -321,6 +321,7 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
       const payload: CreateSaleInvoiceRequest = {
         ...params,
         ...kind.number,
+        cl_templates_id: kind.cl_templates_id,
         cl_currencies_id: params.cl_currencies_id ?? "EUR",
         cl_countries_id: params.cl_countries_id ?? "EST",
         sale_invoice_type: kind.sale_invoice_type,
@@ -362,7 +363,8 @@ export function registerSaleInvoiceTools(server: McpServer, api: ApiContext, run
       message: `Created sale invoice ${number ? `${number} ` : ""}for client ${params.clients_id} on ${params.create_date}.` +
         (kind.proposed ? " The number is the next free one of the series; check it before confirming." : ""),
       ...(warnings.length > 0 ? { warnings } : {}),
-      extra: { vat_check, ...(number ? { number } : {}), ...(kind.proposed ? { number_proposed: true } : {}) },
+      extra: { vat_check, ...(number ? { number } : {}), ...(kind.proposed ? { number_proposed: true } : {}),
+        ...(kind.filledTemplate ? { invoice_template: { id: kind.filledTemplate.id, name: wrapUntrustedOcr(kind.filledTemplate.name) ?? null, default: true } } : {}) },
       raw: result,
     });
   });

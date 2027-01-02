@@ -132,6 +132,25 @@ describe.each(["csv", "mcp"] as const)("three readings of one purchase, the firs
   });
 });
 
+it("releases a purchase without an entry that changed, once the owner has booked it by hand and answered", async () => {
+  const h = history(1, 0, 0), buy = twinOrder(at(day), "Buy", "SAP", 1, 100), corrected = twinOrder(at(day), "Buy", "SAP", 1, 101), sale = twinOrder(at("2026-04-15"), "Sell", "SAP", 1, 130);
+  const [booked] = (await h.call({ ...reading([buy], mar), cost_basis: basis })).created;
+  expect(booked).toBeDefined();
+  for (const entry of h.live()) h.ledger().delete(entry.id!);
+  for (const _ of ["read", "read again"]) {
+    const held = await h.call(reading([corrected], apr));
+    expect(held.created, held.text).toEqual([]);
+    expect(held.dry.needs_decision ?? [], held.text).toEqual([]);
+    expect(held.text).toMatch(/other amounts[^]*If no entry books it, book it by hand[^]*question about that entry[^]*never booked twice/);
+  }
+  h.ledger().set(9500, { id: 9500, title: "SAP ost", document_number: "KD-1", effective_date: day, registered: true, is_deleted: false, postings: [posting(1120, -101), posting(1550, 101)] } as never);
+  const next = reading([corrected, sale], may), asked = await h.call(next);
+  expect(asked.created, asked.text).toEqual([]);
+  expect(asked.dry.needs_decision?.map(q => q.journal_id), asked.text).toEqual([9500]);
+  const sold = await h.call(next, "trades", { 9500: [key("BUY", "SAP")] });
+  expect(sold.created.map(j => j.postings), sold.text).toEqual([expect.arrayContaining([posting(1120, 130), posting(1550, -101)])]);
+});
+
 it("accepts the answer when the late purchase also has other amounts now", async () => {
   const h = history(1, 0, 0), buy = inCsv(twinOrder(at(day), "Buy", "SAP", 1, 100)), corrected = twinOrder(at(day), "Buy", "SAP", 1, 101);
   expect((await h.call({ ...reading([buy], mar, "csv"), cost_basis: basis })).created).toHaveLength(1);

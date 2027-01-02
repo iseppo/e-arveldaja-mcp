@@ -80,6 +80,14 @@ describe("Lightyear month simulation", () => {
     expect(payload, JSON.stringify(payload)).toMatchObject({ review_count: 0, simulated_close: { usd_cents: 0, holdings: [{ isin: "US0079031078", quantity: "1", carrying_cents }] }, reconciliation: { entries } });
   });
 
+  it.each([["the given account", 1390, 1390, "booked"], ["a usual account", 1390, 1550, "booked"], ["another asset account", 1550, 1390, "disputed"], ["expenses", 1390, 8335, "disputed"]] as const)(
+    "takes an exact old purchase for booked with its shares on an investment account, and otherwise asks: %s", async (_, investment_account, account, state) => {
+      const tool = summary(), buy = twinOrder("2026-10-08T10:00:00Z", "Buy", "SAP", 1, 100);
+      tool.ledger.set(5, { ...hand(5, "2026-10-08", posting(1120, -100), posting(account, 100)), title: "Lightyear Buy: 1.000000 SAP", document_number: "OR-ABCDEFGHI1" });
+      const { payload } = await tool.run({ mcp_activity: input([buy]), simulate_month: { ...args, accounts: { ...args.accounts, investment_account } } });
+      expect(payload.movements?.find(m => m.kind === "trade"), JSON.stringify(payload)).toMatchObject({ coverage: state, journal_ids: [5] });
+    });
+
   it("refreshes ledger coverage without double-counting existing journals in the simulation", async () => {
     const tool = summary(), first = await tool.run();
     tool.ledger.set(5, hand(5, "2026-10-08", posting(1120, 140), posting(1550, -100), posting(8330, -40)));

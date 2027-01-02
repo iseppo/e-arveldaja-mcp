@@ -544,6 +544,44 @@ describe("the fee of an exchange into dollars", () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it("leaves with the shares when a later history shows a second purchase right after the exchange", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-31T12:00:00Z"));
+    try {
+      const twins = [twinConversion("2026-06-10T10:00:00.4Z", "EUR", 81.1, 101, 0.3), twinOrder("2026-06-10T10:00:01.2Z", "Buy", "AMD", 1, 100, 1)], msft = twinOrder("2026-06-10T10:00:01.7Z", "Buy", "MSFT", 0.5, 100);
+      const activity = (from: string, through: string, rows: typeof twins) => ({ file_path: undefined, statement_exported_on: undefined, lightyear_account: scope.lightyear_account, mcp_activity: { account_id: "acct-example", booked_through: "2026-10-31", reconciled: true, read_from: "2020-01-01", from, through,
+        pages: twinPages([twinDeposit("2026-06-01T10:00:00Z", 200), twinConversion("2026-06-02T10:00:00Z", "EUR", 40, 50), ...rows]) } });
+      const env = tool([poolOpening(0, 0, "1.25", "2026-05-31")]);
+      await env.book({ ...activity("2026-06-01", "2026-06-30", twins), reporting_method: micro });
+      const late = await env.book(activity("2026-06-01", "2026-06-30", [...twins, msft]));
+      expect(late.exec.payload.created, JSON.stringify(late.exec.payload)).toBe(1);
+      expect(books(env)[1]).toBe(121.1);
+      const july = (opening_from_history: object) => ({ ...activity("2026-07-01", "2026-07-31", [...twins, msft, twinOrder("2026-07-20T10:00:00Z", "Sell", "AMD", 1, 120), twinOrder("2026-07-21T10:00:00Z", "Sell", "MSFT", 0.5, 120)]),
+        cost_basis: { method: "fifo", as_of: "2026-06-30", reconciliation_id: "JUNE", complete_statement_confirmed: true, opening_from_history } });
+      const shown = (await env.run(july({}))).payload as { opening_confirmation?: string };
+      expect(shown, JSON.stringify(shown)).toMatchObject({ status: "opening_confirmation_required", total_carrying_eur: 121.1 });
+      const sold = await env.book(july({ confirmed_opening: shown.opening_confirmation }));
+      expect(sold.exec.payload.created, JSON.stringify(sold.exec.payload)).toBe(2);
+      expect(books(env)[1]).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([["two exchanges", "10:00:00", "09:59:59"], ["midnight", "00:00:00", ""]])("stays an expense beside a linked purchase in a monthly entry (%s)", async (name, time, second) => {
+    const env = tool(), unclear = name === "midnight" ? [...conversion("2026-06-12", "USD", 101).map(row => at(row, "23:59:59")), at(buy("2026-06-13", 1, 1, "USD"), time)]
+      : [...dollars("2026-06-12"), ...conversion("2026-06-12", "USD", 10).map(row => at(row, second, "CN-SECOND"))];
+    load(...dollars("2026-06-10"), ...unclear);
+    const { exec } = await env.book({ reporting_method: micro, cost_basis: basis, ...month("2026-06", "OPEN") });
+    expect(exec.payload.created, JSON.stringify(exec.payload)).toBe(1);
+    expect(books(env)[1]).toBe(161.9);
+    for (const [day, cost] of [["2026-07-20", 81.1], ["2026-07-21", 80.8]] as const) {
+      load(...dollars("2026-06-10"), ...unclear, sell("2026-07-20"), ...(day === "2026-07-21" ? [sell(day)] : []));
+      const sale = await env.book();
+      expect(sale.exec.payload.created, JSON.stringify(sale.exec.payload)).toBe(1);
+      expect(sale.dry.payload.results.find(row => row.status === "would_create")).toMatchObject({ cost_basis: cost });
+    }
+    expect(books(env)[1]).toBe(0);
+  });
+
   it("waits with its purchase when that cannot be booked", async () => {
     const env = tool();
     load(...dollars("2026-06-10", { quantity: 5, converted: 101 }));
@@ -673,6 +711,21 @@ describe("an exchange whose entry has the fee in the cost of a share", () => {
     const entry = plain(env);
     load(...dollars("2026-06-10"), other("2026-06-10", "10:00:01"), sell("2026-06-20"));
     expect(rowOf((await env.run()).payload, "Sell")).toMatchObject({ status: "skipped", skip_reason: expect.stringMatching(new RegExp(`Entry ${entry.id}[^]*which purchase`)) });
+    // The entry of the other purchase does not depend on this fee. Once it is there, the lots can be confirmed.
+    expect((await env.book()).exec.payload.created).toBe(1);
+    expect(books(env)[1]).toBe(121.1);
+    load(...dollars("2026-06-10"), other("2026-06-10", "10:00:01"), sell("2026-06-20"));
+    const lots = [[isin, "1", 8110], ["US5949181045", "0.5", 4000]].map(([isin, quantity, carrying_cents], index) => ({ isin, quantity, carrying_cents, acquired_on: "2026-06-10", reference: "LOT" + index }));
+    expect(rowOf((await env.run({ cost_basis: { ...basis, as_of: "2026-06-15", lots } })).payload, "Sell")).toMatchObject({ status: "would_create", cost_basis: 81.1 });
+  });
+
+  it("keeps the fee in a monthly entry when a later reading shows a second purchase right after it", async () => {
+    const env = funded();
+    load(...dollars("2026-06-10"));
+    await env.book({ reporting_method: micro, cost_basis: basis, ...month("2026-06", "OPEN") });
+    load(...dollars("2026-06-10"), other("2026-06-10", "10:00:01"), sell("2026-07-20"));
+    const { dry } = await env.book();
+    expect(rowOf(dry.payload, "Sell"), JSON.stringify(dry.payload)).toMatchObject({ status: "would_create", cost_basis: 81.1 });
   });
 
   it.each([["in one monthly entry", {}], ["by itself", { skip_tickers: "none" }], ["by itself", { skip_tickers: "AAPL" }]])("is not booked again when the entry is gone after a sale %s has counted it (%j)", async (how, args) => {

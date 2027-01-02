@@ -11,6 +11,11 @@ export function hasInvoiceNumber(header: { readonly number_suffix?: unknown }): 
   return String(header.number_suffix ?? "").trim() !== "";
 }
 
+/** RIK refuses a number_suffix that is not numeric ("Invoice number (...) must be numeric!", 409, live 2027-01-02). */
+export function invoiceNumberNotNumeric(header: { readonly number_suffix?: unknown }): boolean {
+  return hasInvoiceNumber(header) && !/^\d+$/.test(String(header.number_suffix).trim());
+}
+
 type NumberRow = Pick<SaleInvoice, "number"> & { readonly number_prefix?: string | null; readonly number_suffix?: string | null };
 
 /** Numeric suffixes in use with exactly this prefix, drafts and VOID included. "31K" (a credit note) is not one. */

@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 317548,
+    "toolsListBytes": 317711,
     "descriptionsBytes": 38462,
-    "inputSchemasBytes": 242104,
+    "inputSchemasBytes": 242267,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -2079,7 +2079,7 @@
             "type": "string"
           },
           "cl_templates_id": {
-            "description": "Invoice template ID",
+            "description": "Invoice template ID. Omit for the company's default template; without a clear default the refusal lists them",
             "exclusiveMinimum": 0,
             "maximum": 9007199254740991,
             "type": "integer"
@@ -2133,7 +2133,7 @@
             "type": "string"
           },
           "number_suffix": {
-            "description": "Invoice number after the prefix. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K",
+            "description": "Invoice number after the prefix, digits only. Omit for the next free number: highest used + 1 with number_prefix, else with the default series' prefix; the answer shows it. Omit for a credit note: it takes the original's number + K",
             "type": "string"
           },
           "sale_invoice_type": {
@@ -2151,7 +2151,6 @@
         },
         "required": [
           "clients_id",
-          "cl_templates_id",
           "create_date",
           "journal_date",
           "term_days",
@@ -12070,7 +12069,7 @@
                 "type": "string"
               }
             ],
-            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Omit number_suffix to get the next free number of the default invoice series (or of number_prefix) proposed in the preview; a given number_suffix is used as is, with number_prefix if given (not for a credit note: it takes the original's number + K). Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?, is_physical_entity?}; a new Estonian company needs reg_code, a private person is_physical_entity: true, set only when the owner says so); on any identity conflict the create is refused and neither the client nor the invoice is created."
+            "description": "create/update fields. create requires create_date (invoice date) and journal_date (turnover date), both YYYY-MM-DD, and term_days (payment term in days; there is no due_date or invoice_date field); unknown fields are refused. Omit number_suffix to get the next free number of the default invoice series (or of number_prefix) proposed in the preview; a given number_suffix (digits only) is used as is, with number_prefix if given (not for a credit note: it takes the original's number + K). Omit cl_templates_id for the company's default invoice template. Items require products_id (look up products), custom_title (max 200 characters) and amount; give unit_net_price for pricing; vat_rate 0 = no VAT. For a credit note give credit_sale_invoices_id (the confirmed original, same client and currency) and items with a negative amount and a non-negative unit_net_price), send request ({send_einvoice, send_email, email_addresses, ...}), or recurring params ({source_month:YYYY-MM, target_date:YYYY-MM-DD, target_journal_date:YYYY-MM-DD, invoice_ids?, auto_confirm?}). For create, pass EITHER clients_id OR an inline client to resolve-or-create a customer ({name, reg_code?, vat_no?, iban?, country?, is_physical_entity?}; a new Estonian company needs reg_code, a private person is_physical_entity: true, set only when the owner says so); on any identity conflict the create is refused and neither the client nor the invoice is created."
           },
           "payment_status": {
             "description": "read=list: PAID|PARTIALLY_PAID|NOT_PAID (unpaid rows read back with payment_status \"\" or null).",

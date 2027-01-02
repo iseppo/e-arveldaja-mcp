@@ -14,7 +14,7 @@ export type Row = Record<string, unknown>;
 /** The fields that the tests read from a tool answer. */
 export interface SaleToolAnswer {
   error?: string; category?: string; warnings?: string[]; status?: string; plan_handle?: string; draft_fingerprint?: string;
-  recovery?: { marker: string; related_objects: Row[] }; projection?: Row & { credit_note?: Row; invoice_number?: Row & { warnings?: string[] }; results?: Row[] };
+  recovery?: { marker: string; related_objects: Row[] }; projection?: Row & { credit_note?: Row; invoice_template?: Row; invoice_number?: Row & { warnings?: string[] }; results?: Row[] };
   number?: string; number_proposed?: boolean; message?: string; results?: Row[]; error_code?: string;
 }
 type Handler = (args: Row) => Promise<{ content: Array<{ text: string }> }>;

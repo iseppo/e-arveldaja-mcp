@@ -226,7 +226,7 @@ async function simulatedHistory(rows: AccountStatementRow[], period: Year, repor
   if (first.type === "Sell") throw new CostBasisError(`The history starts with a sale (${first.date}), so earlier purchases are missing. Use a statement from the first purchase.`);
   const pool = await preparePool(rows, trades, ecb, frozen);
   const exchanges = dollarExchanges(trades, extractPoolConversions(rows));
-  const known = books && (exchanges.linked.length || trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0)) ? await books() : undefined;
+  const known = books && (exchanges.possible.length || trades.some(trade => trade.type === "Buy" && trade.fx_fee_eur > 0)) ? await books() : undefined;
   const booked = known && { isInvestment: known.isInvestment, entries: entriesOfPurchases(known, trades, exchanges, pool.rates) };
   const unclear = booked ? unclearEntries(known, booked.entries, trades, exchanges, reporting_method) : "";
   const as_of = dayBefore(period.from);

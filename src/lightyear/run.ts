@@ -428,8 +428,10 @@ export async function openingCoverage(input: {
   frozen?: FrozenFxOutcomes;
   ecb?: EcbRateDeps;
   given?: readonly GivenAnswer[];
+  /** The account that the owner named for the shares. Its own name does not have to say so. */
+  investment_account?: number;
 }) {
-  const { api, scope, rows, journals, reading, chart, previous, frozen, ecb, given } = input;
+  const { api, scope, rows, journals, reading, chart, previous, frozen, ecb, given, investment_account: named } = input;
   const beginning = "1970-01-01";
   const start: StartFact = previous?.start ?? { ...scope, kind: "start", as_of: beginning, usd_cents: 0, eur_cents: 0, basis: "owner", rate: "1", rate_date: beginning, last_journal_id: 0, seen_from: beginning, before: [] };
   const covered = rows.map(row => parseLightyearDate(row.date)).sort().at(-1) ?? start.as_of;
@@ -438,7 +440,9 @@ export async function openingCoverage(input: {
   const legacy = new Set(journals.filter(j => !j.is_deleted && legacyIncome(String(j.document_number ?? "").trim())).map(j => j.effective_date.slice(0, 10)));
   const rates = !previous && legacy.size ? await incomeRates(rows, frozen, ecb, legacy) : {};
   const bank = await bankEvidence(api, input.fresh, input.dimensions);
-  const source = { scope, start, covered, list, given, investments: investmentAccounts(chart), income: incomeAccounts(chart),
+  const investments = investmentAccounts(chart);
+  if (named !== undefined && named !== scope.broker_account && chart.some(a => a.id === named && (!a.account_type_est || a.account_type_est === "Varad"))) investments.add(named);
+  const source = { scope, start, covered, list, given, investments, income: incomeAccounts(chart),
     expenses: new Set(chart.filter(a => a.account_type_est === "Kulud").map(a => a.id)),
     known: movements(rows, rates), valuations: factsOf("valuation", scope),
     isCovered: coveredAccounts(chart), banks: bank.banks, rates, ...(!previous ? { earlier: rows } : {}) };
