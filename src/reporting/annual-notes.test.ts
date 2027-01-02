@@ -22,7 +22,7 @@ const chart: Account[] = [
 const ordinary = { legal_form: "OU", standard: "EFS", group: false, consolidated: false, special_rules: false, schema: "1",
   first_year: true, average_employees: 1, annual_income: 1000, audit_income: 1000 };
 type Balances = Record<number, number>;
-interface Options { from?: string; to?: string; balances?: Balances; equity?: number; result?: number; revenue?: number; assetsUnconfirmed?: boolean;
+interface Options { tax?: number; from?: string; to?: string; balances?: Balances; equity?: number; result?: number; revenue?: number; assetsUnconfirmed?: boolean;
   relatedActivity?: boolean; notes?: unknown[]; assets?: number }
 
 function sheet(profile: Record<string, unknown>, o: Options = {}) {
@@ -36,7 +36,7 @@ function sheet(profile: Record<string, unknown>, o: Options = {}) {
     line("current_assets", 1000, 1700), line("fixed_assets", 1700, 2000), { id: "assets", amount: o.assets ?? 5000 },
     line("current_liabilities", 2000, 2800), line("long_liabilities", 2800, 2900), line("other_equity", 2900, 2960),
     { id: "retained", amount: 0 }, { id: "equity", amount: o.equity ?? 5000 },
-    { id: "revenue", amount: o.revenue ?? 1000 }, { id: "net_profit", amount: o.result ?? 100 },
+    { id: "revenue", amount: o.revenue ?? 1000 }, { id: "income_tax", amount: o.tax ?? 0 }, { id: "net_profit", amount: o.result ?? 100 },
   ];
   return annualWorksheet(worksheetSchema.parse({ profile: { ...ordinary, ...profile }, notes: o.notes }), {
     name: "Näidis OÜ", from: o.from ?? "2026-01-01", to: o.to ?? "2026-12-31", preliminary: false, assetsUnconfirmed: o.assetsUnconfirmed,
@@ -75,7 +75,8 @@ describe("annual report parts and notes", () => {
       "biological_assets", "securities", "guarantees", "loans", "commitments", "share_capital", "unrecorded_transactions",
       "exceptional_items", "subsequent_events"]);
     expect(levels(s, "not_on_compulsory_list")).toEqual(["inventory"]);
-    expect(part(s, "Tegevusaruanne")?.level).toBe("required");
+    // RTJ 15 p 59(c) and RPS § 21 lg 3 p 3.
+    expect(row(s, "securities")?.question).toMatch(/varade ja kohustiste.*saldode muutuste analüüsi.*tuletisinstrumentide/);
   });
 
   it("gives a short full list that points to RTJ 15", () => {
@@ -95,6 +96,10 @@ describe("annual report parts and notes", () => {
     const recent = sheet({ selected: "medium" }, next);
     expect(recent.report_contents.edition).toContain("2027");
     expect(row(recent, "income_tax")).toMatchObject({ question: expect.stringContaining("välja kuulutatud dividendid"), seen_in_books: "not_visible_in_books" });
+    // RTJ 15 p 44: the components of the year's income tax expense, in both editions.
+    expect(row(sheet({ selected: "medium" }, { ...next, tax: -22 }), "income_tax")).toMatchObject({ seen_in_books: true });
+    expect(row(sheet({ selected: "medium" }, { result: -50, tax: -22 }), "income_tax")).toMatchObject({ seen_in_books: true });
+    expect(row(sheet({ selected: "medium" }, { result: -50 }), "income_tax")).toMatchObject({ seen_in_books: "not_seen" });
     expect(row(recent, "related_parties")?.question).toContain("18(e)");
     for (const selected of ["micro", "small"]) {
       const [a, b] = [sheet({ selected }), sheet({ selected }, next)];
@@ -143,8 +148,8 @@ describe("annual report parts and notes", () => {
     });
 
     it("asks one question and shows no final list while the previous year is unknown", () => {
-      for (const selected of ["micro", "small"])
-        expect(sheet({ ...over, selected }, big).report_contents).toMatchObject({ report_type: null,
+      for (const [selected, report_type] of [["micro", null], ["small", "small_abridged"]])
+        expect(sheet({ ...over, selected }, big).report_contents).toMatchObject({ report_type, caution_et: expect.stringMatching(/üh(est|ele)|ei ole veel lõplik/),
           category_rule_et: expect.stringMatching(/Kas ettevõte ületas vähemalt kaks piirmäära kolmest ka eelmisel aruandekuupäeval\?/) });
       expect(sheet({ ...over, selected: "medium" }, big).report_contents).toMatchObject({ report_type: "full", caution_et: expect.stringContaining("ei ole veel lõplik") });
     });
@@ -191,7 +196,7 @@ describe("annual report parts and notes", () => {
       expect(seen).toMatchObject({ seen_et: expect.stringMatching(/1410.*Kontrolli, kas saaja on juhatuse/) });
       const unseen = sheet({ selected }, { balances: { 2690: 20 } });
       expect(row(unseen, "management_loans")).toMatchObject({ level: "required_if_present", seen_in_books: "not_seen", status: "open" });
-      expect(unseen.report_contents.scope_et).toContain("Küsi ikka omanikult");
+      expect(unseen.report_contents.seen_names_et?.not_seen).toBe("Kontodelt ei tuntud ära, palun kinnita");
     }
   });
 
@@ -203,7 +208,40 @@ describe("annual report parts and notes", () => {
     expect(part(low, "Tegevusaruanne")).toMatchObject({ level: "check", note_et: expect.stringMatching(/kava lisas.*RIK-i juhend nõuab/) });
     expect(row(at(5000, { net_assets_compliant: false }), "net_assets")).toMatchObject({ seen_in_books: true });
     expect(row(sheet({ selected: "micro" }, { balances: { 2900: 0 } }), "net_assets")).toMatchObject({ seen_in_books: "not_visible_in_books" });
-    expect(part(sheet({ selected: "small" }, { equity: 0 }), "Tegevusaruanne")?.note_et).toContain("§ 24 lg 10");
+    expect(part(sheet({ selected: "small" }, { equity: 0 }), "Tegevusaruanne")?.note_et).toContain("Netovara on liiga väike");
+  });
+
+  it("asks for a management report by the company's own category, not by the chosen report", () => {
+    // RPS § 14 lg 1¹ frees the micro-enterprise itself, also when it chooses a longer report.
+    for (const selected of ["small", "medium"])
+      expect(part(sheet({ selected }), "Tegevusaruanne")).toMatchObject({ level: "check", rule: "RPS § 14 lg 1¹", note_et: expect.stringContaining("Mikroettevõtja") });
+    const small = part(sheet({ selected: "small", annual_income: 1_000_000 }, { assets: 500_000, revenue: 1_000_000 }), "Tegevusaruanne");
+    // RPS § 24 lg 10 and 11 apply whether or not the books prove them.
+    expect(small).toMatchObject({ level: "required", note_et: expect.stringMatching(/§ 24 lg 10.*oma osi.*§ 24 lg 11/) });
+    expect(part(sheet({ selected: "medium", average_employees: undefined }), "Tegevusaruanne")).toMatchObject({ level: "check", note_et: expect.stringContaining("kinnitamata") });
+  });
+
+  it("mentions the shareholder list only while the report can be filed before 15.03.2027", () => {
+    // ÄS § 179 lg 4, the text valid until 14.03.2027.
+    expect(part(sheet({ selected: "micro" }), "Osanike nimekiri")).toMatchObject({ level: "required_if_present", note_et: expect.stringContaining("14.03.2027") });
+    expect(part(sheet({ selected: "micro" }, next), "Osanike nimekiri")).toBeUndefined();
+  });
+
+  it("warns on a full list while the category is not confirmed", () => {
+    expect(sheet({ selected: "medium" }).report_contents.caution_et).toBeUndefined();
+    for (const s of [sheet({ selected: "medium", average_employees: undefined }), sheet({ selected: "medium", first_year: false }),
+      sheet({ selected: "medium" }, { assetsUnconfirmed: true }), sheet({ selected: "medium" }, next)])
+      expect(s.report_contents).toMatchObject({ report_type: "full", caution_et: expect.any(String) });
+  });
+
+  it("uses no internal names in the owner's text", () => {
+    const over = { first_year: false, previous_category: "micro", annual_income: 950_000 };
+    const sheets = [...["micro", "small", "medium", undefined].flatMap(selected => [{}, next, { equity: 0 }, { assets: 500_000 }, { assetsUnconfirmed: true }]
+      .flatMap(o => [sheet({ selected }, o), sheet({ ...over, selected }, o), sheet({ ...over, selected, previous_exceeded: true }, o)])),
+      sheet({ first_year: false, previous_category: "small", selected: "micro" }), sheet({ selected: "micro", average_employees: undefined })];
+    const texts = (value: unknown, key = ""): string[] => typeof value === "string" ? (/_et$|^question$/.test(key) || key === "text" ? [value] : [])
+      : value && typeof value === "object" ? Object.entries(value).flatMap(([k, v]) => texts(v, /_et$/.test(key) && !Array.isArray(value) ? "text" : k)) : [];
+    for (const s of sheets) for (const t of texts([s.report_contents, s.questions])) expect(t).not.toMatch(/[a-z]_[a-z]|category|attention/);
   });
 
   it("reports other conditional notes from the accounts and leaves hidden facts to the owner", () => {

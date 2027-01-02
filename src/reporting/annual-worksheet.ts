@@ -215,7 +215,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   const category = screenProfile(profile, val("assets"), b.from, b.to, b.assetsUnconfirmed);
   const { questions, report_contents } = noteReview(input, { from: b.from, rows: worksheetRows, chart: b.chart, relatedActivity: b.relatedActivity,
     minimum: screenProfile(profile, val("assets"), b.from, b.to).minimum_screen, confirmed: !b.assetsUnconfirmed,
-    supported: ordinaryCompany(profile), periodCovered: limitsCover(b.from, b.to), to: b.to,
+    supported: ordinaryCompany(profile), periodCovered: limitsCover(b.from, b.to), to: b.to, figures: category.quantitative_category,
     previousCategory: profile.previous_category, rule: categoryRule(profile, val("assets"), val("revenue"), b.from, b.to), assurance: category.assurance });
   const comparativeProfit = priorValue("net_profit");
   const comparativeRetained = priorValue("retained");

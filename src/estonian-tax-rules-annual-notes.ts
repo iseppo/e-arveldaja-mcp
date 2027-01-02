@@ -34,7 +34,7 @@ const offBalance = "Näita kohustusi, mida bilansis ei ole, näiteks antud garan
 const ownShares = "Kui ettevõte omandas või võttis tagatiseks oma osi, näita arv, nimiväärtus, osakaal, hind ja põhjus.";
 const secured = "Kirjelda tagatisega kohustisi ning panditud vara ja selle bilansilist väärtust. RTJ 15 nimetab ainult pikaajalisi kohustisi, seadus mitte: küsi ka tagatisega lühiajalise võla kohta.";
 const managementPay = note("management_pay", "Juhtkonna tasud", "check", "RPS § 21 lg 1",
-  "RTJ 15 lühendatud nimekirjas seda ei ole, kuid seadus ei nimeta siin suuruse erandit. Kontrolli aruandlusportaali vormi.");
+  "Ei ole selge, kas see tuleb näidata: RTJ 15 lühendatud nimekirjas seda ei ole, kuid seadus ei nimeta suuruse erandit.");
 const goingConcern = (rule: string) => note("going_concern", "Tegevuse jätkuvus", "check", rule,
   "Kui on kahtlus, kas ettevõte saab tegutsemist jätkata, kirjelda põhjust ja plaani.");
 
@@ -52,7 +52,7 @@ export const REPORT_NOTES: Record<ReportType, Note[]> = {
       "Kui netovara on alla poole osakapitalist, kirjelda, kuidas omakapital taastatakse."),
     goingConcern("RPS § 16 p 2"), managementPay,
     note("related_parties", "Seotud osapooled (üldine lisa)", "not_on_compulsory_list", "RTJ 15 p 60",
-      "Juhtkonnale antud laenud, ettemaksed ja garantiid tuleb siiski näidata, vaata management_loans."),
+      "Juhtkonnale antud laenud, ettemaksed ja garantiid tuleb siiski näidata, need on nimekirjas eraldi."),
     note("subsequent_events", "Sündmused pärast aruandekuupäeva", "not_on_compulsory_list", "RTJ 15 p 60",
       "Olulisest sündmusest tasub siiski teada anda."),
     note("loans", "Laenude tingimused", "not_on_compulsory_list", "RTJ 15 p 60"),
@@ -73,8 +73,10 @@ export const REPORT_NOTES: Record<ReportType, Note[]> = {
       "Näita kinnisvarainvesteeringute muutust aasta jooksul."),
     note("biological_assets", "Bioloogilised varad", "required_if_present", "RTJ 15 p 59(f), p 38, 40",
       "Näita pikaajaliste bioloogiliste varade muutust."),
-    note("securities", "Õiglases väärtuses kajastatavad varad", "required_if_present", "RPS § 21 lg 3 p 3; RTJ 15 p 59(c)",
-      "Näita õiglases väärtuses varade summat, hindamise eeldusi ja väärtuse muutuse kasumit või kahjumit. Hindamise meetod on arvestuspõhimõtete lisas."),
+    // RTJ 15 p 59(c): "õiglases väärtuses kajastatavate varade ja kohustiste suhtes", (iv) "olulised tuletisinstrumentide
+    // kasutamisega seonduvad tingimused"; RPS § 21 lg 3 p 3: "nende kirjete saldode muutuste analüüsi".
+    note("securities", "Õiglases väärtuses kajastatavad varad ja kohustised", "required_if_present", "RPS § 21 lg 3 p 3; RTJ 15 p 59(c)",
+      "Näita õiglases väärtuses varade ja kohustiste summat, hindamise olulisi eeldusi, väärtuse muutuse kasumit või kahjumit, saldode muutuste analüüsi ning tuletisinstrumentide olulisi tingimusi ja mõju tulevastele rahavoogudele. Hindamise meetod on arvestuspõhimõtete lisas."),
     note("guarantees", "Tagatisega kohustised", "required_if_present", "RPS § 21 lg 3 p 6; RTJ 15 p 59(g)", secured),
     note("loans", "Üle 5 aasta tähtajaga kohustised", "required_if_present", "RPS § 21 lg 3 p 9; RTJ 15 p 59(h)",
       "Näita kohustisi, mille tähtajani on üle viie aasta."),
@@ -128,7 +130,9 @@ export const REPORT_TITLES: Record<ReportType, string> = { micro_abridged: "Mikr
   small_abridged: "Väikeettevõtja lühendatud aruanne", full: "Täismahus aruanne" };
 export const NOTE_LEVEL_NAMES: Record<NoteLevel, string> = { required: "Kohustuslik", required_if_present: "Kohustuslik, kui ettevõttel on selline asi või tehing",
   not_on_compulsory_list: "Ei ole kohustuslike osade ega kohustuslike lisade nimekirjas", check: "Kontrolli eraldi: allikad erinevad või andmed puuduvad" };
-const minimum = "Nimekiri on miinimum: lisa ka muu oluline info. Väärtus not_seen tähendab ainult, et kontodelt seda ei paistnud. Küsi ikka omanikult.";
+/** Plain words for the two open values of `seen_in_books`. */
+export const SEEN_NAMES = { not_seen: "Kontodelt ei tuntud ära, palun kinnita", not_visible_in_books: "Kontodelt ei ole näha, palun kinnita" };
+const minimum = "Nimekiri on miinimum: lisa ka muu oluline info.";
 const alsoCheck = " Kontrolli ka muudetud võrdlusandmeid (RPS § 22 lg 2), standardist kõrvalekaldumist (RPS § 21 lg 7), audiitori tasu ja toetusi (RPS § 21 lg 1–2).";
 const subdivisions = " Kui bilansi alljaotus näidatakse bilansi asemel lisas, on see lisa kohustuslik (RPS § 18 lg 3²).";
 export const REPORT_SCOPES: Record<ReportType, string> = {
@@ -138,25 +142,42 @@ export const REPORT_SCOPES: Record<ReportType, string> = {
 };
 
 /** Facts about the company that decide the level of a report part. */
-interface PartFacts { selected?: string; revenue: boolean; lowNetAssets: boolean; assurance: string }
+interface PartFacts { selected?: string; revenue: boolean; lowNetAssets: boolean; assurance: string;
+  /** Last day of the financial year. */
+  to: string;
+  /** Category after the two-year rule, null while it is not confirmed. */
+  category: string | null }
+const LAST_SHAREHOLDER_LIST_DAY = "2027-03-14";
 export function reportParts(type: ReportType, f: PartFacts) {
   const part = (part_et: string, level: NoteLevel, rule: string, note_et?: string, seen?: boolean) => ({ part_et, level, rule,
     ...(note_et && { note_et }), ...(seen !== undefined && { seen_in_books: seen || "not_seen" as const }) });
   const full = type === "full";
   const statement = (name: string, rule: string) => full ? part(name, "required", "RPS § 15 lg 2; RTJ 2 p 5") : part(name, "not_on_compulsory_list", rule);
   const above = f.assurance === "audit_threshold" || f.assurance === "review_threshold";
+  // RPS § 24 lg 10 ("omakapital ... ei vasta äriseadustikus kehtestatud nõuetele") and lg 11 (own shares acquired or taken as security).
+  const topics = (f.lowNetAssets ? "Netovara on liiga väike. " : "") + "Kui omakapital ei vasta äriseadustiku nõuetele, kirjelda tegevusaruandes selle taastamist (RPS § 24 lg 10). " +
+    "Kui ettevõte omandas või võttis tagatiseks oma osi, näita seal ka nende andmed (RPS § 24 lg 11).";
+  // RPS § 14 lg 1¹: "Mikroettevõtja, kes lähtub ... Eesti finantsaruandluse standardist, võib koostada majandusaasta aruande,
+  // mis koosneb üksnes raamatupidamise aastaaruandest". The exemption follows the company, not the report it chooses.
+  const activity = () => {
+    if (type === "micro_abridged") return part("Tegevusaruanne", f.lowNetAssets ? "check" : "not_on_compulsory_list", "RPS § 14 lg 1¹", f.lowNetAssets
+      ? "Netovara on liiga väike. Seaduse järgi kirjelda taastamise kava lisas. RIK-i juhend nõuab sel juhul ka tegevusaruannet."
+      : "Kui netovara on alla poole osakapitalist, nõuab RIK-i juhend ka tegevusaruannet.");
+    if (f.category && f.category !== "micro") return part("Tegevusaruanne", "required", "RPS § 14 lg 1, § 24", topics);
+    return part("Tegevusaruanne", "check", "RPS § 14 lg 1¹", (f.category ? "" : "Kategooria on kinnitamata. ") +
+      "Mikroettevõtja võib esitada ainult raamatupidamise aastaaruande ka siis, kui valib pikema aruande. Teistele on tegevusaruanne kohustuslik. " + topics);
+  };
   return [
     part("Bilanss ja kasumiaruanne", "required", full ? "RPS § 15 lg 2" : "RPS § 15 lg 2¹; RTJ 2 p 6"),
     statement("Rahavoogude aruanne", "RTJ 2 p 34"),
     statement("Omakapitali muutuste aruanne", "RTJ 2 p 45"),
-    type !== "micro_abridged"
-      ? part("Tegevusaruanne", "required", "RPS § 14 lg 1, § 24",
-        f.lowNetAssets ? "Netovara on liiga väike: kirjelda siin, kuidas omakapital taastatakse (§ 24 lg 10)." : undefined)
-      : part("Tegevusaruanne", f.lowNetAssets ? "check" : "not_on_compulsory_list", "RPS § 14 lg 1¹", f.lowNetAssets
-        ? "Netovara on liiga väike. Seaduse järgi kirjelda taastamise kava lisas. RIK-i juhend nõuab sel juhul ka tegevusaruannet."
-        : "Kui netovara on alla poole osakapitalist, nõuab RIK-i juhend ka tegevusaruannet."),
+    activity(),
     part("Kasumi jaotamise või kahjumi katmise ettepanek", "required", "ÄS § 179"),
     part("Müügitulu jaotus EMTAK-i järgi", "required_if_present", "ÄS § 179 lg 4, 6", undefined, f.revenue),
+    // ÄS § 179 lg 4 until 14.03.2027: "Kui ... osanike andmed muutunud, esitatakse koos majandusaasta aruandega ka uus osanike nimekiri".
+    // The text in force from 15.03.2027 (RT I, 31.12.2026, 3) no longer has that sentence.
+    ...(f.to < LAST_SHAREHOLDER_LIST_DAY ? [part("Osanike nimekiri", "required_if_present", "ÄS § 179 lg 4",
+      "Lisa uus nimekiri, kui osanike andmed on pärast eelmise aruande kinnitamist muutunud ja esitad aruande hiljemalt 14.03.2027. Hiljem kehtivas seaduses seda lauset enam ei ole.")] : []),
     f.assurance === "check_separately"
       ? part("Vandeaudiitori aruanne", "check", "AudS §§ 91–92", "Piirmäärad on kontrollimata.")
       : part("Vandeaudiitori aruanne", "required_if_present", "AudS §§ 91–92",
@@ -190,7 +211,7 @@ export function categoryRuleText({ state, held, figures, exceeded, salesWithin }
   const over = `Üle ${now} piirmäära on sel aastal ${exceeded.join("; ")}.`;
   if (state === "same") return `${over} ${TWO_YEAR_RULE}`;
   const sales = salesWithin
-    ? ` Müügitulu (${salesWithin}) järgi jääks ettevõte piiridesse. Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu. Kui soovid seda, kasuta annual_income väljal müügitulu.`
+    ? ` Müügitulu (${salesWithin}) järgi jääks ettevõte piiridesse. Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu. Kui soovid seda, palu võrrelda müügituluga.`
     : " Kui põhitulu tuleb kaupade ja teenuste müügist, võib kogutulu asemel võrrelda müügitulu.";
   const longer = held === "micro" || held === "small" ? " ja selle pikem lisade nimekiri" : "";
   const results: Record<Exclude<CategoryRuleState, "smaller" | "same">, string> = {

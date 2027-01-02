@@ -1,6 +1,6 @@
 import type { Account } from "../types/api.js";
 import { wrapUntrustedOcr } from "../mcp-json.js";
-import { FULL_NOTES_FROM_2027, GENERAL_NOTE_QUESTIONS, NOTE_LEVEL_NAMES, NOTE_TOPICS, REPORT_NOTES, REPORT_SCOPES, REPORT_TITLES, TWO_YEAR_RULE,
+import { FULL_NOTES_FROM_2027, GENERAL_NOTE_QUESTIONS, NOTE_LEVEL_NAMES, NOTE_TOPICS, REPORT_NOTES, REPORT_SCOPES, REPORT_TITLES, SEEN_NAMES, TWO_YEAR_RULE,
   reportParts, type Note, type NoteLevel, type NoteTopic, type ReportType } from "../estonian-tax-rules-annual-notes.js";
 import type { WorksheetInput } from "./annual-worksheet-input.js";
 import { loanRole } from "./year-check/loans.js";
@@ -52,6 +52,8 @@ function bookEvidence(rows: Row[], chart: Account[], relatedActivity: boolean, c
     : compliant === false ? { seen_in_books: true, seen_et: "Profiilis on märgitud, et netovara ei vasta nõudele." }
     : equity != null && capital.length === 1 && capital[0] > 0 ? { seen_in_books: "not_seen" } : hidden;
 
+  // RTJ 15 p 44, both editions: the components of "kasumiaruandes kajastatud tulumaksukulu".
+  const taxExpense: Seen | undefined = amount("income_tax") ? { seen_in_books: true, seen_et: "Aastas on tulumaksukulu." } : undefined;
   const evidence: Partial<Record<NoteTopic, Seen>> = {
     guarantees: found(debts, "Laenu- või liisingukohustis. Tagatist kontodelt ei näe, küsi omanikult.", hidden),
     loans: found([...longTerm], "Pikaajaline kohustis. Tähtaega kontodelt ei näe, vaata lepingut."),
@@ -66,11 +68,11 @@ function bookEvidence(rows: Row[], chart: Account[], relatedActivity: boolean, c
     securities: found(ids("Varad", /aktsia|osalus|osad\b|osakud|väärtpaber|finantsinvesteering|võlakir|securit|\bshares\b|\bbonds?\b|financial investment/i,
       /tütar|sidus|subsidiar|associate|dividend|intress|interest|likvii|liquid/i), "Väärtpaberid."),
     inventory: found(active.filter(isStockAccount).map(a => a.id), "Varud."),
-    income_tax: (amount("retained") ?? 0) + (amount("net_profit") ?? 0) > 0
-      ? { seen_in_books: true, seen_et: "Jaotamata kasum on olemas." } : { seen_in_books: "not_seen" },
+    income_tax: taxExpense ?? ((amount("retained") ?? 0) + (amount("net_profit") ?? 0) > 0
+      ? { seen_in_books: true, seen_et: "Jaotamata kasum on olemas." } : { seen_in_books: "not_seen" }),
   };
   const allLoans = found([...debts, ...active.filter(a => a.account_type_est === "Varad" && principal(a)).map(a => a.id)], "Laen või liising.");
-  return { evidence, allLoans };
+  return { evidence, allLoans, taxExpense };
 }
 
 interface Facts {
@@ -81,6 +83,8 @@ interface Facts {
   supported: boolean;
   periodCovered: boolean;
   to: string;
+  /** Category this year's figures point to, before the two-year rule. */
+  figures: string | null;
   previousCategory?: string;
   rule?: { state: string; text?: string };
   assurance: string;
@@ -96,17 +100,23 @@ function chooseReport(selected: string | undefined, f: Facts): { type: ReportTyp
   if (!f.supported) return none("Nimekiri on ainult tavalisele OÜ-le, kes koostab konsolideerimata aruande Eesti standardi (EFS) ja skeemi 1 järgi ega kuulu kontserni. Kinnita need andmed või kontrolli lisasid eraldi.");
   if (f.from < "2024-01-01") return none("Nimekiri on ainult majandusaastatele, mis algasid 01.01.2024 või hiljem.");
   if (!selected) return none("Vali enne aruande kategooria. Lisade nimekiri sõltub sellest.");
-  const open = f.rule?.state === "unknown";
-  if (selected === "medium" || selected === "large") return { type: "full", ...(open && { caution_et: "Nimekiri ei ole veel lõplik. Vasta enne kategooria küsimusele." }) };
-  const type = selected === "micro" ? "micro_abridged" : "small_abridged";
+  const full = selected === "medium" || selected === "large";
+  const type = full ? "full" : selected === "micro" ? "micro_abridged" : "small_abridged";
   if (!f.periodCovered) return { type, caution_et: (f.to > "2026-12-31" ? "2027. aastal või hiljem lõppeva aasta piirmäärade kontroll alles lisandub."
     : "Piirmäärade kontroll seda perioodi ei kata.") + " Nimekiri kehtib, kui ettevõte võib selle aruande valida. " + TWO_YEAR_RULE };
-  if (open) return none("Kategooria oleneb ühest vastusest, vaata category_rule_et.");
-  // The category held so far is never too small when this year's figures are smaller.
-  if (f.rule?.state === "smaller" && f.previousCategory) {
-    if (order.indexOf(selected) < order.indexOf(f.previousCategory)) return none("Väiksema kategooria valimist tuleb enne kontrollida, vaata category_rule_et.");
-  } else if (!f.minimum) return none("Kategooria ei ole kinnitatud. Vasta enne kategooria küsimustele (category.attention).");
-  else if (order.indexOf(selected) < order.indexOf(f.minimum)) return none("Valitud kategooria on lubatust väiksem. Vali kategooria uuesti.");
+  // Any company may choose the full report, so its list is shown with the doubt beside it.
+  const doubt = (reason: string) => full ? { type: "full" as const, caution_et: reason + " Täismahus aruande nimekiri kehtib, kui jääd selle aruande juurde." } : none(reason);
+  const size = order.indexOf(selected);
+  // RPS § 2 lg 6: a report at least as full as both the category held and this year's size is allowed whichever of them applies.
+  const safe = !!f.figures && !!f.previousCategory && size >= order.indexOf(f.figures) && size >= order.indexOf(f.previousCategory);
+  const state = f.rule?.state;
+  if (state === "unknown") return safe ? { type, caution_et: "Nimekiri ei ole veel lõplik. Vasta enne kategooria küsimusele." }
+    : doubt("Kategooria oleneb ühest vastusest: kas piirmäärad ületati ka eelmisel aastal?");
+  if (state === "smaller" && !safe) return doubt("Väiksema kategooria valimist tuleb enne kontrollida.");
+  if (state !== "smaller") {
+    if (!f.minimum) return doubt("Kategooria ei ole kinnitatud. Kinnita aasta tulu, keskmine töötajate arv ja eelmisel aruandekuupäeval kehtinud kategooria.");
+    if (size < order.indexOf(f.minimum)) return doubt("Valitud kategooria on lubatust väiksem. Vali kategooria uuesti.");
+  }
   return { type, ...(!f.confirmed && { caution_et: "Varade summa võib veel muutuda. Nimekiri kehtib, kui kategooria jääb samaks." }) };
 }
 
@@ -120,6 +130,7 @@ interface ReportContents {
   edition?: string;
   levels_et?: Record<NoteLevel, string>;
   parts?: ReturnType<typeof reportParts>;
+  seen_names_et?: typeof SEEN_NAMES;
   scope_et?: string;
 }
 
@@ -128,11 +139,11 @@ export function noteReview(input: WorksheetInput, f: Facts) {
   const selected = input.profile?.selected;
   const { type, caution_et } = chooseReport(selected, f);
   const from2027 = f.from >= "2027-01-01";
-  const { evidence, allLoans } = bookEvidence(f.rows, f.chart, f.relatedActivity, input.profile?.net_assets_compliant);
+  const { evidence, allLoans, taxExpense } = bookEvidence(f.rows, f.chart, f.relatedActivity, input.profile?.net_assets_compliant);
   if (type === "full") {
     evidence.loans = allLoans;
-    // From 2027 the note is about dividends declared after the year end.
-    if (from2027) evidence.income_tax = hidden;
+    // From 2027 the note is about dividends declared after the year end, and still about the tax expense.
+    if (from2027) evidence.income_tax = taxExpense ?? hidden;
   }
   const seen = ({ topic, level }: Note): Partial<Seen> => {
     const shown = evidence[topic];
@@ -154,7 +165,7 @@ export function noteReview(input: WorksheetInput, f: Facts) {
   const report_contents: ReportContents = !type ? { report_type: null, caution_et, ...category_rule } : {
     report_type: type, title_et: REPORT_TITLES[type], ...(caution_et && { caution_et }), ...category_rule,
     edition: from2027 ? "majandusaasta algus 01.01.2027 või hiljem" : "majandusaasta algus 2024–2026",
-    levels_et: NOTE_LEVEL_NAMES, parts: reportParts(type, { selected, assurance: f.assurance,
+    levels_et: NOTE_LEVEL_NAMES, seen_names_et: SEEN_NAMES, parts: reportParts(type, { selected, assurance: f.assurance, to: f.to, category: f.minimum,
       revenue: !!f.rows.find(r => r.id === "revenue")?.current_eur, lowNetAssets: evidence.net_assets?.seen_in_books === true }), scope_et: REPORT_SCOPES[type] };
   return { questions, report_contents };
 }

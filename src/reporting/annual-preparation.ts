@@ -109,11 +109,15 @@ export function annualPreparation(sheet: AnnualWorksheet, input: WorksheetInput[
   const sections = (["operations", "changes", "investments", "risks", "plans"] as const)
     .map(topic => ({ topic, owner_text: wrapUntrustedOcr(input?.management?.[topic]) }));
   const stage = sheet.comparison?.stage;
+  const priority_notes = noteEvidence(sheet, chart, relatedActivity);
+  // RPS § 15 lg 3: "Aastaaruande koostamiseks inventeeritakse raamatupidamiskohustuslase varade ja kohustiste saldod".
+  // A topic with accounts stays open even when its note is not on the compulsory list.
+  const inBooks = new Set<string>(priority_notes.filter(n => n.accounts.length).map(n => n.topic));
   return {
-    inventory, balance_differences: differences, priority_notes: noteEvidence(sheet, chart, relatedActivity),
+    inventory, balance_differences: differences, priority_notes,
     missing: {
       account_evidence: accounts.filter(a => a.status === "missing").map(a => a.account_id),
-      notes: sheet.questions.filter(q => q.status === "open" && q.level !== "not_on_compulsory_list").map(q => q.topic),
+      notes: sheet.questions.filter(q => q.status === "open" && (q.level !== "not_on_compulsory_list" || inBooks.has(q.topic))).map(q => q.topic),
       management: sections.filter(s => !s.owner_text).map(s => s.topic),
       previous_rows: sheet.missing_previous,
     },
