@@ -222,6 +222,9 @@ export function earlierMatches(input: EarlierInput, byId: ReadonlyMap<number, Jo
         continue;
       }
     }
+    // The broker amount alone does not show that the shares are in the books. Income and expenses hold none.
+    if (!income && !(j.postings ?? []).some(p => p.is_deleted !== true && p.type === (title![1] === "Buy" ? "D" : "C") &&
+        p.accounts_id !== scope.broker_account && !input.expenses?.has(p.accounts_id) && !input.income?.has(p.accounts_id))) continue;
     match(date, paid, j.id!, ref, income ? "income" : title![1]!, Number(title?.[2]), title?.[3]);
   }
   return new Map([...matches].filter(([, ids]) => ids.length === 1));

@@ -75,6 +75,19 @@ describe("legacy six-place trade titles", () => {
     expect(match([gain], rows)).toEqual([]);
   });
 
+  it.each(["Buy", "Sell"] as const)("accepts an exact quantity only with the shares on an investment account: %s", type => {
+    const side = type === "Buy" ? 1 : -1, title = `Lightyear ${type}: 0.250000 SAP`;
+    for (const account of [1550, 8335]) {
+      const entry = { ...hand(1, day, posting(1120, -25 * side, 71), posting(account, 25 * side)), title, document_number: ref };
+      for (const quantity of [0.25, 0.250000009]) {
+        const sale = type === "Sell" && quantity !== 0.25; // A rounded sale also needs its printed result.
+        expect(match([entry], [order(quantity, ref, type)]), `${account} ${quantity}`).toEqual(account === 1550 && !sale ? [[1]] : []);
+      }
+    }
+    const reversed = { ...hand(1, day, posting(1120, -25 * side, 71), posting(1550, -25 * side), posting(8335, 50 * side)), title, document_number: ref };
+    expect(match([reversed], [order(0.25, ref, type)])).toEqual([]);
+  });
+
   it("requires a unique original order reference with no contradictory saved order", () => {
     const duplicate = { ...journal, id: 2, document_number: ref };
     expect(match([journal, duplicate])).toEqual([]);
