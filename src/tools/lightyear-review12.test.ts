@@ -191,7 +191,7 @@ it.each([[1, true], [9.98, true], [9.99, false], [10, false]])("reports a hand v
   // The posted amount stays the basis of later purchases.
   const bought = await call("trades", rows, {});
   const miss = Number((10 - amount).toFixed(2));
-  postings(bought.created, { 1550: 80, ...(miss ? { 8500: miss } : {}), 1120: -(80 + miss) });
+  postings(bought.created, miss ? { 1550: 80, 8500: miss, 1120: -(80 + miss) } : { 1550: 80, 1120: -80 });
 });
 
 it("a minor: dropping a deleted hand valuation leaves the other answer for the day intact", async () => {
