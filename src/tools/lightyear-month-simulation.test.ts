@@ -91,6 +91,31 @@ describe("Lightyear month simulation", () => {
     expect(tool.api.journals.listAllWithPostings).toHaveBeenLastCalledWith(undefined, { fresh: true });
   });
 
+  it("keeps EUR left at zero USD apart from the cost of new USD, as the bookings do", async () => {
+    // EUR 90 is held for 100 USD, EUR 10 of it from an earlier position. A purchase of 100 USD costs EUR 80.
+    const day = "2026-10-08", opening = { ...args, lots: [], usd_cents: 10000, usd_carrying_eur_cents: 9000, usd_residual_eur_cents: 1000 };
+    const run = async (simulate_month: object, twins: Twin[]) => (await summary().run({ simulate_month, mcp_activity: input(twins) })).payload;
+    const buy = twinOrder(day + "T10:00:00Z", "Buy", "AMD", 1, 100), bought = await run(opening, [buy]);
+    const lines = (payload: LightyearMonthSimulationPayload) => payload.movements[0]?.simulated_postings?.map(p => [p.accounts_id, p.type, p.amount_cents]);
+    expect(lines(bought), JSON.stringify(bought)).toEqual([[1120, "C", 8000], [1550, "D", 8000]]);
+    expect(bought).toMatchObject({ simulated_close: { usd_cents: 0, usd_carrying_eur_cents: 1000, usd_residual_eur_cents: 1000 } });
+    // That closing balance opens the next simulation, and new USD keeps a cost of its own.
+    const income = twinIncome(day + "T09:00:00Z", "Dividend", "USD", 100);
+    const next = await run({ ...opening, usd_cents: 0, usd_carrying_eur_cents: 1000 }, [income]);
+    expect(next, JSON.stringify(next)).toMatchObject({ simulated_close: { usd_cents: 10000, usd_carrying_eur_cents: 9000, usd_residual_eur_cents: 1000 } });
+    const loss = await run({ ...opening, usd_cents: 0, usd_carrying_eur_cents: -100, usd_residual_eur_cents: -100 }, [income]);
+    expect(loss, JSON.stringify(loss)).toMatchObject({ simulated_close: { usd_carrying_eur_cents: 7900, usd_residual_eur_cents: -100 } });
+    for (const wrong of [{ usd_residual_eur_cents: 9001 }, { usd_cents: 0, usd_residual_eur_cents: 1000 }])
+      expect(await run({ ...opening, ...wrong }, [buy])).toMatchObject({ category: "lightyear_simulation_refused" });
+  });
+
+  it("names USD movements and conversions of the period before that settle in this one", async () => {
+    const late = (twin: Twin) => { twin.item.bookedTime = "2026-10-02T10:00:00Z"; return twin; };
+    const { payload } = await summary().run({ mcp_activity: input([sale, late(twinOrder("2026-09-30T10:00:00Z", "Buy", "AMD", 1, 100)),
+      late(twinIncome("2026-09-30T11:00:00Z", "Dividend", "USD", 30)), late(twinConversion("2026-09-30T12:00:00Z", "EUR", 80, 100))]) });
+    expect(payload, JSON.stringify(payload)).toMatchObject({ movement_count: 1, opening_settlements: { count: 3 } });
+  });
+
   it("identifies a previously booked receipt, including an unregistered draft", async () => {
     const receipt = twinIncome("2026-10-05T10:00:00Z", "Dividend", "EUR", 10);
     const activity = { ...input([receipt]), read_from: "2026-09-15" };

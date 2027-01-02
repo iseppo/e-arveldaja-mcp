@@ -67,6 +67,8 @@ export interface RebuildOpening {
   as_of: string;
   usd_cents: number;
   eur_cents: number;
+  /** EUR left when the USD last reached zero. It waits for a valuation and is no cost of new USD. */
+  residual_cents?: number;
   rate: string;
 }
 
@@ -164,7 +166,7 @@ export async function simulateLightyearBookings(params: SimulateBookingsParams):
   const { accounts, opening, rows } = params, ledger: Journal[] = [], journals: ProposedJournal[] = [], reviews: RebuildReview[] = [], warnings: string[] = [];
   const start: StartFact = {
     kind: "start", lightyear_account: params.lightyearAccount.toUpperCase(), broker_account: accounts.broker_account, broker_dimension_id: accounts.broker_dimension_id ?? null,
-    as_of: opening.as_of, usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, basis: "ecb", rate: opening.rate, rate_date: opening.as_of, last_journal_id: 0, seen_from: addUtcDays(opening.as_of, 1), before: [],
+    as_of: opening.as_of, usd_cents: opening.usd_cents, eur_cents: opening.eur_cents, ...(opening.residual_cents ? { residual_cents: opening.residual_cents } : {}), basis: "ecb", rate: opening.rate, rate_date: opening.as_of, last_journal_id: 0, seen_from: addUtcDays(opening.as_of, 1), before: [],
   };
   const look = () => runOver({ start, rows, through: params.period.to, journals: ledger, ...(params.frozen ? { frozen: params.frozen } : {}), ...(params.ecb ? { ecb: params.ecb } : {}) });
   type Command = { reference: string; date: string; title: string; postings: LyPosting[] };
