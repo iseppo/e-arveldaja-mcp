@@ -348,7 +348,8 @@ export class BaseResource<T> {
    * the later ones up a place. Read upwards, the first row of the next page would be missed without a
    * trace; read downwards, a row that moves into a page still to be read has been read already, and the
    * repeated ID restarts the walk. Only a row of page 1 deleted before the last page is read goes
-   * unnoticed: a walk for a report's base reads page 1 again, which shows that too.
+   * unnoticed. Page 1 is read again at the end, which shows that too, for a report's base and after
+   * the empty last page of a list with a multiple of 100 rows, which has no row that could repeat.
    */
   private async walkPages(
     params: Omit<ListParams, "page">, maxPages: number, maxItems: number,
@@ -371,7 +372,7 @@ export class BaseResource<T> {
           );
         }
         const pageParams = { ...params, page };
-        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), observed[0]?.total_pages, observed, deadline);
+        const response = await this.fetchPage(pageParams, page, this.listCacheKey(pageParams), observed[0]?.total_pages, [], deadline);
         observed.push(response);
         if (read === 0) totalPages = response.total_pages;
         assertSamePageCount(response, totalPages);
@@ -397,7 +398,10 @@ export class BaseResource<T> {
       for (const response of [...observed].sort((a, b) => a.current_page - b.current_page)) {
         appendPage(response, totalPages, seenIds, allItems, observed[0]!.total_items);
       }
-      if (forBase && canKeepListBase(this.basePath, totalPages)) {
+      if (totalPages > 1 && observed[1]!.items.length === 0) {
+        await verifyPageReset(observed.slice(0, 1), totalPages, page => this.client.get(this.basePath, { ...params, page }), deadline);
+        provenBase = forBase;
+      } else if (forBase && canKeepListBase(this.basePath, totalPages)) {
         const firstNow = await this.readPageIds(1);
         provenBase = firstNow !== undefined;
         if (firstNow && !isDeepStrictEqual(firstNow, rowIds(observed[0]!.items))) throw new UnstablePageError(1, "its rows changed during the walk");

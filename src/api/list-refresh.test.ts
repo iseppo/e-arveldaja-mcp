@@ -187,8 +187,8 @@ describe("incremental refresh of /journals and /transactions for reports", () =>
     ["399 to 400", 149, 1, 0, 3],
     ["400 to 401", 150, 1, 0, 2],
     ["400 to 399", 150, 0, 1, 2 + WALK],
-    // The full walk of exactly 400 rows reads page 1 again after the empty page 5, and once more at the end.
-    ["401 to 400", 151, 0, 1, 3 + 5 + 2],
+    // The full walk of exactly 400 rows reads pages 1-4, the empty page 5 and page 1 again.
+    ["401 to 400", 151, 0, 1, 3 + 5 + 1],
   ])("counts rows at a multiple of 100: %s", async (_name, manual, created, deleted, expected) => {
     const { ledger, elsewhere, report } = await walked({ manual });
     for (let index = 0; index < created; index++) await elsewhere.post("/journals", journal("Uus"));
