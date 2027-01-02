@@ -152,4 +152,6 @@ Lisa `worksheet.rik.stage` väärtusega `draft` eelvaate, `transferred` edastatu
 
 ## 5. Kontrolli enne esitamist
 
-Kinnita aruandekategooria ja vajalikud lisad. Vaata üle olulised hilisemad sündmused, tegevuse jätkuvus, seotud osapooled, jaotusotsus ja vajaduse korral audiitori kaasamine. Pärast viimast parandust võrdle aruannet uuesti. Tegevusaruande arvuline tekst ja kasumi jaotamise kavand vajavad juhatuse ülevaatust. Kontrolli allkirju ja esitamise lõppolekut aruandlusportaalis.
+Kinnita aruandekategooria. Töölehe `report_contents` näitab seejärel valitud aruande osi ja `questions` lisasid: mis on kohustuslik, mis on kohustuslik siis, kui ettevõttel on selline asi või tehing, ja mis ei ole kohustuslike lisade nimekirjas. Väli `seen_in_books` ütleb, kas kontodelt paistis märke. Garantiisid, panti ja hilisemaid sündmusi sealt ei näe, neid küsitakse sinult. Väli `category_rule_et` selgitab kahe aasta reeglit: üks aasta üle piirmäärade jätab kategooria samaks, teine aasta järjest viib suuremasse kategooriasse. Nimekiri on miinimum ja kehtib tavalisele kontsernivälisele OÜ-le, kelle majandusaasta algas 2024. aastal või hiljem. Täismahus aruande täielikud nõuded on RTJ 15-s.
+
+Vaata üle olulised hilisemad sündmused, tegevuse jätkuvus, seotud osapooled, jaotusotsus ja vajaduse korral audiitori kaasamine. Pärast viimast parandust võrdle aruannet uuesti. Tegevusaruande arvuline tekst ja kasumi jaotamise kavand vajavad juhatuse ülevaatust. Kontrolli allkirju ja esitamise lõppolekut aruandlusportaalis.

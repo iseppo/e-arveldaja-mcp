@@ -708,6 +708,26 @@ describe("buildAnnualReportData", () => {
     expect(worksheet.questions.find(q => q.topic === "inventory")?.answer).toContain(UNTRUSTED_OCR_START_PREFIX);
   });
 
+  it("lists the notes of the chosen report with what the ledger shows and repeats them in the handover", async () => {
+    const loan = makeAccount({ id: 1410, balance_type: "D", account_type_est: "Varad", account_type_eng: "Assets",
+      name_est: "Laenunõuded", name_eng: "Loan receivables" });
+    const journals = [...makeM20BaseJournals(), makeJournal("2025-07-01", [makePosting(1410, "D", 30), makePosting(1020, "C", 30)], { id: 1006 })];
+    const profile = { legal_form: "OU", standard: "EFS", consolidated: false, group: false, special_rules: false, schema: "1",
+      annual_income: 60, average_employees: 0, first_year: true, selected: "micro" };
+    const run = async (input: Record<string, unknown>) => buildAnnualReportData(createApi(journals, { extraAccounts: [loan] }), 2025,
+      undefined, undefined, worksheetSchema.parse({ profile, ...input }));
+    const sheet = (await run({})).worksheet as AnnualReportWorksheet;
+    expect(sheet.report_contents.report_type).toBe("micro_abridged");
+    expect(sheet.questions.find(q => q.topic === "management_loans")).toMatchObject({
+      level: "required_if_present", seen_in_books: true, seen_et: expect.stringContaining("1410") });
+    expect(sheet.questions.find(q => q.topic === "net_assets")).toMatchObject({ seen_in_books: "not_seen" });
+    // A note outside the compulsory list is not reported as missing, a hidden one is.
+    expect(sheet.preparation.missing.notes).toContain("commitments");
+    expect(sheet.preparation.missing.notes).not.toContain("inventory");
+    const handover = await run({ handover: true, rik: { ...rik, taxonomy: "worksheet-v1" } });
+    expect(handover).toMatchObject({ view: "handover", report_contents: { report_type: "micro_abridged" } });
+  });
+
   it("rejects foreign, duplicated, stale and mismatched source rows before comparing", async () => {
     for (const invalid of [
       { previous: { ...previous, company: "Other" } }, { previous: { ...previous, rows: [...previous.rows, previous.rows[0]] } },

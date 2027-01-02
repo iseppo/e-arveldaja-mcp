@@ -1,4 +1,4 @@
-import type { Journal } from "../types/api.js";
+import type { Account, Journal } from "../types/api.js";
 import { dayBefore, earliestStartFor } from "../financial-period.js";
 import { roundMoney } from "../money.js";
 import { toCents } from "../money-cents.js";
@@ -6,7 +6,8 @@ import { verifiedPostingEurAmount } from "../account-postings.js";
 import { createHash } from "node:crypto";
 import { wrapUntrustedOcr } from "../mcp-json.js";
 import { type WorksheetInput, WorksheetError, uniqueRows } from "./annual-worksheet-input.js";
-import { noteReview, screenProfile } from "./annual-worksheet-profile.js";
+import { noteReview } from "./annual-notes.js";
+import { categoryRule, limitsCover, ordinaryCompany, screenProfile } from "./annual-worksheet-profile.js";
 import { comparisonQueue, explainComparison, type ComparisonDifference } from "./annual-worksheet-comparison.js";
 
 type Component = { account_id: number; amount: number };
@@ -34,6 +35,9 @@ interface Basis {
   journals: Journal[];
   rows: WorksheetLine[];
   ledgerIssues: string[];
+  chart: Account[];
+  /** A client marked as a related party has postings or invoices in the period. */
+  relatedActivity: boolean;
 }
 
 function validate(input: WorksheetInput, b: Basis) {
@@ -207,8 +211,12 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
   }
   const val = (id: string) => byId.get(id)!.amount;
   const profit = val("net_profit");
-  const category = screenProfile(input.profile ?? {}, val("assets"), b.from, b.to, b.assetsUnconfirmed);
-  const questions = noteReview(input);
+  const profile = input.profile ?? {};
+  const category = screenProfile(profile, val("assets"), b.from, b.to, b.assetsUnconfirmed);
+  const { questions, report_contents } = noteReview(input, { from: b.from, rows: worksheetRows, chart: b.chart, relatedActivity: b.relatedActivity,
+    minimum: screenProfile(profile, val("assets"), b.from, b.to).minimum_screen, confirmed: !b.assetsUnconfirmed,
+    supported: ordinaryCompany(profile), periodCovered: limitsCover(b.from, b.to), to: b.to, figures: category.quantitative_category,
+    previousCategory: profile.previous_category, rule: categoryRule(profile, val("assets"), val("revenue"), b.from, b.to), assurance: category.assurance });
   const comparativeProfit = priorValue("net_profit");
   const comparativeRetained = priorValue("retained");
   const openingTotal = roundMoney(b.openingRetained + b.priorResult);
@@ -250,7 +258,7 @@ export function annualWorksheet(input: WorksheetInput, b: Basis) {
       proposal_et: proposal, retained_eur: b.retained, result_eur: profit, combined_eur: available, proposed: allocation ?? null,
       remaining_eur: after, exceeds_positive_balance: after == null ? null : after < Math.min(available!, 0),
       caution: "Ettepanek ei ole otsus ega väljamakse. Kontrolli kinnitatud aruannet, piiranguid, reserve, makse, netovara ja maksevõimet." },
-    questions,
+    report_contents, questions,
     comparison: rik ? { source: source(rik), compared_rows: worksheetRows.filter(r => r.concept).length,
       stage: rik.stage ?? "unspecified", explanation: explainComparison(worksheetRows, rik),
       review_queue: comparisonQueue(worksheetRows, differences, rik, input),

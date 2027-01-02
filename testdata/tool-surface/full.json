@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 314044,
+    "toolsListBytes": 314212,
     "descriptionsBytes": 38226,
-    "inputSchemasBytes": 238836,
+    "inputSchemasBytes": 239004,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -5650,7 +5650,15 @@
                         "commitments",
                         "share_capital",
                         "inventory",
-                        "fixed_assets"
+                        "fixed_assets",
+                        "management_loans",
+                        "net_assets",
+                        "investment_property",
+                        "biological_assets",
+                        "securities",
+                        "unrecorded_transactions",
+                        "exceptional_items",
+                        "income_tax"
                       ],
                       "type": "string"
                     }
@@ -5662,7 +5670,7 @@
                   ],
                   "type": "object"
                 },
-                "maxItems": 12,
+                "maxItems": 20,
                 "type": "array"
               },
               "postings": {
@@ -5985,7 +5993,7 @@
                     "type": "string"
                   },
                   "previous_exceeded": {
-                    "description": "Did the company exceed that category's limits on the preceding report date too?",
+                    "description": "Did the company exceed at least two of that category's three limits on the preceding report date too?",
                     "type": "boolean"
                   },
                   "schema": {

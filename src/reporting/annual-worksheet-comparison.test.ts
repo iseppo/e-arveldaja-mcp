@@ -17,7 +17,7 @@ const rows: WorksheetLine[] = [
   { id: "net_profit", amount: 150, sum: ["before_tax", "income_tax"] },
 ];
 const basis = { name: "Näidis", ...period, rows, preliminary: false, retained: 10, openingRetained: 0,
-  priorResult: 0, transfers: [], journals: [], ledgerIssues: [] };
+  priorResult: 0, transfers: [], journals: [], ledgerIssues: [], chart: [], relatedActivity: false };
 const concepts = rows.map(r => ({ id: r.id, concept: "form." + r.id }));
 const taxonomy = { version: "form", mappings: concepts };
 const emtak = [{ code: "68201", amount: 40 }, { code: "85599", amount: 101 }];

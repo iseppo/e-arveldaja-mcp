@@ -2,10 +2,11 @@ import { verifiedPostingEurAmount } from "../../account-postings.js";
 import { SHARE_CAPITAL_NAME } from "../../account-resolution.js";
 import { UNPAID_SHARE_CAPITAL_NAME } from "../../equity-journal-guard.js";
 import { toCents } from "../../money-cents.js";
+import type { Account } from "../../types/api.js";
 import type { CheckResult, Finding, YearLedger } from "./types.js";
 
-function capitalAccounts(data: YearLedger) {
-  const equity = data.accounts.filter(a => a.account_type_est === "Omakapital");
+export function capitalAccounts(accounts: Account[]) {
+  const equity = accounts.filter(a => a.account_type_est === "Omakapital");
   const capital = equity.filter(a => SHARE_CAPITAL_NAME.test(a.name_est) ||
     /^osakapital( nimiväärtuses)?$/i.test(a.name_est) || /^share capital$/i.test(a.name_eng));
   const unpaid = new Set(equity.filter(a => UNPAID_SHARE_CAPITAL_NAME.test(a.name_est) ||
@@ -15,7 +16,7 @@ function capitalAccounts(data: YearLedger) {
 
 export function equityAccountIds(data: YearLedger, date: string): Set<number> {
   if (data.legalForm !== "OU") return new Set();
-  const { capital, unpaid } = capitalAccounts(data);
+  const { capital, unpaid } = capitalAccounts(data.accounts);
   if (date > data.end) return unpaid;
   const net = data.accounts.filter(a => a.account_type_est === "Varad" || a.account_type_est === "Kohustused");
   return new Set([...unpaid, ...capital.map(a => a.id), ...net.map(a => a.id)]);
@@ -43,7 +44,7 @@ export function checkEquity(data: YearLedger): CheckResult {
   if (data.legalForm === "AS") return { findings: [], gaps: ["Aktsiaseltsi netovara ja poole aktsiakapitali võrdlus jäi tegemata."] };
   if (data.legalForm !== "OU") return { findings: [], notApplicable: "See osakapitali kontroll kehtib osaühingule." };
   const roles = new Map(data.accounts.map(a => [a.id, a.account_type_est]));
-  const { capital, unpaid } = capitalAccounts(data);
+  const { capital, unpaid } = capitalAccounts(data.accounts);
   const nominal = nominalAccount(data, capital.map(a => a.id));
   const gaps: string[] = [];
   const late = data.journals.find(j => j.operation_type === "INITIAL" && j.effective_date > data.period.from);

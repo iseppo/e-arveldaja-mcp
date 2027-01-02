@@ -2,6 +2,7 @@ import { z } from "zod";
 import { isIsoCalendarDate } from "../financial-period.js";
 import { preparationSchema } from "./annual-preparation-input.js";
 import { withTable } from "./annual-table.js";
+import { NOTE_TOPICS } from "../estonian-tax-rules-annual-notes.js";
 
 const text = z.string().trim().min(1).max(240);
 const date = z.string().refine(isIsoCalendarDate);
@@ -14,8 +15,7 @@ const source = {
   from: date, to: date, source: text, unit: z.literal("EUR"), confirmed: z.literal(true),
 };
 const correction = z.object({ delta: worksheetMoney, reason: text, evidence: text }).strict();
-const note = z.enum(["policies", "employees", "related_parties", "guarantees", "subsequent_events",
-  "going_concern", "management_pay", "loans", "commitments", "share_capital", "inventory", "fixed_assets"]);
+const note = z.enum(NOTE_TOPICS);
 const code = z.string().regex(/^\d{4,5}$/);
 export const worksheetSchema = z.object({
   preview_previous: z.object({
@@ -40,7 +40,7 @@ export const worksheetSchema = z.object({
     average_employees: z.number().finite().min(0).max(1e7).optional(),
     selected: category.optional(), first_year: z.boolean().optional(),
     previous_category: category.optional().describe("Applicable prior category, not the voluntary report format."),
-    previous_exceeded: z.boolean().optional().describe("Did the company exceed that category's limits on the preceding report date too?"),
+    previous_exceeded: z.boolean().optional().describe("Did the company exceed at least two of that category's three limits on the preceding report date too?"),
     net_assets_compliant: z.boolean().optional(),
   }).strict().optional(),
   previous: z.object({ ...source, approved: z.literal(true),
@@ -68,7 +68,7 @@ export const worksheetSchema = z.object({
     coverage: z.enum(["sample", "complete"]).optional().describe("Complete reads every missing sales detail in batches. Do not combine with detail_limit."),
     detail_limit: z.number().int().min(0).max(100).optional(),
   }).strict().optional(),
-  notes: z.array(z.object({ topic: note, answer: text, evidence: text }).strict()).max(12).optional(),
+  notes: z.array(z.object({ topic: note, answer: text, evidence: text }).strict()).max(NOTE_TOPICS.length).optional(),
   allocation: z.object({ dividends: amount, reserve: amount }).strict().optional(),
 }).strict().describe("Read-only draft. Start with {}. Use worksheet row IDs for approved previous figures and versioned mappings to RIK row IDs. Expenses negative. No filing.");
 export type WorksheetInput = z.infer<typeof worksheetSchema>;
