@@ -1,5 +1,4 @@
 import type { WorksheetInput } from "./annual-worksheet-input.js";
-import { wrapUntrustedOcr } from "../mcp-json.js";
 
 // RPS §3, §14 and AudS §§91–92. Quantitative screen only, for the supported
 // 2025–26 closing seasons. Do not extrapolate thresholds to other editions.
@@ -8,12 +7,14 @@ const ceilings = [[900000, 450000, 10], [15000000, 7500000, 50], [50000000, 2500
 const limits = { audit: [[5000000, 2500000, 50], [15000000, 7500000, 180]],
   review: [[2000000, 1000000, 24], [6000000, 3000000, 72]] };
 const countAbove = (numbers: number[], bounds: number[]) => numbers.filter((n, i) => n > bounds[i]).length;
+export const ordinaryCompany = (p: NonNullable<WorksheetInput["profile"]>) => p.legal_form === "OU" && p.standard === "EFS" &&
+  p.consolidated === false && p.group === false && p.special_rules === false && p.schema === "1";
+export const limitsCover = (from: string, to: string) => from >= "2024-01-01" && to >= "2025-01-17" && to <= "2026-12-31";
 export function screenProfile(p: NonNullable<WorksheetInput["profile"]>, assets: number, from: string, to: string, assetsUnconfirmed = false) {
   const attention: string[] = [];
-  const supported = p.legal_form === "OU" && p.standard === "EFS" && p.consolidated === false &&
-    p.group === false && p.special_rules === false && p.schema === "1";
+  const supported = ordinaryCompany(p);
   if (!supported) attention.push("Kinnita eranditeta kontserniväline OÜ, EFS, konsolideerimata aruanne ja skeem 1. Muul juhul kontrolli kohaldumist eraldi.");
-  const inPeriod = from >= "2024-01-01" && to >= "2025-01-17" && to <= "2026-12-31";
+  const inPeriod = limitsCover(from, to);
   if (!inPeriod) attention.push("Periood jääb piirmäärade kontrolli ulatusest välja.");
   if (assets < 0) attention.push("Kontrolli negatiivset varade summat.");
   const inputs = inPeriod && assets >= 0 && p.average_employees != null && p.annual_income != null
@@ -56,28 +57,4 @@ export function screenProfile(p: NonNullable<WorksheetInput["profile"]>, assets:
     guidance: ["https://abiinfo.rik.ee/majandusaasta-aruannete-esitamine/aruande-kategooria",
       "https://www.riigiteataja.ee/akt/107012025011", "https://www.riigiteataja.ee/et/dyn/126092026003/id/107012025013"],
     scope: "Esialgne piirmäärade kontroll. Kontrolli erireegleid ja perioodi redaktsiooni enne vormi kinnitamist." };
-}
-
-const topics = {
-  policies: "Kinnita arvestuspõhimõtted ja muutused, sh hindamine ja varasemate vigade parandused.",
-  employees: "Kontrolli tööjõukulu ja aasta keskmist töötajate arvu palgaandmetest.",
-  related_parties: "Suhete kehtivus, tehingud, laenud, intress, alg- ja lõppsaldo ning tagatised?",
-  guarantees: "Millised tagatised ja garantiid kehtisid bilansipäeval?",
-  subsequent_events: "Millised hilisemad sündmused nõuavad korrigeerimist või avalikustamist?",
-  going_concern: "Kas rahavoog ja rahastus toetavad tegevuse jätkuvust?",
-  management_pay: "Kontrolli juhtkonna tasusid ja muid hüvesid.",
-  loans: "Kontrolli nõudeid ja kohustisi lepingute, tähtaegade, sh järgmise 12 kuu osa, ja intresside alusel.",
-  commitments: "Millised bilansivälised või tingimuslikud kohustised vajavad avalikustamist?",
-  share_capital: "Võrdle osakapitali ja reserve registri, põhikirja ja otsustega.",
-  inventory: "Võrdle varude kogust ja väärtust inventuuriga.",
-  fixed_assets: "Kontrolli põhivarakaartide liikumisi, kasutusiga, kulumit ja allahindlusi.",
-};
-export function noteReview(input: WorksheetInput) {
-  return Object.entries(topics).map(([topic, question]) => {
-    const reply = input.notes?.find(r => r.topic === topic);
-    return { topic, question,
-      basis: topic === "related_parties" && input.profile?.selected === "micro" ? "optional_review" : "check_applicability",
-      status: reply ? "owner_supplied" : "open",
-      answer: wrapUntrustedOcr(reply?.answer), evidence: wrapUntrustedOcr(reply?.evidence) };
-  });
 }

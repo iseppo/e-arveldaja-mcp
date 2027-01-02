@@ -1360,7 +1360,7 @@ function annualHandover(sheet: AnnualReportWorksheet) {
         journal_id: p.journal_id, posting_id: p.posting_id, account_id: p.account_id, date: p.date, eur: p.eur,
       })),
     })),
-    inventory: preparation.inventory, notes: sheet.questions, checklist: preparation.checklist,
+    inventory: preparation.inventory, report_contents: sheet.report_contents, notes: sheet.questions, checklist: preparation.checklist,
     management: preparation.activity.sections,
   };
 }
@@ -1932,6 +1932,7 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       pl("income_tax", incomeTaxLine, -1),
       { id: "net_profit", amount: netProfit, sum: ["before_tax", "income_tax"] },
     ];
+    const relatedActivity = relatedJournals.length + relatedSales.length + relatedPurchases.length > 0;
     const basis = annualWorksheet(worksheet, {
       name: invoiceInfo.invoice_company_name, from, to, preliminary: to >= asOf,
       assetsUnconfirmed: openingBalanceApiIncomplete || emptyJournals.length > 0 || unresolved.total_issues > 0 ||
@@ -1944,11 +1945,11 @@ export async function buildAnnualReportData(api: ApiContext, year: number, perio
       // The applied INITIAL status is informational. Keep it on the report
       // without blocking an allocation on otherwise clean books.
       journals: journalRows, rows, ledgerIssues: openingBalanceApiIncomplete ? finalWarnings : warnings,
+      chart: accounts, relatedActivity,
     });
     const revenueAccounts = new Set(accounts.filter(a => a.account_type_est === "Tulud" && inRange(a.id, 3100, 3799)).map(a => a.id));
     const preparation = annualPreparation(basis, worksheet.preparation, invoiceInfo.invoice_company_name,
-      asOf, allSales, allPurchases, allTransactions, accounts,
-      relatedJournals.length + relatedSales.length + relatedPurchases.length > 0);
+      asOf, allSales, allPurchases, allTransactions, accounts, relatedActivity);
     if (preparation.balance_differences.length) basis.allocation_draft.proposal_et = null;
     work = { ...basis, preparation, emtak: worksheet.emtak ? await revenueReview(api, worksheet.emtak,
       allSales.filter(i => !i.is_deleted && i.status === "CONFIRMED" && i.journal_date >= from && i.journal_date <= to),

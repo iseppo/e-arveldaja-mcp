@@ -25,6 +25,8 @@ describe("workflow evidence limits", () => {
     expect(year).toContain("Copy only review_id from the item");
     expect(year).toContain("omit differences_only");
     expect(year).toContain("set worksheet.postings.offset to movements.page.next_offset");
+    expect(year).toContain("worksheet.report_contents.parts");
+    expect(year).toContain("Never say that a note is not needed");
     expect(render("vat-registration-threshold", {})).toContain("For every status, including");
   });
 

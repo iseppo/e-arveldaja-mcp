@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 313650,
+    "toolsListBytes": 313796,
     "descriptionsBytes": 38033,
-    "inputSchemasBytes": 238635,
+    "inputSchemasBytes": 238781,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21359
@@ -5650,7 +5650,15 @@
                         "commitments",
                         "share_capital",
                         "inventory",
-                        "fixed_assets"
+                        "fixed_assets",
+                        "management_loans",
+                        "net_assets",
+                        "investment_property",
+                        "biological_assets",
+                        "securities",
+                        "unrecorded_transactions",
+                        "exceptional_items",
+                        "income_tax"
                       ],
                       "type": "string"
                     }
@@ -5662,7 +5670,7 @@
                   ],
                   "type": "object"
                 },
-                "maxItems": 12,
+                "maxItems": 20,
                 "type": "array"
               },
               "postings": {

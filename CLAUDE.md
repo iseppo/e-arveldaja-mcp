@@ -878,6 +878,8 @@ pipeline.
 
 For annual report preparation start with `run_accounting_report`, `report: "year_check"`, `coverage: "complete"`, `annual_review: {}`. Keep the same confirmed period throughout. Use `coverage_handle` only for unchanged inputs, omit offset to advance reads, and start again after edits. Treat each source gap, draft and unresolved partner as independent evidence. A review checkpoint identifies changed checks, never authorises posting and does not store owner decisions. Compare approved prior figures and RIK rows in `generate_annual_report_data` using `worksheet` when available. Andmesild OK confirms a transfer only. Check the existing report in the reporting portal. Never submit twice or recreate native closings.
 
+`src/estonian-tax-rules-annual-notes.ts` is the one list of annual report parts and notes (micro, small, full), by the START date of the financial year. Its rules come from RPS and RTJ 15 with a paragraph reference, never from memory. The lists are minimums: write "ei ole kohustuslike lisade nimekirjas", never "not needed", and keep `not_seen` apart from "does not exist". Disputed points get level `check`. `src/reporting/annual-notes.ts` chooses the list and adds what the books show.
+
 For dated receivables and payables, use `cutoff.total_open` and `open_balances`. A null total or an unavailable control account is unknown. A verified subtotal excludes unresolved partners. Full aging includes unsent drafts for supported balances. Do not send them as part of a read-only review.
 - **D-type accounts** (assets, expenses): balance = debits - credits
 - **C-type accounts** (liabilities, equity, revenue): balance = credits - debits

@@ -5,6 +5,7 @@ import { wrapUntrustedOcr } from "../mcp-json.js";
 import { toCents } from "../money-cents.js";
 import { isStrictDate } from "../strict-date.js";
 import type { Account, PurchaseInvoice, SaleInvoice, Transaction } from "../types/api.js";
+import { activeAccounts, fixedAssetAccounts } from "./annual-notes.js";
 import { loanRole } from "./year-check/loans.js";
 import { isStockAccount } from "./year-check/stock.js";
 import type { AnnualWorksheet } from "./annual-worksheet.js";
@@ -64,16 +65,11 @@ export function invoiceFollowup(to: string, asOf: string, sales: SaleInvoice[], 
 
 // Prioritise questions, never infer a disclosure exemption from missing activity.
 function noteEvidence(sheet: AnnualWorksheet, chart: Account[], relatedActivity: boolean) {
-  const active = new Set(sheet.rows.flatMap(row => [
-    ...(row.movements?.active_accounts ?? []),
-    ...(row.sources ?? []).filter(a => a.amount !== 0).map(a => a.account_id),
-    ...(row.opening_sources ?? []).filter(a => a.amount !== 0).map(a => a.account_id),
-  ]));
-  const accounts = chart.filter(a => active.has(a.id));
+  const accounts = activeAccounts(sheet.rows, chart);
   const ids = (row: string) => sheet.rows.find(r => r.id === row)?.movements?.active_accounts ?? [];
   const topics = [
     { topic: "inventory", accounts: accounts.filter(isStockAccount).map(a => a.id), evidence_et: "Inventuurileht, kogused, omahind ja allahindlused" },
-    { topic: "fixed_assets", accounts: [...new Set([...accounts.filter(a => a.is_fixed_asset).map(a => a.id), ...ids("depreciation")])],
+    { topic: "fixed_assets", accounts: fixedAssetAccounts(sheet.rows, accounts),
       evidence_et: "Põhivarakaardid ja kasutuselevõtu kuupäevad" },
     { topic: "employees", accounts: ids("staff"), evidence_et: "Palgaarvestus ja aasta keskmine töötajate arv" },
     { topic: "loans", accounts: accounts.filter(a => loanRole(a)).map(a => a.id), evidence_et: "Lepingud, intressiarvestus ja tagasimaksegraafikud" },
@@ -117,7 +113,7 @@ export function annualPreparation(sheet: AnnualWorksheet, input: WorksheetInput[
     inventory, balance_differences: differences, priority_notes: noteEvidence(sheet, chart, relatedActivity),
     missing: {
       account_evidence: accounts.filter(a => a.status === "missing").map(a => a.account_id),
-      notes: sheet.questions.filter(q => q.status === "open").map(q => q.topic),
+      notes: sheet.questions.filter(q => q.status === "open" && q.level !== "not_on_compulsory_list").map(q => q.topic),
       management: sections.filter(s => !s.owner_text).map(s => s.topic),
       previous_rows: sheet.missing_previous,
     },
