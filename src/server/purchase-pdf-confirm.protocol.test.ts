@@ -19,6 +19,10 @@ import { parseDocument } from "../document-parser.js";
 import { parseOfLines } from "../__fixtures__/document-reading/text-hazard-parses.js";
 
 vi.mock("../audit-log.js", async importOriginal => ({ ...await importOriginal<typeof import("../audit-log.js")>(), logAudit: vi.fn() }));
+// EMTA's public register, asked only for a company with a VAT number: a full registration.
+vi.mock("../emta-kmkr.js", async importOriginal => ({ ...await importOriginal<typeof import("../emta-kmkr.js")>(),
+  lookupEmtaKmkrCached: vi.fn(async (vat_number: string, at: number) => ({ at, outcome: { ok: true, registry_code: null,
+    registration: { vat_number, limited: false, registered_on: "2020-01-01", decision_on: null } } })) }));
 // The stub PDF bytes are not a real PDF: the create's page-coverage parse (#65) sees a complete document.
 vi.mock("../document-parser.js", async importOriginal => {
   const { twoPageParse, UNREAD_FIELDS_LINES } = await import("../__fixtures__/document-reading/text-hazard-parses.js");
@@ -29,6 +33,7 @@ const dirs: string[] = [];
 beforeEach(resetApiCaches);
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   dirs.splice(0).forEach(path => rmSync(path, { recursive: true, force: true }));
 });
 const payload = (response: any): any => parseMcpResponse(response.content[0].text);
@@ -102,6 +107,35 @@ describe("actual public PDF create → reviewed confirm registration", () => {
       expect(urls()).toEqual([]);
       expect(fake.state.calls).toHaveLength(0);
       expect(fake.writes()).toHaveLength(0);
+    } finally { await server.close(); }
+  });
+  it("creates and confirms a VAT-registered company's invoice whose row without VAT reads back with empty VAT fields", async () => {
+    const rules = mkdtempSync(join(tmpdir(), "pdf-confirm-rules-"));
+    dirs.push(rules);
+    vi.stubEnv("EARVELDAJA_RULES_DIR", join(rules, "rules"));
+    const fake = fakeEarveldaja({ vatNumber: "EE100000001" });
+    // The live readback (5 invoices, 2025-02 to 2026-07) of a "-" row, whatever was sent.
+    const get = fake.get.getMockImplementation()!;
+    fake.get.mockImplementation(async (path, params) => {
+      const row = await get(path, params) as { items: Array<Record<string, unknown>> };
+      return !/^\/purchase_invoices\/\d+$/.test(path) ? row : { ...row, items: row.items.map(item => item.vat_rate_dropdown !== "-" ? item : { ...item,
+        vat_rate: null, vat_amount: null, vat_accounts_id: null, vat_accounts_dimensions_id: null, cl_vat_articles_id: null, reversed_vat_id: null, project_no_vat_gross_price: null }) };
+    });
+    vi.stubGlobal("fetch", fetchAdapter(fake));
+    const server = await connect("standard");
+    try {
+      const source = sourceArgs("PDF-NO-VAT-ROW");
+      const { cl_vat_articles_id: _article, ...base } = source.items[0]!;
+      const created = payload(await server.client.callTool({ name: "create_purchase_invoice_from_pdf", arguments: { ...source,
+        items: [{ ...base, vat_rate_dropdown: "24" }, { ...base, custom_title: "Deposit", total_net_price: 10 }], vat_price: 24, gross_price: 134 } }));
+      expect(created, JSON.stringify(created)).toMatchObject({ confirmation_status: "ready_for_review", draft_readback_verified: true });
+      // The row was sent with the default VAT account, which the readback cleared.
+      const post = fake.state.calls.find(call => call.method === "POST" && call.path === "/purchase_invoices")!;
+      expect((post.body as { items: unknown[] }).items[1]).toMatchObject({ vat_rate_dropdown: "-", vat_accounts_id: 1510 });
+      const confirmed = await server.client.callTool({ name: "confirm_purchase_invoice",
+        arguments: { id: created.created_invoice_id, plan_handle: created.confirm_plan.plan_handle } });
+      expect(confirmed.isError, JSON.stringify(payload(confirmed))).not.toBe(true);
+      expect(fake.registers()).toHaveLength(1);
     } finally { await server.close(); }
   });
   it.each(["standard", "custom"] as const)("forwards one runtime through %s PDF and CRUD registration", async profile => {
