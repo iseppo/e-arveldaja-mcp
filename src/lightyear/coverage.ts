@@ -620,7 +620,7 @@ export function coverageOf(input: {
     const state: State = aliases ? disputed(aliases, "A monthly journal on this broker account names a different Lightyear account. Check the statement code and dimension.", false)
       : list.get(key)?.parts.some(part => conflicting.has(part.rows[0]!.reference))
       ? disputed([...tool, ...own], "The same broker reference identifies different movements. Check the original statement, correct the books and confirm a new start after them.")
-      : displaced.has(key) && !own.length ? disputed(tool, "A movement disappeared and its time, amount or quantity may have changed. Check both versions, correct the entry and answer own_entries, or confirm a later start.")
+      : displaced.has(key) && !own.length ? disputed(tool, "A movement disappeared and its time, amount, quantity or ticker may have changed. Check both versions, correct the entry and answer own_entries, or confirm a later start.")
       : (listed?.count ?? 1) > 1 && !own.length ? disputed(tool, "Lightyear shows two movements that cannot be told apart. Book them by hand and answer the question about that entry with own_entries.")
       : listed && !isMovementKey(key) && !own.length ? disputed(tool, "The statement does not give a unique movement key. Check its time, ticker, currency and broker reference, or book it by hand and answer own_entries.")
       : listed?.changed && !own.length ? open()

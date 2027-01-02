@@ -92,6 +92,10 @@ export const showsTheSame = (one: readonly StatementRow[], other: readonly State
 const INCOME = new Set<StatementRow["type"]>(["Interest", "Dividend", "Distribution", "Reward"]);
 export const isSameDayIncome = (one: StatementRow, other: StatementRow) => INCOME.has(one.type) && one.type === other.type && parseLightyearDate(one.date) === parseLightyearDate(other.date);
 
+const isinOf = (row: StatementRow) => row.isin.trim().toUpperCase();
+/** The sources can name one security differently (SAP.DE, SAP). Its ISIN stays the same. */
+const isSameSecurity = (one: StatementRow, other: StatementRow) => one.ticker === other.ticker || isinOf(one) !== "" && isinOf(one) === isinOf(other);
+
 /** A correction can change the key itself. Neither source supplies a permanent identity. */
 export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
   if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
@@ -104,7 +108,7 @@ export function isReplacement(before: ListedMovement, after: ListedMovement): bo
     const time = lightyearTimestampSeconds(a.date);
     if (time !== null && time === lightyearTimestampSeconds(b.date)) return true;
   }
-  if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
+  if (a.type !== b.type || a.type !== "Conversion" && (!isSameSecurity(a, b) || a.ccy !== b.ccy)) return false;
   const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
   // Income can change in amount as well as time. With another amount the day has to be the same: interest is paid daily.
   const payment = isSameDayIncome(a, b);
@@ -194,7 +198,10 @@ export function withReading(list: MovementList, reading: Reading, since: string,
       continue;
     }
     if (!known || known.pending) {
-      const fresh = { rows, count, sinceReading: sequence, observedOn: observed(), observedBy: reading.undatedUntil };
+      const fresh: ListedMovement = { rows, count, sinceReading: sequence, observedOn: observed(), observedBy: reading.undatedUntil };
+      // A late row of a day that this reading does not cover can be a known one under another ticker. Only the whole day shows whether both exist.
+      if (day < reading.from && [...list].some(([other, entry]) => !groups.has(other) && !entry.pending && entry.changed !== "gone" &&
+        latestRows(entry)[0]!.ticker !== rows[0]!.ticker && isReplacement(entry, fresh))) fresh.changed = rows;
       next.set(key, fresh);
       if (!appeared.has(day)) appeared.set(day, []);
       appeared.get(day)!.push(fresh);
