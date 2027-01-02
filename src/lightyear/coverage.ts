@@ -1,4 +1,4 @@
-import { LIGHTYEAR_HAND_AMOUNT, LIGHTYEAR_ENTRY_AFTER_DAYS, LIGHTYEAR_ENTRY_BEFORE_DAYS } from "../ledger-evidence/windows.js";
+import { LIGHTYEAR_HAND_AMOUNT, LIGHTYEAR_ENTRY_AFTER_DAYS, LIGHTYEAR_ENTRY_BEFORE_DAYS, LIGHTYEAR_REPLACEMENT_DAYS } from "../ledger-evidence/windows.js";
 import { replayFrozenFx, type FrozenFxOutcomes } from "../fx/ecb-rates.js";
 import { usdCentsToEurCents } from "./usd-pool.js";
 import type { ApiContext } from "../tools/crud-tools.js";
@@ -599,7 +599,7 @@ export function coverageOf(input: {
           : changedAmounts ? "Lightyear showed this movement earlier with other amounts" : "The Lightyear readings disagree about this movement";
         const until = listed.parts.find(part => part.undatedUntil)?.undatedUntil;
         const retry = until ? ` A CSV had no export date. To confirm the original payment, read MCP activity on a later day, or use a CSV exported after ${until} with statement_exported_on.` : "";
-        return disputed(tool, `${wrap(row.title ?? key)}. ${reason}.${retry} Compare it with Lightyear and book it by hand if needed, then answer the question about that entry, or confirm a later start.`);
+        return disputed(tool, `${wrap(row.title ?? key)}. ${reason}.${retry} Read Lightyear again from ${addUtcDays(row.date, -LIGHTYEAR_REPLACEMENT_DAYS)} or earlier, so that the reading covers every version of it. If it is still held, answer the question about its entry, or confirm a later start.`);
       }
       const unread = input.unread.filter(journal => isNear(row, { date: journal.effective_date.slice(0, 10) }));
       // Only a nearby manual journal, never a named claim or a changed tool
@@ -620,7 +620,7 @@ export function coverageOf(input: {
     const state: State = aliases ? disputed(aliases, "A monthly journal on this broker account names a different Lightyear account. Check the statement code and dimension.", false)
       : list.get(key)?.parts.some(part => conflicting.has(part.rows[0]!.reference))
       ? disputed([...tool, ...own], "The same broker reference identifies different movements. Check the original statement, correct the books and confirm a new start after them.")
-      : displaced.has(key) && !own.length ? disputed(tool, "A movement disappeared and its time, amount or quantity may have changed. Check both versions, correct the entry and answer own_entries, or confirm a later start.")
+      : displaced.has(key) && !own.length ? disputed(tool, "A movement disappeared and its time, amount, quantity or ticker may have changed. Check both versions, correct the entry and answer own_entries, or confirm a later start.")
       : (listed?.count ?? 1) > 1 && !own.length ? disputed(tool, "Lightyear shows two movements that cannot be told apart. Book them by hand and answer the question about that entry with own_entries.")
       : listed && !isMovementKey(key) && !own.length ? disputed(tool, "The statement does not give a unique movement key. Check its time, ticker, currency and broker reference, or book it by hand and answer own_entries.")
       : listed?.changed && !own.length ? open()

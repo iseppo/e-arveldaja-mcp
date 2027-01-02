@@ -91,6 +91,22 @@ function roundedTradeMatches(m: Movement, journal: Journal, input: EarlierInput,
   return actual.length === expected.length && actual.every((value, i) => value === expected[i]);
 }
 
+/** The broker amount alone does not show that the shares are in the books: an entry can hold part of it elsewhere. */
+function holdsShares(m: Movement, journal: Journal, { scope, investments, expenses }: EarlierInput, paid: number) {
+  const trade = m.trade!, other: number[] = [];
+  let cost = 0;
+  for (const p of canonicalPoolPostings(journal.postings ?? [], journal)) {
+    if (p.accounts_id === scope.broker_account) continue;
+    if (investments?.has(p.accounts_id)) cost += p.type === "D" ? p.amount_cents : -p.amount_cents;
+    else other.push(p.accounts_id);
+  }
+  // What a sale leaves as its result depends on the cost of the shares, which the order does not show.
+  if (trade.type === "Sell") return cost < 0;
+  // The EUR fee of a USD order is not in the statement. Most of the payment still has to be the shares.
+  if (m.usd !== undefined) return cost * 2 > -paid;
+  return other.every(id => expenses?.has(id)) && (cost === -paid || cost === -paid - Math.round(trade.fee_eur * 100));
+}
+
 /** Legacy journals can identify movements only for the first opening. */
 export function earlierMatches(input: EarlierInput, byId: ReadonlyMap<number, Journal>) {
   const { scope } = input;
@@ -112,7 +128,7 @@ export function earlierMatches(input: EarlierInput, byId: ReadonlyMap<number, Jo
   const conversionNet = new Map<string, { id: number; date: string; paid: number }>();
   const converted = new Map<string, string>();
   const times = new Map(input.earlier.map(row => [row.reference, lightyearTimestampSeconds(row.date)]));
-  const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string, ts = pool.get(ref)?.ts) => {
+  const match = (date: string, paid: number, id: number, ref: string, type: string, quantity?: number, ticker?: string, ts = pool.get(ref)?.ts, accepts?: (m: Movement) => boolean) => {
     const day = byDay.get(date) ?? [];
     // Older versions could fund one order partly from USD and partly from a conversion.
     const held = pool.get(ref), exchanged = paid - (held?.eur_cents ?? 0);
@@ -125,7 +141,7 @@ export function earlierMatches(input: EarlierInput, byId: ReadonlyMap<number, Jo
       if (!compatible(ref, m.reference)) return false;
       if (type === "income") {
         if (m.kind !== "income" || paid <= 0 || !legacyIncomeMatches(m, byId.get(id)!, scope, paid, held)) return false;
-      } else if (m.trade?.type !== type || m.trade.quantity !== quantity || m.trade.ticker !== ticker) return false;
+      } else if (m.trade?.type !== type || m.trade.quantity !== quantity || m.trade.ticker !== ticker || accepts && !accepts(m)) return false;
       if (type === "income" && held?.kind === "distribution_in")
         return held.journal_id === id && statementDayOf(held.ts) === date && held.usd_cents === m.usd && held.eur_cents === paid;
       if (!m.usd || (type === "income" && !converted.has(ref))) return m.eur === paid;
@@ -222,7 +238,9 @@ export function earlierMatches(input: EarlierInput, byId: ReadonlyMap<number, Jo
         continue;
       }
     }
-    match(date, paid, j.id!, ref, income ? "income" : title![1]!, Number(title?.[2]), title?.[3]);
+    try {
+      match(date, paid, j.id!, ref, income ? "income" : title![1]!, Number(title?.[2]), title?.[3], undefined, m => holdsShares(m, j, input, paid));
+    } catch { /* An unverifiable EUR posting cannot establish the match. */ }
   }
   return new Map([...matches].filter(([, ids]) => ids.length === 1));
 }

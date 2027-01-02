@@ -2,9 +2,9 @@
   "profile": "full",
   "measurement": {
     "toolCount": 153,
-    "toolsListBytes": 317014,
+    "toolsListBytes": 317548,
     "descriptionsBytes": 38462,
-    "inputSchemasBytes": 241570,
+    "inputSchemasBytes": 242104,
     "largestTool": {
       "name": "book_lightyear_fx_revaluation",
       "bytes": 21565
@@ -9403,12 +9403,18 @@
               "usd_carrying_eur_cents": {
                 "description": "EUR carrying cost of the opening USD, including savings. Both balances are in cents.",
                 "maximum": 1000000000000000,
-                "minimum": 0,
+                "minimum": -1000000000000000,
                 "type": "integer"
               },
               "usd_cents": {
                 "maximum": 1000000000000000,
                 "minimum": 0,
+                "type": "integer"
+              },
+              "usd_residual_eur_cents": {
+                "description": "Part of usd_carrying_eur_cents left when USD last reached zero and still awaiting valuation, signed. At zero USD give the whole amount.",
+                "maximum": 1000000000000000,
+                "minimum": -1000000000000000,
                 "type": "integer"
               }
             },
@@ -9703,12 +9709,18 @@
               "usd_carrying_eur_cents": {
                 "description": "EUR carrying cost of the opening USD, including savings. Both balances are in cents.",
                 "maximum": 1000000000000000,
-                "minimum": 0,
+                "minimum": -1000000000000000,
                 "type": "integer"
               },
               "usd_cents": {
                 "maximum": 1000000000000000,
                 "minimum": 0,
+                "type": "integer"
+              },
+              "usd_residual_eur_cents": {
+                "description": "Part of usd_carrying_eur_cents left when USD last reached zero and still awaiting valuation, signed. At zero USD give the whole amount.",
+                "maximum": 1000000000000000,
+                "minimum": -1000000000000000,
                 "type": "integer"
               }
             },

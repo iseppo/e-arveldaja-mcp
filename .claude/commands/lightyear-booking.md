@@ -29,10 +29,10 @@ Canonical workflow source: workflows/lightyear-booking.md
 ## Read-only Lightyear review
 
 Verify company, account and period. Ask if ambiguous.
-- Connected: use authorised listAccounts, balances by currency and paged listActivity. Compare via `lightyear_portfolio_summary` with verified opening figures and accounts. Use `simulate_month` or `simulate_year` (full fiscal year, prior-day lots and USD balances, one method, before revaluation). For a long first year ask for the start and pass simulate_year.period_start. Reconcile opening_settlements against the prior period. For reviewed shared balances read from 2020-01-01. Only independent later bank entries for other holdings belong in `simulate_month.unrelated_journal_ids` (up to 50) or `simulate_year.unrelated_journal_ids` (up to 500). Show deficits as `needs_review` with raw balance. If disconnected, offer [Lightyear’s setup guide](https://lightyear.com/docs/mcp/connect). Owner grants read access separately.
+- Connected: use authorised listAccounts, balances by currency and paged listActivity. Compare via `lightyear_portfolio_summary` with verified opening figures and accounts. This needs an e-arveldaja connection. Without one, report only what Lightyear shows. Use `simulate_month` or `simulate_year` (full fiscal year, prior-day lots and USD balances, one method, before revaluation). For a long first year ask for the start and pass simulate_year.period_start. Reconcile opening_settlements against the prior period. For reviewed shared balances read from 2020-01-01. Only independent later bank entries for other holdings belong in `simulate_month.unrelated_journal_ids` (up to 50) or `simulate_year.unrelated_journal_ids` (up to 500). Show deficits as `needs_review` with raw balance. If disconnected, offer [Lightyear’s setup guide](https://lightyear.com/docs/mcp/connect). Owner grants read access separately.
 - CSV: offline, read only the authorised local file. Otherwise `parse_lightyear_statement` may query ECB and ledger.
 
-Report coverage and gaps. No closed month or ledger required. Never place orders or change the account. Stop before booking.
+Report coverage and gaps. No closed month required. Never place orders or change the account. Stop before booking.
 
 ## Booking frequency: ask once
 
@@ -42,7 +42,7 @@ Earlier entries stay. A partly booked month is finished with its old frequency. 
 
 **Start line: confirmed once by the owner.** Set it per Lightyear account and broker account or dimension, including after a 0.64 upgrade. Preview USD and EUR at the date suggested by `lightyear_start_missing` with `book_lightyear_fx_revaluation` in `mode: "opening"` (Step 7). The tools book only later movements.
 
-**One name per movement.** The source can change at any time except after a `closed_period` opening. CSV and MCP share references. Journal numbers include a digest of date and balance-sheet postings. On 7 April, data is complete through 31 March. Start by the inbox `read_from` or earlier `lightyear_reading_start`. Show all `warnings`, including late, changed, repeated and open movements outside the period.
+**One name per movement.** The source can change at any time except after a `closed_period` opening. CSV and MCP share references if tickers match. Journal numbers include a digest of date and balance-sheet postings. On 7 April, data is complete through 31 March. Start by the inbox `read_from` or earlier `lightyear_reading_start`. Show all `warnings`, including late, changed, repeated and open movements outside the period.
 
 **Hand entries.** Show each `lightyear_own_entry` in `needs_decision` with possible movements and existing, changed or copied journals. Treat `adds_up` as a hint. Ask the owner what each books. Pass exact `own_entries: [{ journal_id, question_id, books: [references] }]`. Several entries can cover a movement. Use `books: []` to exclude unrelated entries or summaries wholly in the start until changed, even drafts. Wait for settlement. Execute the reviewed plan to save answers. Recheck changed evidence before booking.
 

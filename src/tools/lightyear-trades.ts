@@ -25,12 +25,13 @@ import { changed, factsOf } from "../lightyear/account-facts.js";
 import {
   costBasisArgument, CostBasisError, COST_METHOD_NAMES, earlierGainsMethodSchema, lotsDigest, methodChangeSchema, openingLots,
   type CostBasisInput, type CostMethod, type CostMethodChangeReview, type MethodChange,
+  units,
 } from "../lightyear/cost-basis.js";
 import { openingFromHistory, savedSaleSplitReview } from "../lightyear/cost-comparison.js";
 import { openingCostReview } from "../lightyear/opening-cost-review.js";
 import { duplicateMethodWarnings, methodEvidence, planCostMethod, type CostMethodPlan, type MethodDecision } from "../lightyear/cost-method.js";
 import { periodAt, storedPeriods } from "../lightyear/cost-method-periods.js";
-import { isCashFundTitle, parseCapitalGains, type CapitalGainsRow } from "../lightyear/csv.js";
+import { isCashFundTitle, lightyearTimestampSeconds, parseCapitalGains, parseLightyearDate, type AccountStatementRow, type CapitalGainsRow } from "../lightyear/csv.js";
 import { feeMethodAt, feeMethodQuestion, planFeeMethod, reportingMethodChangeSchema, savedFeeMethods, type FeePolicy } from "../lightyear/fee-method.js";
 import { KNOWN_CASH_EQUIVALENT_TICKERS } from "../lightyear/fx.js";
 import { activityHelp, activitySchema, wholeHistory } from "../lightyear/mcp-activity.js";
@@ -154,6 +155,25 @@ function requireSettledSuccessor(run: Run, day: string) {
     throw new CostBasisError(`Reconcile bank transfers through ${day} against both statements. A changed timestamp can leave two references for one deposit. Never book a second transfer just to clear this hold. For different dates, use a closed_period review covering both dates with the printed transfer reference and timing evidence in links. ${remedy}`);
 }
 
+/** An average position of one purchase keeps the number and day of that purchase, so a return to FIFO can name it. */
+function singlePurchase(position: Opening["lots"][number], starts: readonly Pick<Opening, "as_of" | "lots">[], rows: readonly AccountStatementRow[], as_of: string) {
+  for (const { as_of: since, lots } of starts) {
+    let purchases = lots.filter(lot => lot.isin === position.isin).map(({ reference, acquired_on, quantity }) => ({ reference, acquired_on, quantity }));
+    let held = purchases.reduce((sum, lot) => sum + units(lot.quantity), 0n);
+    const later = rows.filter(row => row.isin === position.isin && (row.type === "Buy" || row.type === "Sell") && parseLightyearDate(row.date) > since && parseLightyearDate(row.date) <= as_of)
+      .sort((a, b) => lightyearTimestampSeconds(a.date)! - lightyearTimestampSeconds(b.date)!);
+    for (const row of later) {
+      const quantity = row.quantity_text ?? String(row.quantity);
+      if (row.type === "Buy") purchases.push({ reference: row.reference, acquired_on: parseLightyearDate(row.date), quantity });
+      held += row.type === "Buy" ? units(quantity) : -units(quantity);
+      if (!held) purchases = [];
+    }
+    const [only] = purchases;
+    if (purchases.length === 1 && !only!.reference.startsWith("AVG-") && held === units(position.quantity)) return { ...position, reference: only!.reference, acquired_on: only!.acquired_on };
+  }
+  return position;
+}
+
 /** The confirmed positions that a plan is calculated from: the saved ones, unless the owner gives the first ones or changes the method. */
 function openingOf(run: Run, given: CostBasisInput | undefined,
   target: { account: number; dimension: number | null; gainAccount: number; fxAccount: number },
@@ -222,7 +242,7 @@ function openingOf(run: Run, given: CostBasisInput | undefined,
       const positions = as_of === saved.as_of ? saved.lots : replayThrough(saved, as_of);
       if (positions) {
         expected = positionsDigest(positions, saved.method);
-        if (review.closed_period) expectedLots = lotsDigest(positions);
+        if (review.closed_period) expectedLots = lotsDigest(method === "fifo" && saved.method === "weighted_average" ? positions.map(lot => singlePurchase(lot, [saved, { as_of: run.since, lots: [] }], run.rows, as_of)) : positions);
       }
     }
     if (review.closed_period && lotsDigest(lots) !== expectedLots)
@@ -466,7 +486,7 @@ export function registerLightyearTrades(server: McpServer, { api, runtimeSafetyC
         if (run.start.historical_review && projection.planned.some(p => p.kind === "result" && p.row.type === "Sell" && p.row.status === "skipped"))
           projection.warnings.push(reviewedSplitRemedy);
         if (opening && !cost_basis?.complete_statement_confirmed) {
-          const issue = savedSaleSplitReview(run.rows, opening, projection.commands);
+          const issue = savedSaleSplitReview(run.rows, opening, projection.commands, !!run.start.historical_review?.closed_period);
           if (issue) {
             const remedy = run.start.historical_review ? reviewedSplitRemedy : "If so, reconcile the adjusted lots in cost_basis before the sale.";
             return { error: planErrorResult("lightyear_cost_basis_review", issue + " " + remedy + " Otherwise supply cost_basis again after confirming no corporate action in this interval.") };

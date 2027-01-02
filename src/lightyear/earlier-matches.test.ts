@@ -75,6 +75,35 @@ describe("legacy six-place trade titles", () => {
     expect(match([gain], rows)).toEqual([]);
   });
 
+  it.each(["Buy", "Sell"] as const)("accepts an exact quantity only with the shares on an investment account: %s", type => {
+    const side = type === "Buy" ? 1 : -1, title = `Lightyear ${type}: 0.250000 SAP`;
+    for (const account of [1550, 8335]) {
+      const entry = { ...hand(1, day, posting(1120, -25 * side, 71), posting(account, 25 * side)), title, document_number: ref };
+      for (const quantity of [0.25, 0.250000009]) {
+        const sale = type === "Sell" && quantity !== 0.25; // A rounded sale also needs its printed result.
+        expect(match([entry], [order(quantity, ref, type)]), `${account} ${quantity}`).toEqual(account === 1550 && !sale ? [[1]] : []);
+      }
+    }
+    const reversed = { ...hand(1, day, posting(1120, -25 * side, 71), posting(1550, -25 * side), posting(8335, 50 * side)), title, document_number: ref };
+    expect(match([reversed], [order(0.25, ref, type)])).toEqual([]);
+  });
+
+  it("accepts an exact quantity only with the whole cost on the investment account, apart from the fee", () => {
+    const title = "Lightyear Buy: 0.250000 SAP", rows = (fee: number) => {
+      const [row] = twinOrder(day + "T10:00:00Z", "Buy", "SAP", 0.25, 100, fee).rows;
+      row![1] = ref;
+      return [row!];
+    };
+    const booked = (fee: number, ...lines: ReturnType<typeof posting>[]) => match([{ ...hand(1, day, posting(1120, -25 - fee, 71), ...lines), title, document_number: ref }], rows(fee));
+    expect(booked(0, posting(1550, 25))).toEqual([[1]]);
+    expect(booked(1, posting(1550, 26))).toEqual([[1]]);
+    expect(booked(1, posting(1550, 25), posting(8335, 1))).toEqual([[1]]);
+    expect(booked(0, posting(1550, 1), posting(8335, 24))).toEqual([]);
+    expect(booked(0, posting(1550, 1), posting(8335, 24), posting(1020, 25), posting(2110, -25))).toEqual([]);
+    expect(booked(1, posting(1550, 24), posting(8335, 2))).toEqual([]);
+    expect(booked(0, posting(1020, 25))).toEqual([]);
+  });
+
   it("requires a unique original order reference with no contradictory saved order", () => {
     const duplicate = { ...journal, id: 2, document_number: ref };
     expect(match([journal, duplicate])).toEqual([]);

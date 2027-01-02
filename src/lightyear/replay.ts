@@ -38,6 +38,8 @@ export type Valued =
   | { ok: false; reason: FxReviewReason; /** The held movement that this one waits for. */ first?: string };
 export interface Replay {
   failed: Failed;
+  /** Valuations made by hand whose amount misses the rate of their day. */
+  misvalued: ReadonlyMap<string, string>;
   state(key: string): State;
   /** Only for movements that no journal books yet. */
   of(key: string): Valued | undefined;
@@ -66,7 +68,7 @@ export function replayUsd(input: {
   const { result, failed } = allocate(coverage, steps, (amount, groupOf, emptied) => {
     const state: HeldUsd = { ...from }, results = new Map<string, Valued>(), days: Array<{ step: UsdStep; after: HeldUsd; open?: { key: string; reason: FxReviewReason } }> = [];
     const others: Array<{ id: number; ledger: number; now: number }> = [];
-    const reopened = new Map<string, string>();
+    const reopened = new Map<string, string>(), byHand = new Map<string, string>();
     let open: { key: string; reason: FxReviewReason } | undefined = initial, emptyDay: string | undefined;
     const worth = ({ usd, value }: UsdStep): number | FxReviewCode => {
       if (value === undefined) return "usd_pool_unsupported_event";
@@ -101,6 +103,9 @@ export function replayUsd(input: {
         if (typeof eur === "string") hold({ ...fxReason("usd_pool_prerequisite_unbooked"), message: eur });
         else {
           if (group?.by === "tool" && typeof own === "number" && open === undefined && own !== eur) others.push({ id: group.ids[0]!, ledger: eur, now: own });
+          // The owner's valuation keeps its amount, but whoever reads it has to know that the USD is not at the rate of that day.
+          if (group?.by === "owner" && typeof step.value === "object" && "rate" in step.value && typeof own === "number" && open === undefined && Math.abs(own - eur) > 1) // A cent is rounding.
+            byHand.set(step.key, `Entry ${group.ids.join(" and ")} changes the value of the USD by ${euros(eur)} EUR on ${step.date}, but the ECB rate of that day gives ${euros(own)} EUR (difference ${euros(own - eur)} EUR). The posted amount stays. Show the owner, and correct the entry if it is wrong.`);
           apply(eur);
         }
       } else {
@@ -120,9 +125,9 @@ export function replayUsd(input: {
       }
       days.push({ step, after: { ...state }, ...(open ? { open } : {}) });
     }
-    return { results, days, others, emptyDay, reopened };
+    return { results, days, others, byHand, emptyDay, reopened };
   });
-  const { others } = result, notes = [...failed.values(), ...result.reopened.values(), ...(initial ? [initial.reason.message] : [])];
+  const { others } = result, notes = [...failed.values(), ...result.reopened.values(), ...result.byHand.values(), ...(initial ? [initial.reason.message] : [])];
   if (others.length) notes.push(`${others.length} entr${others.length === 1 ? "y" : "ies"} of these tools hold another EUR value for the USD than all movements and rates give now, because something came later: ${others.slice(0, 5).map(({ id, ledger, now }) => `entry ${id} ${euros(ledger)} EUR, now ${euros(now)} EUR`).join("; ")}${others.length > 5 ? `; and ${others.length - 5} more` : ""}. ` +
     "Posted amounts stay as they are.");
   notes.push(...residualNotes(result.days.at(-1)?.after ?? from, result.emptyDay));
@@ -132,7 +137,7 @@ export function replayUsd(input: {
     disputed.set(key, { state: "disputed", ids: group.ids, message });
   return {
     state: key => result.reopened.has(key) ? { state: "open" } : disputed.get(key) ?? coverage.of(key),
-    failed, of: key => result.results.get(key),
+    failed, misvalued: result.byHand, of: key => result.results.get(key),
     at: day => { const last = result.days.filter(({ step }) => step.date <= day).at(-1); return { ...(last?.after ?? from), ...(last?.open || initial ? { open: last?.open ?? initial } : {}) }; },
     notes,
   };

@@ -92,6 +92,10 @@ export const showsTheSame = (one: readonly StatementRow[], other: readonly State
 const INCOME = new Set<StatementRow["type"]>(["Interest", "Dividend", "Distribution", "Reward"]);
 export const isSameDayIncome = (one: StatementRow, other: StatementRow) => INCOME.has(one.type) && one.type === other.type && parseLightyearDate(one.date) === parseLightyearDate(other.date);
 
+const isinOf = (row: StatementRow) => row.isin.trim().toUpperCase();
+/** The sources can name one security differently (SAP.DE, SAP). Its ISIN stays the same. */
+const isSameSecurity = (one: StatementRow, other: StatementRow) => one.ticker === other.ticker || isinOf(one) !== "" && isinOf(one) === isinOf(other);
+
 /** A correction can change the key itself. Neither source supplies a permanent identity. */
 export function isReplacement(before: ListedMovement, after: ListedMovement): boolean {
   if ((after.sinceReading ?? 0) < (before.sinceReading ?? 0)) return false;
@@ -104,7 +108,7 @@ export function isReplacement(before: ListedMovement, after: ListedMovement): bo
     const time = lightyearTimestampSeconds(a.date);
     if (time !== null && time === lightyearTimestampSeconds(b.date)) return true;
   }
-  if (a.type !== b.type || a.type !== "Conversion" && (a.ticker !== b.ticker || a.ccy !== b.ccy)) return false;
+  if (a.type !== b.type || a.type !== "Conversion" && (!isSameSecurity(a, b) || a.ccy !== b.ccy)) return false;
   const first = lightyearTimestampSeconds(a.date), second = lightyearTimestampSeconds(b.date);
   // Income can change in amount as well as time. With another amount the day has to be the same: interest is paid daily.
   const payment = isSameDayIncome(a, b);
@@ -179,6 +183,9 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     }
     return day >= span.first && day <= span.last;
   };
+  // A late row of a day that this reading does not cover can be a known one under another ticker. Only the whole day shows whether both exist.
+  const isLateName = (day: string, shown: ListedMovement) => day < reading.from && [...list].some(([other, entry]) => !groups.has(other) && !entry.pending && entry.changed !== "gone" &&
+    latestRows(entry)[0]!.ticker !== shown.rows[0]!.ticker && isReplacement(entry, shown));
   for (const [key, group] of groups) {
     const day = parseLightyearDate(group[0]!.date);
     if (key.trim() === "" || !isStrictDate(day) || !group.some(row => inOverlap(row, first, since))) continue;
@@ -194,7 +201,8 @@ export function withReading(list: MovementList, reading: Reading, since: string,
       continue;
     }
     if (!known || known.pending) {
-      const fresh = { rows, count, sinceReading: sequence, observedOn: observed(), observedBy: reading.undatedUntil };
+      const fresh: ListedMovement = { rows, count, sinceReading: sequence, observedOn: observed(), observedBy: reading.undatedUntil };
+      if (isLateName(day, fresh)) fresh.changed = rows;
       next.set(key, fresh);
       if (!appeared.has(day)) appeared.set(day, []);
       appeared.get(day)!.push(fresh);
@@ -208,6 +216,12 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     // A reappearance must reopen decisions that relied on absence, even if its
     // amounts match the original. It is present but still disputed.
     if (unresolved && known.changed !== "gone" && showsTheSame(known.rows, rows)) continue;
+    // Held although all readings agree: it may have another name. Once its day is read, it counts as new, so it can replace the other one.
+    const wasHeld = Array.isArray(known.changed) && showsTheSame(known.rows, known.changed);
+    if (wasHeld && !unresolved && isLateName(day, known)) {
+      next.set(key, { ...known, rows, count, changed: rows, observedOn: observed(known.observedOn) });
+      continue;
+    }
     // A later settlement can repeat just part of an earlier day. It cannot remove the other payments.
     if (day < reading.from && count < known.count) {
       const earlier = latestRows(known).map(row => factsShown([row]));
@@ -220,7 +234,7 @@ export function withReading(list: MovementList, reading: Reading, since: string,
     const references = [...new Set([...brokerReferences(known), ...referencesOf(rows)])];
     const disputed = unresolved || !showsTheSame(before, rows);
     const until = undatedUntil(known, disputed);
-    next.set(key, { rows: before, count, references, observedOn: observed(known.observedOn), sinceReading: known.changed === "gone" ? sequence : known.sinceReading, ...(disputed ? { changed: rows, undatedUntil: until } : { observedBy: until }) });
+    next.set(key, { rows: before, count, references, observedOn: observed(known.observedOn), sinceReading: known.changed === "gone" || wasHeld ? sequence : known.sinceReading, ...(disputed ? { changed: rows, undatedUntil: until } : { observedBy: until }) });
   }
   for (const [key, entry] of list) {
     const day = dayOf(entry);

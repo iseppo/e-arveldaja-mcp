@@ -693,7 +693,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
               const receiptRates = await incomeRates(upTo, frozen, deps.ecb, dates);
               Object.assign(fxOutcomes, receiptRates);
               const profitLoss = new Set(chart.filter(a => a.account_type_est === "Tulud" || a.account_type_est === "Kulud").map(a => a.id));
-              checked = reconcileClosedPeriod(closed_period, { ...context, banks, profitLoss, receiptRates, blocking: ids,
+              checked = reconcileClosedPeriod(closed_period, { ...context, banks, profitLoss, receiptRates, assets: new Set(chart.filter(a => a.account_type_est === "Varad").map(a => a.id)), blocking: ids,
                 account_digest: activity.evidence.account_digest, activity_sha256: closedActivityDigest(activity, input, as_of),
                 statement: statement.rows, statement_sha256: statement.snapshot.identity.digest_sha256 });
             } catch (error) {
@@ -842,7 +842,7 @@ export function registerLightyearFxRevaluation(server: McpServer, { api, runtime
           const number = state.by === "owner" ? wrapUntrustedOcr(run.journals.find(j => j.id === state.ids[0])?.document_number ?? "") : document_number;
           const shown: Shown = { ...more, status: "already_booked", usd_amount: at.usd_cents / 100, ...(state.ids.length ? { ...(number ? { document_number: number } : {}), journal_id: state.ids[0]! } : {}),
             ...(drafts.length ? { pending_duplicate_journal_ids: drafts.map(draft => draft.journal_id), pending_duplicate_journals: drafts,
-              note: "The valuation is booked, but its journal is a draft. Compare it with the approved valuation, obtain separate approval and recheck with get_journal immediately before confirmation. Do not recreate it." } : { note: run.coverage.answers.length ? "Review and execute the plan to save the answer. No journal will be created." : "The USD is already valued for this date." }) };
+              note: "The valuation is booked, but its journal is a draft. Compare it with the approved valuation, obtain separate approval and recheck with get_journal immediately before confirmation. Do not recreate it." } : { note: run.coverage.answers.length ? "Review and execute the plan to save the answer. No journal will be created." : replay.misvalued.has(key) ? "An entry made by hand values the USD for this date, but at another value than the ECB rate gives. See warnings." : "The USD is already valued for this date." }) };
           return run.coverage.answers.length ? { scope, source, shown, fxOutcomes: run.rates, bound: approvedEvidence(run),
             execute: async () => { await book([], []); return shown; } } : { scope, source, shown };
         }
