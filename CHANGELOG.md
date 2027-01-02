@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- **You can let the assistant look but not change anything.** Set `EARVELDAJA_READ_ONLY=1` in your assistant's MCP settings and restart. The assistant can then look up invoices, journal entries and bank transactions and run reports, but every change to e-arveldaja is refused before it is sent. For example: "Which purchase invoices are still unpaid?" or "Show me the balance sheet for the end of last month." The mode is off unless you turn it on. Thanks to Vadim Genkin for the idea and the code (#70, #71).
+  - Technical: `src/read-only-mode.ts` holds the list of allowed tools; `HttpClient` refuses every non-GET request with code `read_only_mode`. Tools that can write, workflow prompts and credential import are not registered. An unrecognised value stops the server from starting.
+
 ## [0.83.0] - 2027-01-02
 
 - **You decide how share purchase fees are booked.** The fee on a Lightyear purchase goes either into the price of the shares or into expenses. With the micro-enterprise abridged report, where shares are kept at cost, it goes into the price. With a fuller report and listed shares at fair value, it is an expense. Before, it became an expense if nobody said otherwise. Now nothing with a fee is booked until you have answered once, and your answer is remembered. Say for example: "We file the micro-enterprise abridged report, so add purchase fees to the share's price." The note [Purchase fees on shares](docs/share-purchase-fees.md) has an example.

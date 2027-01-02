@@ -2,6 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { TOOL_SURFACE_SETUP_INFO } from "../__fixtures__/tool-surface.js";
+import { clearRuntimeCaches } from "../cache-control.js";
 import { getBaseUrlForServer, type NamedConfig } from "../config.js";
 import type { ToolProfile } from "../tool-profile.js";
 import { createMcpServer } from "./create-server.js";
@@ -28,6 +29,7 @@ async function connect(configs: NamedConfig[], toolProfile: ToolProfile = "full"
 }
 
 afterEach(() => {
+  clearRuntimeCaches();
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
 });
@@ -95,6 +97,33 @@ it("intersects with a guided profile without keeping mixed read/write tools", as
     ]));
     expect(names).not.toContain("get_purchase_invoice");
     expect(names).not.toContain("manage_sale_invoice");
+  } finally {
+    await close();
+  }
+});
+
+it.each(["standard", "full"] as const)("keeps every ledger lookup on the %s profile", async (profile) => {
+  vi.stubEnv("EARVELDAJA_READ_ONLY", "1");
+  const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === "/v1/invoice_info") return Response.json({ invoice_company_name: "Example Company" });
+    if (/\/\d+$/.test(path)) return Response.json({ id: 7, status: "PROJECT", items: [], postings: [] });
+    return Response.json({ items: [], total_pages: 1, current_page: 1 });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const { client, close } = await connect([CONFIG], profile);
+  try {
+    for (const [name, path] of [
+      ["sale_invoice", "sale_invoices"], ["journal", "journals"], ["transaction", "transactions"],
+    ] as const) {
+      const list = await client.callTool({ name: `list_${name}s`, arguments: {} });
+      expect(list.isError, JSON.stringify(list.content)).not.toBe(true);
+      const one = await client.callTool({ name: `get_${name}`, arguments: { id: 7 } });
+      expect(one.isError, JSON.stringify(one.content)).not.toBe(true);
+      expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname))
+        .toEqual(expect.arrayContaining([`/v1/${path}`, `/v1/${path}/7`]));
+    }
+    expect(fetchMock.mock.calls.every(([, init]) => (init?.method ?? "GET") === "GET")).toBe(true);
   } finally {
     await close();
   }
