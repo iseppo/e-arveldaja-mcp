@@ -490,6 +490,69 @@ describe("BaseResource", () => {
       }
     });
 
+    describe("rows that come and go at random during a walk", () => {
+      /** Repeatable random numbers (mulberry32). */
+      const random = (seed: number) => (below: number) => {
+        seed = (seed + 0x6D2B79F5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return Math.floor(((t ^ (t >>> 14)) >>> 0) / 4294967296 * below);
+      };
+
+      it.each([["filtered", { status: "CONFIRMED" }], ["unfiltered", {}]] as const)("misses no row that was there all along: %s list", async (kind, filters) => {
+        const next = random(kind === "filtered" ? 1 : 2);
+        const hidden: string[] = [];
+        for (let walk = 0; walk < 300; walk++) {
+          cache.invalidate();
+          const count = [201, 250, 300, 349, 350, 400][next(6)]!;
+          const afterRead = 1 + next(Math.floor(count / 100) + 2);
+          const inserts = next(2) === 0;
+          const changes = 1 + next(3);
+          const positions = Array.from({ length: changes }, () => next(count - changes));
+          // The known gap: a row of page 1 goes before the last page is read.
+          if (!inserts && afterRead === 1 && positions.some(at => at < 100)) continue;
+          const { resource, rows } = pagedServer(count, afterRead, list => {
+            positions.forEach((at, index) => {
+              if (!inserts) list.splice(at, 1);
+              // A row that starts to match a filter appears at its place; a new one comes last.
+              else list.splice(kind === "filtered" ? at : list.length, 0, { id: 1000 + index, name: "new" });
+            });
+          });
+          const before = [...rows];
+          const ids = new Set((await resource.listAll(filters)).map(row => row.id));
+          const missing = before.filter(row => rows.includes(row) && !ids.has(row.id)).map(row => row.id);
+          if (missing.length) hidden.push(`${count} rows, ${inserts ? "in" : "out"} at ${positions} after read ${afterRead}: ${missing}`);
+        }
+        expect(hidden).toEqual([]);
+      });
+    });
+
+    it.each([
+      [150, [1, 2]], [250, [1, 3, 2, 3]], [350, [1, 4, 3, 2, 4]], [200, [1, 3, 2, 3]], [100, [1, 2, 1]],
+    ])("reads the last page of %i unchanged filtered rows again only when the list has 3 pages or more", async (count, expected) => {
+      const { resource, rows, pages } = pagedServer(count);
+      expect(await resource.listAll({ status: "CONFIRMED" })).toEqual(rows);
+      expect(pages).toEqual(expected);
+    });
+
+    it("does not restart a filtered walk for a row added at the end, and only once when it opens the empty last page", async () => {
+      const append = (rows: Item[]) => { rows.push({ id: 1000, name: "new" }); };
+      const partial = pagedServer(250, 2, append);
+      await partial.resource.listAll({ status: "CONFIRMED" });
+      expect(partial.pages).toEqual([1, 3, 2, 3]);
+      const multiple = pagedServer(200, 2, append);
+      expect(await multiple.resource.listAll({ status: "PROJECT" })).toEqual(multiple.rows);
+      expect(multiple.pages).toEqual([1, 3, 2, 3, 1, 3, 2, 3]);
+    });
+
+    it("also checks an unfiltered list that is not ordered by ID", async () => {
+      const { resource, rows, pages } = pagedServer(349, 3, list => { list.splice(149, 0, { id: 1000, name: "new" }); });
+      rows.reverse();
+      const ids = (await resource.listAll()).map(row => row.id);
+      expect(rows.filter(row => !ids.includes(row.id))).toEqual([]);
+      expect(pages).toHaveLength(10);
+    });
+
     // Live /journals at exactly 3700 rows: pages 1-37 announce 38 pages, page 38
     // is empty and announces total_pages 1.
     it("ends the walk on the empty announced last page the API serves at an exact page-size multiple", async () => {

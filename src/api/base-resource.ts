@@ -43,6 +43,8 @@ interface StitchedList<T> { items: T[]; pages: number }
 
 const rowIds = (rows: readonly unknown[]) => rows.map(row => (row as { id?: unknown }).id);
 
+const isOrderedById = (rows: readonly unknown[]) => rowIds(rows).every((id, index, ids) => index === 0 || Number(ids[index - 1]) < Number(id));
+
 /**
  * The document `read` returns, or undefined when the record has none: a 404, the live
  * API's 409 "No file found." (only that exact message) or an empty file body.
@@ -347,9 +349,13 @@ export class BaseResource<T> {
    * Reads page 1, then the last page down to page 2. A row deleted elsewhere during the walk moves
    * the later ones up a place. Read upwards, the first row of the next page would be missed without a
    * trace; read downwards, a row that moves into a page still to be read has been read already, and the
-   * repeated ID restarts the walk. Only a row of page 1 deleted before the last page is read goes
-   * unnoticed. Page 1 is read again at the end, which shows that too, for a report's base and after
-   * the empty last page of a list with a multiple of 100 rows, which has no row that could repeat.
+   * repeated ID restarts the walk. What no repeat shows, at most one more read at the end does:
+   * - a list that can gain a row in the middle (a filter it starts to match; or not ordered by ID), 3 pages
+   *   or more: the last page again. Its first row changes when a row entered or left before it.
+   * - a report's base, or an empty last page (a multiple of 100 rows; it has no row to repeat): page 1 again.
+   * An unfiltered list ordered by ID only gains rows at its end, which hides none.
+   * Known gaps, accepted to save requests: a row of page 1 deleted before the last page is read
+   * when page 1 is not read again, and a row entering and another leaving that cancel out on the page read again.
    */
   private async walkPages(
     params: Omit<ListParams, "page">, maxPages: number, maxItems: number,
@@ -398,10 +404,14 @@ export class BaseResource<T> {
       for (const response of [...observed].sort((a, b) => a.current_page - b.current_page)) {
         appendPage(response, totalPages, seenIds, allItems, observed[0]!.total_items);
       }
-      if (totalPages > 1 && observed[1]!.items.length === 0) {
+      const base = forBase && canKeepListBase(this.basePath, totalPages);
+      if (!base && totalPages > 2 && (Object.values(params).some(value => value !== undefined) || !isOrderedById(allItems))) {
+        const lastNow = validatePage<T>(await this.client.get(this.basePath, { ...params, page: totalPages }), totalPages, totalPages);
+        if (rowIds(lastNow.items)[0] !== rowIds(observed[1]!.items)[0]) throw new UnstablePageError(totalPages, "its first row changed during the walk");
+      } else if (totalPages > 1 && observed[1]!.items.length === 0) {
         await verifyPageReset(observed.slice(0, 1), totalPages, page => this.client.get(this.basePath, { ...params, page }), deadline);
         provenBase = forBase;
-      } else if (forBase && canKeepListBase(this.basePath, totalPages)) {
+      } else if (base) {
         const firstNow = await this.readPageIds(1);
         provenBase = firstNow !== undefined;
         if (firstNow && !isDeepStrictEqual(firstNow, rowIds(observed[0]!.items))) throw new UnstablePageError(1, "its rows changed during the walk");
