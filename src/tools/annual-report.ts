@@ -529,6 +529,7 @@ function buildCalculatedResultWarnings(
   period: FinancialPeriod,
   ids: CloseAccounts,
   netProfit: number,
+  misplaced: Journal[] = [],
 ): string[] {
   const { from, to } = period;
   const warnings: string[] = [];
@@ -536,7 +537,7 @@ function buildCalculatedResultWarnings(
   const outside = allJournals.filter((journal) =>
     !journal.is_deleted && journal.registered &&
     journal.effective_date >= from && journal.effective_date <= to &&
-    !resultEntries.includes(journal) && !isCloseResultEntry(journal, year, ids, to),
+    !resultEntries.includes(journal) && !misplaced.includes(journal) && !isCloseResultEntry(journal, year, ids, to),
   );
   const outsideAmount = roundMoney(-netCredit(outside, ids.calculatedResult));
   if (Math.abs(outsideAmount) >= 0.01) {
@@ -812,8 +813,14 @@ async function analyzeYearEndClose(
   // A YEC-RESULT-YYYY moved to another day is still this year's entry 1
   // (measured against 2970 like the others), but never a correct one.
   const numberedOrOnDate = [...resolveResultEntries(allJournals, year, period, ids, netProfit, existing), ...existing.misdatedResult];
-  const misplacedResult = numberedOrOnDate.length > 0 ? []
-    : findMisplacedResultEntries(allJournals, year, period, nextPeriodEnd, ids, netProfit, openProfitAndLoss);
+  const titledPeriods = nativeClosePeriods(allJournals, ids);
+  const closesOtherPeriod = (journal: Journal) => {
+    const named = titledPeriods.filter((entry) => entry.journal_id === journal.id);
+    return named.length > 0 && named.every((entry) => entry.to !== to);
+  };
+  const equityAccounts = new Set(accounts.filter((account) => account.account_type_est === "Omakapital").map((account) => account.id));
+  const misplacedResult = numberedOrOnDate.length > 0 ? [] : findMisplacedResultEntries(
+    allJournals.filter((journal) => !closesOtherPeriod(journal)), year, period, nextPeriodEnd, ids.calculatedResult, equityAccounts, netProfit, openProfitAndLoss);
   const resultJournals = [...numberedOrOnDate, ...misplacedResult];
   const resultEntryBooked = resultJournals.length > 0;
   const bookedResult = netCredit(resultJournals, ids.currentYearProfit);
@@ -830,10 +837,12 @@ async function analyzeYearEndClose(
     warnings.push(`${reason} Re-date it to ${to} (or delete it) and run prepare_year_end_close again.`);
   }
   for (const journal of misplacedResult) {
-    const reason = `Journal ${journal.id} dated ${journal.effective_date} already moves ${netCredit([journal], ids.currentYearProfit)} EUR from ${ids.calculatedResult} to ${ids.currentYearProfit}. ` +
-      `It may be the ${year} result entry, so no second one is proposed.`;
+    const targets = [...new Set((journal.postings ?? []).filter((posting) => !posting.is_deleted && posting.accounts_id !== ids.calculatedResult).map((posting) => posting.accounts_id))];
+    const reason = `Journal ${journal.id} dated ${journal.effective_date} already moves ${netDebit([journal], ids.calculatedResult)} EUR from ${ids.calculatedResult} to ${targets.join(", ")}. ` +
+      `It may be the ${year} result entry (the ${year} result is ${netProfit} EUR), so no second one is proposed.`;
     blockedEntries.push({ document_number: yearEndResultDocumentNumber(year), reason, resolution: "correct_result_entry" });
-    warnings.push(`${reason} Check which year it closes. If it is the ${year} entry, re-date it to ${to}; then run prepare_year_end_close again.`);
+    warnings.push(`${reason} Check which year it closes. If it is the ${year} entry, correct it to ${ids.calculatedResult} ↔ ${ids.currentYearProfit} for the ${year} result, dated ${to}. ` +
+      `If it closes another year, give it the document number YEC-RESULT-<year> of that year. Then run prepare_year_end_close again.`);
   }
   // What entry A put (or will put) on 2970 is what entry B must move on.
   const expectedTransfer = resultEntryBooked ? bookedResult : netProfit;
@@ -967,7 +976,9 @@ async function analyzeYearEndClose(
     if (staleBlocker >= 0) blockedEntries.splice(staleBlocker, 1);
     blockedEntries.push({
       document_number: transferDocumentNumber,
-      reason: `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) books ${bookedResult} EUR to ` +
+      reason: misplacedResult.length > 0
+        ? `Journal(s) ${misplacedResult.map((journal) => journal.id).join(", ")} may already be the ${year} result entry; settle that first.`
+        : `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) books ${bookedResult} EUR to ` +
         `${ids.currentYearProfit}, but the ${year} result is ${netProfit} EUR` +
         (malformedResultJournals.length > 0
           ? `, and journal(s) ${malformedResultJournals.map((journal) => journal.id).join(", ")} do not post only ${ids.calculatedResult} ↔ ${ids.currentYearProfit}.`
@@ -1044,7 +1055,7 @@ async function analyzeYearEndClose(
   } else if (closeStatus === "nothing_to_close") {
     warnings.push(`The ${year} result is zero; no year-end closing entries are needed.`);
   }
-  if (resultEntryMismatch && resultAmountOrShapeWrong) {
+  if (resultEntryMismatch && resultAmountOrShapeWrong && misplacedResult.length === 0) {
     const expectedSide = netProfit >= 0 ? `D ${ids.calculatedResult} / K ${ids.currentYearProfit}` : `D ${ids.currentYearProfit} / K ${ids.calculatedResult}`;
     warnings.push(
       `The ${year} result entry (journal ${resultJournals.map((journal) => journal.id).join(", ")}) moves ${bookedResult} EUR to ` +
@@ -1056,7 +1067,7 @@ async function analyzeYearEndClose(
       `It is not treated as the close: correct it before ${transferDocumentNumber} is booked.`,
     );
   }
-  warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, ids, netProfit));
+  warnings.push(...buildCalculatedResultWarnings(accounts, allJournals, year, period, ids, netProfit, misplacedResult));
   if (Math.abs(priorYearResidual) >= 0.01) {
     warnings.push(
       `${chartLabel(accounts, ids.currentYearProfit, "Aruandeaasta kasum")} (${ids.currentYearProfit}: ${currentYearProfitBalance} EUR) + unclosed result (sulgemata tulem) (${openProfitAndLoss} EUR) at ${to} ` +

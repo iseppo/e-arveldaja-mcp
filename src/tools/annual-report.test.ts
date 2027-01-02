@@ -2116,12 +2116,55 @@ describe("RIK year-end close (Äriühingu majandusaasta lõpetamiskanded e-arvel
       expect(payload.execution_status.can_execute).toBe(false);
     });
 
+  const nextYearEntry = (id: number, amount: number, overrides: Partial<Journal> = {}) => makeJournal("2026-01-05", [
+    makePosting(9000, "D", amount), makePosting(2970, "C", amount),
+  ], { id, document_number: `MAN-${id}`, ...overrides });
+
+  it.each([["another amount", [49]], ["two parts", [20, 30]]] as const)(
+    "never proposes the result twice beside next-year entries of %s", async (_, amounts) => {
+      const payload = await prepare([...profitYear(), ...amounts.map((amount, index) => nextYearEntry(3230 + index, amount))]);
+      expect(docNumbers(payload)).toEqual([]);
+      expect(payload.close_status.result_entry).toBe("mismatch");
+      expect(payload.warnings.join(" ")).toContain("YEC-RESULT-<year>");
+      expect(payload.execution_status.can_execute).toBe(false);
+    });
+
+  it("is not held by next-year entries that belong to another year", async () => {
+    const both = ["YEC-RESULT-2025", "YEC-RETAINED-2025"];
+    const earlier = makeJournal("2024-06-01", [makePosting(1020, "D", 30), makePosting(3100, "C", 30)], { id: 3240 });
+    expect(docNumbers(await prepare([earlier, ...profitYear(), nextYearEntry(3241, 30)]))).toEqual(both);
+    expect(docNumbers(await prepare([earlier, ...profitYear(), nextYearEntry(3241, 30), nextYearEntry(3242, 49)]))).toEqual([]);
+    const title = "Aruandeperioodi tulemuse kinnitamine (periood: 01.01.2026-31.12.2026)";
+    for (const own of [
+      nextYearEntry(3243, 70, { effective_date: "2026-12-31", operation_type: "YEAR_CLOSING", title }),
+      nextYearEntry(3244, 70, { effective_date: "2026-12-30", title }),
+      nextYearEntry(3245, 70, { document_number: "YEC-RESULT-2026" }),
+    ]) expect(docNumbers(await prepare([...profitYear(), own]))).toEqual(both);
+    const reversal = makeJournal("2026-01-06", [makePosting(2970, "D", 49), makePosting(9000, "C", 49)], { id: 3247 });
+    expect(docNumbers(await prepare([...profitYear(), nextYearEntry(3246, 49), reversal]))).toEqual(both);
+  });
+
+  it.each(["2025-12-31", "2026-01-01"])("proposes no second result beside a one-step close of 9000 into retained earnings dated %s", async (date) => {
+    const oneStep = makeJournal(date, [makePosting(9000, "D", 50), makePosting(2960, "C", 45), makePosting(2940, "C", 5)], { id: 3250 });
+    const payload = await prepare([...profitYear(), oneStep]);
+    expect(docNumbers(payload)).toEqual([]);
+    expect(payload.blocked_entries[0].reason).toContain("Journal 3250");
+    expect(payload.blocked_entries[0].reason).toContain("50 EUR");
+    expect(payload.execution_status.can_execute).toBe(false);
+  });
+
+  it("gives one instruction for a misplaced result entry", async () => {
+    const payload = await prepare([...profitYear(), handResult({ id: 3260, effective_date: "2025-12-30" })]);
+    expect(payload.warnings.join(" ")).toContain("Check which year it closes");
+    expect(payload.warnings.join(" ")).not.toContain("move those postings to the correct revenue/expense accounts");
+  });
+
   it("accepts a chart whose current-year profit account has a standard reserve number", async () => {
     const equity = { balance_type: "C", account_type_est: "Omakapital", account_type_eng: "Equity" } as const;
-    const payload = parseMcpResponse((await setupTool("prepare_year_end_close", { journals: profitYear(), extraAccounts: [
+    const payload = parseToolPayload<{ error?: string; accounts: { current_year_profit: number }; execution_status: { can_execute: boolean } }>((await setupTool("prepare_year_end_close", { journals: profitYear(), extraAccounts: [
       makeAccount({ id: 2940, ...equity, name_est: "Aruandeaasta kasum", name_eng: "Current year profit" }),
       makeAccount({ id: 2970, ...equity, name_est: "Muu omakapital", name_eng: "Other equity" }),
-    ] })({ year: 2025, ...FALLBACK })).content[0]!.text) as Record<string, any>;
+    ] })({ year: 2025, ...FALLBACK })).content[0]!.text);
     expect(payload.error).toBeUndefined();
     expect(payload.accounts.current_year_profit).toBe(2940);
     expect(payload.execution_status.can_execute).toBe(true);
