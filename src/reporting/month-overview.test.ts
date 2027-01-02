@@ -246,6 +246,20 @@ describe("month_overview with partial data", () => {
     const o = await overviewOf(b);
     expect(listed(o.overdue.receivables, inv.id)).toMatchObject({ open: 120, settled_later: "credit_note" });
   });
+  it.each([["no link", { items: [] }], ["another payer", { clients_id: 33, items: [] }], ["a dollar row", { cl_currencies_id: "USD" }]] as const)(
+    "does not call a paid invoice open when its later payment has %s", async (_, change) => {
+      const b = serviceCompany();
+      const inv = b.sale(LAST + "-01", 100, 12);
+      Object.assign(b.pay("2022-12-05", inv), change);
+      inv.transactions = [];
+      const o = await overviewOf(b);
+      expect(listed(o.overdue.receivables, inv.id)).toMatchObject({ open: 120, settled_later: "unknown" });
+    });
+  it("leaves an unpaid overdue invoice without a settlement", async () => {
+    const b = serviceCompany();
+    const inv = b.sale(LAST + "-01", 100, 12, { payment_status: "" as SaleInvoice["payment_status"] });
+    expect(listed((await overviewOf(b)).overdue.receivables, inv.id)).not.toHaveProperty("settled_later");
+  });
   it("shows a purchase draft as an open question and not as a cost", async () => {
     const full = await overviewOf(serviceCompany());
     await close!();
@@ -872,6 +886,14 @@ describe("cash and operating figures", () => {
         expect(cash.flow).toMatchObject({ own_transfers: Math.min(into, from), money_in: r2(Math.max(0, into - from)), money_out: r2(Math.max(0, from - into)) });
         expect(cash).not.toHaveProperty("mixed");
       });
+    it.each([["gain", 92.5, 93.41, "C"], ["loss", 92.41, 93.5, "D"]] as const)("keeps an own transfer with a fee and an exchange %s", async (_, into, from, side) => {
+      const cash = await flowOf(b => [b.d(1010, into), b.c(1020, from), b.d(5900, 1), side === "D" ? b.d(8500, 0.09) : b.c(8500, 0.09)]);
+      expect(cash).not.toHaveProperty("mixed");
+      expect(cash.flow).toMatchObject({ money_in: 0, money_out: r2(from - into), own_transfers: into });
+    });
+    it("still asks when a real receipt carries an exchange gain", async () => {
+      expect(await flowOf(b => [b.d(1010, 100), b.c(3100, 99), b.c(8500, 1), b.d(5200, 20), b.c(1020, 20)])).toMatchObject({ mixed: { count: 1, amount: 20 } });
+    });
     it("asks about an entry that may be either", async () => {
       const postings = (b: B) => [b.d(1010, 500), b.c(3100, 500), b.d(5200, 100), b.c(1020, 100)];
       expect(await flowOf(postings)).toMatchObject({ mixed: { count: 1, amount: 100 }, flow: { money_in: 500, money_out: 100, own_transfers: 0 } });

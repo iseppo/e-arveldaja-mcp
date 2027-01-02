@@ -493,11 +493,13 @@ export function reconstructInvoices<T extends Invoice>(books: Books | undefined,
       if (changes.closing > 0 && changes.closing > bridge(entries.filter(e => e.kind === "invoices"), from, end).closing) {
         p.gaps.add("refund_exceeds_payments");
       }
-      const conflict = isUnpaidPaymentStatus(inv.payment_status) && outstanding <= 0 &&
+      // A write-off brings no payment, so it does not change the payment status.
+      const writtenOff = outstanding === 0 && bridge(entries.filter(e => e.kind !== "write_offs"), from, today).closing > 0;
+      const conflict = !writtenOff && isUnpaidPaymentStatus(inv.payment_status) && outstanding <= 0 &&
         entries.some(e => e.kind === "invoices" && e.amount > 0) && entries.some(e => e.amount < 0);
-      const laterPartialConflict = inv.payment_status === "PARTIALLY_PAID" && outstanding === 0 && changes.closing > 0;
+      const laterPartialConflict = !writtenOff && inv.payment_status === "PARTIALLY_PAID" && outstanding === 0 && changes.closing > 0;
       if (inv.payment_status === "PAID" && outstanding !== 0 ||
-        inv.payment_status === "PARTIALLY_PAID" && !laterPartialConflict && (outstanding <= 0 || !entries.some(e => e.amount < 0))) {
+        inv.payment_status === "PARTIALLY_PAID" && !laterPartialConflict && !writtenOff && (outstanding <= 0 || !entries.some(e => e.amount < 0))) {
         const account = accountOf.get(id);
         const laterGap = subsequentPaymentGaps.has(id) ||
           (outstanding < 0 && (changes.closing > 0 || (changes.closing === 0 && inv.payment_status === "PAID"))) ||

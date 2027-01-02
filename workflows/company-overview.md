@@ -15,7 +15,7 @@ When the user asks for a monthly or management overview, call `run_accounting_re
 - Name the month and the comparison months. For `provisional` say what is open. For `partial` give `known_part` as the verified part only, never as the total. `face_value` is whole invoices, including what is already paid: never call it verified or the open balance.
 - If `profit.unclassified` is returned, say that this amount is in the net result but not in the operating result, and name the accounts to review.
 - An empty unusual-cost list means no account exceeded the limit in `rule`, not that there were no unusual costs.
-- An overdue invoice with `settled_later` was overdue at month-end and is no longer open. Say how: only `payment` means that it was paid, `credit_note` that it was credited, `offset` that it was set off. Do not suggest a reminder for it.
+- An overdue invoice with `settled_later` was overdue at month-end and is no longer open. Say how: only `payment` means that it was paid, `credit_note` that it was credited, `offset` that it was set off. For `unknown` say that e-arveldaja shows it as settled, but how is not confirmed. Do not suggest a reminder for it.
 - In Estonian say "kirjendama" for booking and use plain words instead of field names.
 <!-- E_ARVELDAJA_FEATURE_END:month-overview -->
 

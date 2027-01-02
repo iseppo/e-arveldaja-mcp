@@ -1,6 +1,7 @@
 import { EurValuationError, listAccountDimensionPostings, verifiedPostingEurAmount } from "../account-postings.js";
 import { positiveEurAmount } from "../banking/eur-amount-proof.js";
 import { englishName } from "../account-names.js";
+import { resolveFxAccount } from "../account-resolution.js";
 import { payrollLiabilityCandidates, resolvePayrollLiability, salaryPaymentEvidence } from "../banking/salary-payment.js";
 import { bankTransactionDirection } from "../bank-transaction-direction.js";
 import { addUtcDays, getMonthLastDay } from "../date-utils.js";
@@ -127,8 +128,9 @@ interface CashFlow { opening: number; closing: number; accounts: number[]; note?
   mixed?: { count: number; amount: number } }
 
 /** Own transfers of one entry, in cents. At least what its other accounts cannot explain, at most what
- * can move between different cash accounts. Equal in an ordinary transfer, also with a fee. */
-function ownTransfer(j: Journal, cashRows: readonly { place: string; debit: boolean; cents: number }[], cash: ReadonlySet<number>) {
+ * can move between different cash accounts. Equal in an ordinary transfer, also with a fee. An exchange
+ * difference alone on its side explains nothing: it is no money from or to anybody. */
+function ownTransfer(j: Journal, cashRows: readonly { place: string; debit: boolean; cents: number }[], cash: ReadonlySet<number>, fxAccount: number) {
   const places = new Map<string, number>();
   const side = { D: 0, C: 0 }, other = { D: 0, C: 0 };
   for (const row of cashRows) {
@@ -137,11 +139,13 @@ function ownTransfer(j: Journal, cashRows: readonly { place: string; debit: bool
   }
   const both = Math.min(side.D, side.C);
   if (!both) return { own: 0, unsure: 0 };
+  const outside = { D: false, C: false };
   for (const p of j.postings) {
     if (p.is_deleted || cash.has(p.accounts_id) || (p.type !== "D" && p.type !== "C")) continue;
     other[p.type] += toCents(verifiedPostingEurAmount(p, j));
+    if (p.accounts_id !== fxAccount) outside[p.type] = true;
   }
-  const own = Math.min(both, Math.max(0, side.D - other.C, side.C - other.D));
+  const own = Math.min(both, Math.max(0, side.D - (outside.C ? other.C : 0), side.C - (outside.D ? other.D : 0)));
   return { own, unsure: Math.max(0, Math.min(both, side.D + side.C - Math.max(...places.values())) - own) };
 }
 
@@ -167,6 +171,7 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
     // An entry reversed in the same month moved no money.
     const moved = withoutReversals(all);
     const mixed = { count: 0, amount: 0 };
+    const fxAccount = resolveFxAccount(books.accounts);
     const openingEntry = dated.some(isOpeningBalanceJournal), entries = dated.filter(j => !isOpeningBalanceJournal(j)).length;
     for (const j of new Set(moved.map(p => p.j))) {
       const postings = moved.filter(p => p.j === j);
@@ -181,7 +186,7 @@ export async function monthCash(api: ApiContext, books: Books, month: string): P
         sums.revaluation += debit - credit;
         continue;
       }
-      const { own, unsure } = ownTransfer(j, postings, cash);
+      const { own, unsure } = ownTransfer(j, postings, cash, fxAccount);
       if (unsure) {
         mixed.count++;
         mixed.amount += unsure;
@@ -345,9 +350,12 @@ function costEntries(books: Books, source: Scan["source"] | undefined, payrollOf
 }
 
 const SETTLED_BY: Record<string, "payment" | "credit_note" | "offset" | "write_off"> = { payments: "payment", credits: "credit_note", settlements: "offset", write_offs: "write_off" };
-/** How an invoice open at month-end was settled since, from its later entries. Only a payment brought money. */
-function settledLater(row: { closing: number; subsequent: { kind: string; amount: number }[] } | undefined) {
-  if (!row?.subsequent.length || row.subsequent.reduce((cents, m) => cents + toCents(m.amount), toCents(row.closing) as number) > 0) return {};
+/** How an invoice open at month-end was settled since, from its later entries. Only a payment brought money.
+ * "unknown": e-arveldaja calls it paid, but no later entry could be linked to it. */
+function settledLater(row: { closing: number; subsequent: { kind: string; amount: number }[] } | undefined, status: string | null | undefined) {
+  if (!row?.subsequent.length || row.subsequent.reduce((cents, m) => cents + toCents(m.amount), toCents(row.closing) as number) > 0) {
+    return status === "PAID" ? { settled_later: "unknown" as const } : {};
+  }
   const kinds = new Set(row.subsequent.filter(m => m.amount < 0).map(m => m.kind));
   return { settled_later: kinds.size === 1 ? SETTLED_BY[[...kinds][0]!] ?? "other" as const : "several" as const };
 }
@@ -391,7 +399,7 @@ function overdueSide(loaded: Scan | undefined, sales: boolean, enableSales: bool
     ...(reasons.length > 0 && { reason: reasons.join(" ") }),
     largest: list.items.filter(row => !row.excluded_from_eur_totals).sort((a, b) => b.gross - a.gross || a.id - b.id).slice(0, LARGEST_OVERDUE).map(row => ({
       invoice_id: row.id, ...(row.client && !isPayee(current.get(row.id)?.clients_id, row.client) && { who: row.client }), ...(!side && row.payment_status === "PARTIALLY_PAID" ? { face_value: row.gross } : { open: row.gross }), due_date: row.due_date, days_overdue: row.days_overdue!,
-      ...settledLater(rowOf.get(row.id)),
+      ...settledLater(rowOf.get(row.id), current.get(row.id)?.payment_status),
     })),
   };
 }

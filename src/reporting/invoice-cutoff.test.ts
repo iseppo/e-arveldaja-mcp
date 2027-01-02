@@ -274,6 +274,30 @@ describe("dated invoice control ledger", () => {
     data.journals.splice(2);
     expect(reconstructInvoices(data, [unpaid], true, end, undefined, today)!.summary).toMatchObject({ total_open: 700, status_conflicts: 0 });
   });
+  it.each([["", 0], [null, 0], ["", 300], [null, 300], ["NOT_PAID", 0], ["PARTIALLY_PAID", 300]] as const)(
+    "has no conflict when a write-off explains the zero (status %j, %i paid)", (status, paid) => {
+      const check = (writtenOff: string, asOf: string) => {
+        const data = books();
+        data.transactions.splice(paid ? 1 : 0);
+        data.journals.splice(paid ? 2 : 1);
+        data.journals.push(entry(103, 5100, ar, 1000 - paid, "SALE_INVOICE_HOPELESS", 1, writtenOff));
+        return reconstructInvoices(data, [sale(1, { payment_status: status as SaleInvoice["payment_status"] })], true, asOf, undefined, today)!;
+      };
+      for (const report of [check(date, end), check(later, today)]) {
+        expect(report.summary).toMatchObject({ total_open: 0, status_conflicts: 0, unresolved_partners: 0 });
+        expect(report.summary).not.toHaveProperty("subsequent_status_conflicts");
+      }
+      const before = check(later, end).summary;
+      expect(before).toMatchObject({ total_open: 1000 - paid, unresolved_partners: 0 });
+      expect(before).not.toHaveProperty("subsequent_status_conflicts");
+    });
+  it("keeps the conflict when payments alone settled the invoice before a write-off", () => {
+    const data = books();
+    data.transactions[1].date = data.journals[2].effective_date = end;
+    data.journals.push(entry(103, 5100, ar, 20, "SALE_INVOICE_HOPELESS", 1, later));
+    expect(reconstructInvoices(data, [sale(1, { payment_status: "" as SaleInvoice["payment_status"] })], true, end, undefined, today)!.summary)
+      .toMatchObject({ status_conflicts: 1 });
+  });
   it("calls an invoice reduced only by a credit note partially paid, as e-arveldaja does", () => {
     const input = books();
     input.transactions.splice(0);
