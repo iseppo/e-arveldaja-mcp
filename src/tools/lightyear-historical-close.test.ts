@@ -56,6 +56,14 @@ const journal = (amount: number) => ({
 const setup = (balance = 109) => tool("revaluation", start("fifo", null, [journal(balance)]));
 
 describe("Lightyear historical close for the first opening", () => {
+  it.each([[1550, 0], [1560, 1]])("lists an old purchase whose shares are not on a recognised investment account (%i)", async (account, count) => {
+    const day = "2026-03-06", env = tool("revaluation", start("fifo", null, [{ ...hand(9001, "2026-03-01", posting(1120, 200), posting(1020, -200, 71)), operation_type: "TRANSACTION" as const },
+      { ...hand(9002, day, posting(1120, -100), posting(account, 100)), title: "Lightyear Buy: 1.000000 SAP", document_number: "OR-ABCDEFGHI1" }]));
+    const { payload } = await env.run({ ...opening(), ...activity([twinDeposit("2026-03-01T10:00:00Z", 200), twinOrder(day + "T10:00:00Z", "Buy", "SAP", 1, 100)]), expected_usd_holding: 0, historical_close: undefined });
+    expect(payload, JSON.stringify(payload)).toMatchObject({ status: "would_store_opening", not_booked_count: count });
+    expect(String(payload.note).includes("not recognised as investments")).toBe(count > 0);
+  });
+
   it.each([99, 100])("checks repeated orders and FIFO with an initial deposit of €%i", async deposit => {
     const env = setup(deposit + 10), isin = "DE0007164600";
     const trades = [2.01, 2.05].map((price, i) => {

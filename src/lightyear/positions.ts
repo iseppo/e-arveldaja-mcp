@@ -180,7 +180,9 @@ export function replayPositions(input: PositionInput): Positions {
     if (seconds.get(isin + trade.datetime)! > 1) { stop("Two orders in one security have the same second. Book them by hand, identify them with own_entries and confirm the ordered lots with cost_basis after that day."); continue; }
     if (isBuy) {
       const debit = input.debitOf(trade), fee = input.exchangeFeeOf?.(trade) ?? 0;
-      if (!debit || debit <= 0 || typeof fee === "string") { stop(typeof fee === "string" ? fee : "Check the purchase amount."); continue; }
+      if (!debit || debit <= 0) { stop("Check the purchase amount."); continue; }
+      // Its own entry does not have that fee. Only what the shares cost later depends on it.
+      if (typeof fee === "string") { block(fee); continue; }
       const cents = debit + fee;
       add({ isin, reference, acquired_on: trade.date, quantity: quantityOf(row), carrying_cents: cents });
       costs.set(reference, { ok: true, basis: { ...source, quantity: decimal(units(quantityOf(row))), carrying_cents: cents, allocations: [] } });
