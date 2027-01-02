@@ -17,7 +17,11 @@ describe("annual quantitative screen", () => {
 
   it("keeps equality inside category limits, applies the repeated excess check and permits a higher form", () => {
     expect(screen(450000)).toMatchObject({ minimum_screen: "micro", activity_report: "micro_exemption" });
-    expect(screen(450000, { selected: "small" })).toMatchObject({ minimum_screen: "micro", activity_report: "required" });
+    // RPS § 14 lg 1¹: "Mikroettevõtja ... võib koostada majandusaasta aruande, mis koosneb üksnes raamatupidamise aastaaruandest".
+    // The micro-enterprise stays exempt when it chooses a longer report; a small one is not.
+    expect(screen(450000, { selected: "small" })).toMatchObject({ minimum_screen: "micro", activity_report: "micro_exemption" });
+    expect(screen(450000, { selected: "small", net_assets_compliant: false }).activity_report).toBe("required");
+    expect(screen(450000.01, { selected: "small", annual_income: 900000.01 })).toMatchObject({ minimum_screen: "small", activity_report: "required" });
     expect(screen(450000, { net_assets_compliant: false }).activity_report).toBe("required");
     expect(screen(450000, { first_year:false, previous_category:"small" })).toMatchObject({
       quantitative_category:"micro", minimum_screen:null, activity_report:"check_separately" });

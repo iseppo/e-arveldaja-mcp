@@ -1,4 +1,4 @@
-import { categoryRuleText, type CategoryRuleState } from "../estonian-tax-rules-annual-notes.js";
+import { categoryRuleText, managementReportExempt, type CategoryRuleState } from "../estonian-tax-rules-annual-notes.js";
 import type { WorksheetInput } from "./annual-worksheet-input.js";
 
 // RPS §3, §14 and AudS §§91–92. Quantitative screen only, for the supported
@@ -75,7 +75,7 @@ export function screenProfile(p: Profile, assets: number, from: string, to: stri
   const assurance = !auditNumbers ? "check_separately" : exceeds(limits.audit) ? "audit_threshold" :
     exceeds(limits.review) ? "review_threshold" : assetsUnconfirmed ? "check_separately" : "below_general_thresholds";
   if (!auditNumbers) attention.push("Kontrolli AudS-i aluseks olevat müügitulu või tulu, keskmist töötajate arvu ja erandeid.");
-  const activity = !formatOK ? "check_separately" : p.selected !== "micro" || p.net_assets_compliant === false
+  const activity = !formatOK ? "check_separately" : !managementReportExempt(applicable) || p.net_assets_compliant === false
     ? "required" : p.net_assets_compliant === true ? "micro_exemption" : "confirm_net_assets";
   return { quantitative_category: candidate, minimum_screen: applicable, selected: p.selected ?? null,
     inputs: { ...p, total_assets: assets }, assurance, activity_report: activity, attention,

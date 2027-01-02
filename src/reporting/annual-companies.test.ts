@@ -223,7 +223,8 @@ describe("annual acceptance with approved comparatives", () => {
     const result = await c.run({ notes: [{ topic: "employees", answer: "Kaks töötajat", evidence: "Palgaarvestus" }],
       preparation: { ...c.identity, balances: [{ account_id: 1640, closing_eur: 3100, evidence: "Inventuurileht" }] } });
     compare(result);
-    expect(result.category).toMatchObject({ activity_report: "required", inputs: { average_employees: 2 } });
+    // RPS § 14 lg 1¹ exempts the micro-enterprise itself, also when it files the small company's report.
+    expect(result.category).toMatchObject({ activity_report: "micro_exemption", inputs: { average_employees: 2 } });
     expect(result.preparation.missing.notes).not.toContain("employees");
     expect(result.preparation.missing.notes).toContain("inventory");
     expect(result.preparation.priority_notes).toEqual(expect.arrayContaining([

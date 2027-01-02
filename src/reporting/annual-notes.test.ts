@@ -208,13 +208,13 @@ describe("annual report parts and notes", () => {
     expect(part(low, "Tegevusaruanne")).toMatchObject({ level: "check", note_et: expect.stringMatching(/kava lisas.*RIK-i juhend nõuab/) });
     expect(row(at(5000, { net_assets_compliant: false }), "net_assets")).toMatchObject({ seen_in_books: true });
     expect(row(sheet({ selected: "micro" }, { balances: { 2900: 0 } }), "net_assets")).toMatchObject({ seen_in_books: "not_visible_in_books" });
-    expect(part(sheet({ selected: "small" }, { equity: 0 }), "Tegevusaruanne")?.note_et).toContain("Netovara on liiga väike");
+    expect(part(sheet({ selected: "small" }, { equity: 0 }), "Tegevusaruanne")).toMatchObject({ level: "check", note_et: expect.stringContaining("Netovara on liiga väike") });
   });
 
   it("asks for a management report by the company's own category, not by the chosen report", () => {
     // RPS § 14 lg 1¹ frees the micro-enterprise itself, also when it chooses a longer report.
     for (const selected of ["small", "medium"])
-      expect(part(sheet({ selected }), "Tegevusaruanne")).toMatchObject({ level: "check", rule: "RPS § 14 lg 1¹", note_et: expect.stringContaining("Mikroettevõtja") });
+      expect(part(sheet({ selected }), "Tegevusaruanne")).toMatchObject({ level: "not_on_compulsory_list", rule: "RPS § 14 lg 1¹", note_et: expect.stringMatching(/Mikroettevõtja.*oma osi/) });
     const small = part(sheet({ selected: "small", annual_income: 1_000_000 }, { assets: 500_000, revenue: 1_000_000 }), "Tegevusaruanne");
     // RPS § 24 lg 10 and 11 apply whether or not the books prove them.
     expect(small).toMatchObject({ level: "required", note_et: expect.stringMatching(/§ 24 lg 10.*oma osi.*§ 24 lg 11/) });

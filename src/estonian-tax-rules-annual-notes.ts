@@ -147,6 +147,10 @@ interface PartFacts { selected?: string; revenue: boolean; lowNetAssets: boolean
   to: string;
   /** Category after the two-year rule, null while it is not confirmed. */
   category: string | null }
+/** RPS § 14 lg 1¹: "Mikroettevõtja, kes lähtub ... Eesti finantsaruandluse standardist, võib koostada majandusaasta aruande,
+ * mis koosneb üksnes raamatupidamise aastaaruandest". The exemption follows the company, not the report it chooses.
+ * Null while the category is not confirmed. */
+export const managementReportExempt = (category: string | null) => category === null ? null : category === "micro";
 const LAST_SHAREHOLDER_LIST_DAY = "2027-03-14";
 export function reportParts(type: ReportType, f: PartFacts) {
   const part = (part_et: string, level: NoteLevel, rule: string, note_et?: string, seen?: boolean) => ({ part_et, level, rule,
@@ -157,15 +161,14 @@ export function reportParts(type: ReportType, f: PartFacts) {
   // RPS § 24 lg 10 ("omakapital ... ei vasta äriseadustikus kehtestatud nõuetele") and lg 11 (own shares acquired or taken as security).
   const topics = (f.lowNetAssets ? "Netovara on liiga väike. " : "") + "Kui omakapital ei vasta äriseadustiku nõuetele, kirjelda tegevusaruandes selle taastamist (RPS § 24 lg 10). " +
     "Kui ettevõte omandas või võttis tagatiseks oma osi, näita seal ka nende andmed (RPS § 24 lg 11).";
-  // RPS § 14 lg 1¹: "Mikroettevõtja, kes lähtub ... Eesti finantsaruandluse standardist, võib koostada majandusaasta aruande,
-  // mis koosneb üksnes raamatupidamise aastaaruandest". The exemption follows the company, not the report it chooses.
+  const microMay = "Mikroettevõtja võib esitada ainult raamatupidamise aastaaruande ka siis, kui valib pikema aruande. ";
   const activity = () => {
-    if (type === "micro_abridged") return part("Tegevusaruanne", f.lowNetAssets ? "check" : "not_on_compulsory_list", "RPS § 14 lg 1¹", f.lowNetAssets
+    const exempt = managementReportExempt(f.category);
+    if (exempt === false) return part("Tegevusaruanne", "required", "RPS § 14 lg 1, § 24", topics);
+    if (exempt === null) return part("Tegevusaruanne", "check", "RPS § 14 lg 1¹", "Kategooria on kinnitamata. " + microMay + "Teistele on tegevusaruanne kohustuslik. " + topics);
+    return part("Tegevusaruanne", f.lowNetAssets ? "check" : "not_on_compulsory_list", "RPS § 14 lg 1¹", type !== "micro_abridged" ? microMay + topics : f.lowNetAssets
       ? "Netovara on liiga väike. Seaduse järgi kirjelda taastamise kava lisas. RIK-i juhend nõuab sel juhul ka tegevusaruannet."
       : "Kui netovara on alla poole osakapitalist, nõuab RIK-i juhend ka tegevusaruannet.");
-    if (f.category && f.category !== "micro") return part("Tegevusaruanne", "required", "RPS § 14 lg 1, § 24", topics);
-    return part("Tegevusaruanne", "check", "RPS § 14 lg 1¹", (f.category ? "" : "Kategooria on kinnitamata. ") +
-      "Mikroettevõtja võib esitada ainult raamatupidamise aastaaruande ka siis, kui valib pikema aruande. Teistele on tegevusaruanne kohustuslik. " + topics);
   };
   return [
     part("Bilanss ja kasumiaruanne", "required", full ? "RPS § 15 lg 2" : "RPS § 15 lg 2¹; RTJ 2 p 6"),
